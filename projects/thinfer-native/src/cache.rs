@@ -23,6 +23,9 @@ pub trait DownloadProgress: Send + Sync + 'static {
 #[derive(Debug)]
 pub enum CacheError {
     Api(ApiError),
+    /// A pinned direct download (`FileRef::url`) failed or did not match its
+    /// sha256.
+    Url(String),
     /// A default-less weight slot the user's sources do not fill (or a broken
     /// sources file); the message carries the fix (see `crate::sources`).
     Sources(String),
@@ -38,6 +41,7 @@ impl std::fmt::Display for CacheError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Api(e) => write!(f, "hf-hub: {e}"),
+            Self::Url(e) => write!(f, "download: {e}"),
             Self::Sources(e) => f.write_str(e),
         }
     }
@@ -62,6 +66,10 @@ pub fn resolve(file: &FileRef) -> Option<PathBuf> {
     if file.is_unfilled() {
         return None;
     }
+    if file.url.is_some() {
+        let p = url_path(&file);
+        return p.is_file().then_some(p);
+    }
     Cache::from_env().repo(repo_of(&file)).get(file.path)
 }
 
@@ -80,6 +88,9 @@ pub async fn download_with_progress(
     sink: Option<Arc<dyn DownloadProgress>>,
 ) -> Result<PathBuf, CacheError> {
     let file = crate::sources::require(file).map_err(CacheError::Sources)?;
+    if file.url.is_some() {
+        return download_url(&file, sink).await;
+    }
     let api = ApiBuilder::from_env().build()?;
     let repo = api.repo(repo_of(&file));
     match sink {
@@ -130,4 +141,110 @@ pub fn resolve_all<'a>(
 /// that tell the user where things would land.
 pub fn cache_root() -> PathBuf {
     Cache::from_env().path().clone()
+}
+
+/// Where a pinned direct download lives: `<cache root>/thinfer-url/<sha256>/<path>`.
+/// Content-addressed, so a changed pin never reuses stale bytes.
+fn url_path(file: &FileRef) -> PathBuf {
+    if let Some(local) = file
+        .url
+        .and_then(|u| u.strip_prefix(crate::sources::LOCAL_SCHEME))
+    {
+        return PathBuf::from(local);
+    }
+    cache_root()
+        .join("thinfer-url")
+        .join(file.sha256.unwrap_or("unpinned"))
+        .join(file.path)
+}
+
+/// Fetch a `FileRef::url` into the cache, streaming to a temp file and
+/// renaming only once the sha256 matches the pin.
+async fn download_url(
+    file: &FileRef,
+    sink: Option<Arc<dyn DownloadProgress>>,
+) -> Result<PathBuf, CacheError> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncWriteExt;
+    if let Some(local) = file
+        .url
+        .and_then(|u| u.strip_prefix(crate::sources::LOCAL_SCHEME))
+    {
+        // A local file is used where it lies; nothing to fetch.
+        let p = PathBuf::from(local);
+        return if p.is_file() {
+            Ok(p)
+        } else {
+            Err(CacheError::Url(format!(
+                "{local}: no such file (weight sources)"
+            )))
+        };
+    }
+    let (Some(url), Some(want)) = (file.url, file.sha256) else {
+        return Err(CacheError::Url(format!("{} has no sha256 pin", file.path)));
+    };
+    let dst = url_path(file);
+    if dst.is_file() {
+        return Ok(dst);
+    }
+    let err = |e: &dyn std::fmt::Display| CacheError::Url(format!("{url}: {e}"));
+    let dir = dst.parent().ok_or_else(|| err(&"bad cache path"))?;
+    tokio::fs::create_dir_all(dir).await.map_err(|e| err(&e))?;
+    let mut req = reqwest::Client::new().get(url);
+    if let Some(e) = &file.entry {
+        let last = e.offset + e.len.max(1) - 1;
+        req = req.header(reqwest::header::RANGE, format!("bytes={}-{last}", e.offset));
+    }
+    let mut resp = req
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| err(&e))?;
+    if file.entry.is_some() && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(err(&"the server ignored the byte range"));
+    }
+    if let (Some(s), Some(n)) = (&sink, resp.content_length()) {
+        s.init(n);
+    }
+    let part = dst.with_extension("part");
+    let mut hash = Sha256::new();
+    {
+        let mut out = tokio::fs::File::create(&part).await.map_err(|e| err(&e))?;
+        if let Some(e) = &file.entry {
+            // A zip member (a few MB at most): buffer, inflate, then write.
+            let mut stored = Vec::with_capacity(e.len as usize);
+            while let Some(chunk) = resp.chunk().await.map_err(|e| err(&e))? {
+                stored.extend_from_slice(&chunk);
+                if let Some(s) = &sink {
+                    s.update(chunk.len() as u64);
+                }
+            }
+            let bytes = if e.deflated {
+                thinfer_core::format::zip::inflate_raw(&stored).map_err(|e| err(&e))?
+            } else {
+                stored
+            };
+            hash.update(&bytes);
+            out.write_all(&bytes).await.map_err(|e| err(&e))?;
+        } else {
+            while let Some(chunk) = resp.chunk().await.map_err(|e| err(&e))? {
+                hash.update(&chunk);
+                out.write_all(&chunk).await.map_err(|e| err(&e))?;
+                if let Some(s) = &sink {
+                    s.update(chunk.len() as u64);
+                }
+            }
+        }
+        out.flush().await.map_err(|e| err(&e))?;
+    }
+    let got: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if got != want {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(err(&format!("sha256 {got}, expected {want}")));
+    }
+    tokio::fs::rename(&part, &dst).await.map_err(|e| err(&e))?;
+    if let Some(s) = &sink {
+        s.finish();
+    }
+    Ok(dst)
 }

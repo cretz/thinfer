@@ -192,14 +192,21 @@ async fn serve(config_path: Option<String>) -> Result<(), String> {
     // Probe coopmat (tensor-core) support once at startup: build a throwaway
     // device, check, drop it (no VRAM held across jobs). Surfaced to the web UI
     // via GET /capabilities so the toggle greys out on unsupported hardware.
-    let coopmat_supported = match thinfer_app::config::init_backend(backend_cfg).await {
-        Ok(b) => b.supports_coopmat(),
+    // The same probe reports the native accelerator (the MiniMax-H3 family's
+    // row limits depend on it).
+    let (coopmat_supported, accelerator) = match thinfer_app::config::init_backend(backend_cfg)
+        .await
+    {
+        Ok(b) => {
+            use thinfer_core::backend::Backend;
+            (b.supports_coopmat(), b.accelerator().is_some())
+        }
         Err(e) => {
-            tracing::warn!(error = %e, "coopmat probe: backend init failed; reporting unsupported");
-            false
+            tracing::warn!(error = %e, "capability probe: backend init failed; reporting unsupported");
+            (false, false)
         }
     };
-    tracing::info!(coopmat_supported, "coopmat capability probe");
+    tracing::info!(coopmat_supported, accelerator, "capability probe");
     tracing::info!(
         bind = %config.bind, workers = config.workers.max(1), artifact_dir = %config.artifact_dir.display(),
         "thinfer-serve starting",
@@ -248,6 +255,7 @@ async fn serve(config_path: Option<String>) -> Result<(), String> {
         store,
         config: config_arc,
         coopmat_supported,
+        accelerator,
         vault: Arc::new(thinfer_app::vault::Vault::new(vault_dir)),
         uploads,
         sessions,

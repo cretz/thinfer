@@ -1900,6 +1900,31 @@ impl<'wsp, B: Backend> BatchScope<'wsp, B> {
         }
     }
 
+    /// Enqueue a copy of `len` bytes `src -> dst` on the accelerator's stream
+    /// (deferred mode only), ordered after earlier backend work in mixed
+    /// mode. `false` = declined (not device-addressable, or no accelerator).
+    pub fn accel_copy(&self, dst: BatchBuf<'wsp>, src: BatchBuf<'wsp>, len: u64) -> bool {
+        debug_assert!(self.deferred.on.get(), "accel_copy outside deferred mode");
+        let (Some(acc), Some(d), Some(s)) = (
+            self.backend.accelerator(),
+            self.accel_addr(dst),
+            self.accel_addr(src),
+        ) else {
+            return false;
+        };
+        if let Err(e) = self.accel_drain() {
+            tracing::warn!(target: crate::trace::ADAPTER, error = ?e, "flush before an accelerator op failed");
+            return false;
+        }
+        match acc.copy(d, s, len) {
+            Ok(ran) => ran,
+            Err(e) => {
+                tracing::warn!(target: crate::trace::ADAPTER, error = %e, "accelerator copy failed");
+                false
+            }
+        }
+    }
+
     /// Enqueue an LLM kernel (deferred mode only). `false` = declined; work
     /// already enqueued stays valid.
     pub fn accel_llm(&self, op: &crate::ops::llm::LlmOp) -> bool {

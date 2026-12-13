@@ -692,7 +692,7 @@ fn infer_compute(node: &Node, vals: &mut HashMap<String, Val>) -> Result<(), Pla
     let in_shape =
         |i: usize| -> Result<Vec<i64>, PlanError> { Ok(get(vals, &node.inputs[i])?.shape.clone()) };
     match op {
-        "Conv" | "MaxPool" => {
+        "Conv" | "MaxPool" | "AveragePool" => {
             let x = in_shape(0)?;
             let (n, cin, h, w) = (x[0], x[1], x[2], x[3]);
             let cout = if op == "Conv" { in_shape(1)?[0] } else { cin };
@@ -828,6 +828,12 @@ fn infer_compute(node: &Node, vals: &mut HashMap<String, Val>) -> Result<(), Pla
             set_shape(vals, &node.outputs[0], shape);
         }
         "InstanceNormalization"
+        | "Softmax"
+        | "NeighborhoodAttention2D"
+        | "Attention"
+        | "LayerNormalization"
+        | "RMSNormalization"
+        | "Rotary"
         | "BatchNormalization"
         | "Relu"
         | "LeakyRelu"
@@ -842,6 +848,8 @@ fn infer_compute(node: &Node, vals: &mut HashMap<String, Val>) -> Result<(), Pla
         | "Sqrt"
         | "Reciprocal"
         | "Exp"
+        | "Erf"
+        | "Sin"
         | "Neg" => {
             let x = in_shape(0)?;
             set_shape(vals, &node.outputs[0], x);
@@ -851,7 +859,7 @@ fn infer_compute(node: &Node, vals: &mut HashMap<String, Val>) -> Result<(), Pla
             let out = vec![x[0], x[1], 1, 1];
             set_shape(vals, &node.outputs[0], out);
         }
-        "ReduceSum" | "ReduceMean" | "ReduceL2" => {
+        "ReduceSum" | "ReduceMean" | "ReduceL2" | "ReduceMax" => {
             let x = in_shape(0)?;
             let rank = x.len() as i64;
             let keepdims = node.attr_i("keepdims", 1) != 0;

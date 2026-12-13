@@ -25,7 +25,7 @@ pub use encoder::CodecEncoder;
 
 use crate::common::bigvgan::{self as bv, BigVganPipelines, Cl};
 use crate::llm::decoder::{LlmError, OwnedBuf, W, acquire, mat};
-use crate::llm::kernels::{Act, LlmPipelines, act_bytes};
+use crate::llm::kernels::{Act, LlmPipelines, Mask, act_bytes};
 
 type Scope<'s> = BatchScope<'s, WgpuBackend>;
 
@@ -690,6 +690,7 @@ impl Xf {
                 self.d.window,
                 0,
                 1.0 / (self.d.head_dim as f32).sqrt(),
+                Mask::Causal,
             )?;
             let at = gemv(&v[3], ao, qw, hd)?;
             let x2 = s.alloc(act_bytes(t, hd))?;

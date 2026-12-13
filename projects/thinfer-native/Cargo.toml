@@ -23,6 +23,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 hf-hub = { version = "0.4", default-features = false, features = ["tokio", "rustls-tls"] }
+# Pinned direct downloads (`FileRef::url`): same reqwest/rustls stack hf-hub uses.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+sha2 = "0.10"
 # Tokenizer: skip onig (Windows-hostile native dep) and progress bars;
 # fancy-regex handles GPT-style byte-level BPE (Qwen3, Llama, etc.).
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }

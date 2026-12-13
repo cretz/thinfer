@@ -1026,6 +1026,7 @@ fn block_forward_accel<'s>(
     let (q, k, v) = (act(rows * dim)?, act(rows * dim)?, act(rows * dim)?);
     ran(
         scope.accel_elementwise(&ElementwiseOp::QkNormRope {
+            norm: true,
             // The dense file interleaves q/k/v per head; the NVFP4 composite is
             // `[q; k; v]` slabs (see `FastH3Source::vae_decoder`).
             headwise: !bufs.nvfp4,

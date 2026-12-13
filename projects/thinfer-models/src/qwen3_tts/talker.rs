@@ -24,8 +24,8 @@ use super::{
     CODE_GROUPS, CODEBOOK, PREDICTOR, TALKER, TALKER_VOCAB, TtsSampling, codec_ids, text_ids,
 };
 use crate::llm::decoder::{LlmError, OwnedBuf, Registry, Scope, W, acquire, mat};
-use crate::llm::dense::{DenseStack, Io, Rows, bf16_row, bf16_vec, rope_rows};
-use crate::llm::kernels::{Act, LlmPipelines, act_bytes};
+use crate::llm::dense::{DenseStack, Io, Names, Rows, rope_rows, table_row, tensor_f32};
+use crate::llm::kernels::{Act, LlmPipelines, Mask, act_bytes};
 use crate::llm::sampler::{Sampler, SamplingParams};
 
 /// Every weight of the talker side of a Qwen3-TTS checkpoint.
@@ -69,9 +69,15 @@ impl TalkerWeights {
     ) -> Result<Self, LlmError> {
         let reg = Registry { residency };
         let src = residency.source();
-        let talker = DenseStack::load(backend, residency, "talker.model", TALKER).await?;
-        let predictor =
-            DenseStack::load(backend, residency, "talker.code_predictor.model", PREDICTOR).await?;
+        let talker =
+            DenseStack::load(backend, residency, Names::Hf("talker.model"), TALKER).await?;
+        let predictor = DenseStack::load(
+            backend,
+            residency,
+            Names::Hf("talker.code_predictor.model"),
+            PREDICTOR,
+        )
+        .await?;
         let heads = (0..CODE_GROUPS - 1)
             .map(|i| reg.dense(&format!("talker.code_predictor.lm_head.{i}.weight")))
             .collect::<Result<_, _>>()?;
@@ -96,11 +102,12 @@ impl TalkerWeights {
             codec_head: reg.dense("talker.codec_head.weight")?,
             heads,
             proj: reg.dense("talker.code_predictor.small_to_mtp_projection.weight")?,
-            proj_bias: bf16_vec(src, "talker.code_predictor.small_to_mtp_projection.bias").await?,
+            proj_bias: tensor_f32(src, "talker.code_predictor.small_to_mtp_projection.bias")
+                .await?,
             fc1: reg.dense("talker.text_projection.linear_fc1.weight")?,
-            fc1_bias: bf16_vec(src, "talker.text_projection.linear_fc1.bias").await?,
+            fc1_bias: tensor_f32(src, "talker.text_projection.linear_fc1.bias").await?,
             fc2: reg.dense("talker.text_projection.linear_fc2.weight")?,
-            fc2_bias: bf16_vec(src, "talker.text_projection.linear_fc2.bias").await?,
+            fc2_bias: tensor_f32(src, "talker.text_projection.linear_fc2.bias").await?,
         })
     }
 
@@ -120,7 +127,7 @@ struct Embeddings<'a, S: WeightSource> {
 
 impl<S: WeightSource> Embeddings<'_, S> {
     async fn row(&self, name: &str, idx: u32, out: &mut [f32]) -> Result<(), LlmError> {
-        bf16_row(self.src, name, idx, out).await
+        table_row(self.src, name, idx, out).await
     }
 
     /// Talker codec embedding of `id` (codebook 0 codes and control ids).
@@ -473,12 +480,13 @@ impl<S: WeightSource> Talker<'_, S> {
                 self.p,
                 &tv,
                 &b.tk,
-                rp,
+                Some(rp),
                 xi,
                 input_rows,
                 pos,
                 hid,
                 Rows::Last,
+                Mask::Causal,
             )?;
             let lg = s.import_copy(b.logits.as_buf_ref());
             let hdu = TALKER.hidden;
@@ -691,9 +699,19 @@ impl<S: WeightSource> Talker<'_, S> {
             }
             let rp = sc.import_copy(b.rope.as_buf_ref());
             let last = sc.alloc(act_bytes(1, ph))?;
-            self.w
-                .predictor
-                .encode(&sc, self.p, pv, &b.pk, rp, y, t, pos, last, Rows::Last)?;
+            self.w.predictor.encode(
+                &sc,
+                self.p,
+                pv,
+                &b.pk,
+                Some(rp),
+                y,
+                t,
+                pos,
+                last,
+                Rows::Last,
+                Mask::Causal,
+            )?;
             let lg = sc.import_copy(b.logits.as_buf_ref());
             self.p.gemv(
                 &sc,

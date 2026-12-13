@@ -1035,7 +1035,7 @@ fn op_bias_add<'wsp>(
 /// `1 +`). NOT `bcast_add`, which reads its broadcast vector as a weight and
 /// would reinterpret the f16 shift act as bf16, dropping it.
 #[allow(clippy::too_many_arguments)]
-fn op_modulate<'wsp>(
+pub(crate) fn op_modulate<'wsp>(
     scope: &BatchScope<'wsp, WgpuBackend>,
     bp: &BlockPipelines,
     x: ActBuf<'wsp>,
@@ -1073,7 +1073,7 @@ fn op_modulate<'wsp>(
 /// vector broadcast over rows. Single `bcast_fma` dispatch; `out` must not alias
 /// `x` or `y`.
 #[allow(clippy::too_many_arguments)]
-fn op_gate_residual<'wsp>(
+pub(crate) fn op_gate_residual<'wsp>(
     scope: &BatchScope<'wsp, WgpuBackend>,
     bp: &BlockPipelines,
     x: ActBuf<'wsp>,

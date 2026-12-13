@@ -5,13 +5,15 @@
 //! dim 0 over every other dim (`dim=0`, the default: output channels of a
 //! Conv1d, INPUT channels of a ConvTranspose1d, whose weight is `[in, out,
 //! k]`). The adapter rewrites the catalog: each `X.weight_g` + `X.weight_v`
-//! pair becomes one f32 `X.weight` folded on read; everything else passes
-//! through.
+//! pair (any float encoding) becomes one f32 `X.weight` folded on read;
+//! everything else passes through, or with [`WeightNormSource::widened`]
+//! every other bf16 / f16 tensor reads as f32 too (an f32 network over a
+//! bf16 checkpoint).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use thinfer_core::tensor::StorageEncoding;
-use thinfer_core::weight::{WeightCatalog, WeightId, WeightReader, WeightSource};
+use thinfer_core::weight::{WeightCatalog, WeightId, WeightReader, WeightSource, decode_into};
 
 use crate::common::lora::VecReader;
 
@@ -20,6 +22,8 @@ pub struct WeightNormSource<S: WeightSource> {
     catalog: WeightCatalog,
     /// Folded weight -> its `(g, v)` pair.
     pairs: HashMap<WeightId, (WeightId, WeightId)>,
+    /// Half-precision tensors served as f32.
+    widened: HashSet<WeightId>,
 }
 
 #[derive(Debug)]
@@ -59,8 +63,18 @@ impl<S: WeightSource> WeightReader for WeightNormReader<S> {
 
 impl<S: WeightSource> WeightNormSource<S> {
     pub fn new(base: S) -> Self {
+        Self::build(base, false)
+    }
+
+    /// [`Self::new`], every other bf16 / f16 tensor read as f32.
+    pub fn widened(base: S) -> Self {
+        Self::build(base, true)
+    }
+
+    fn build(base: S, widen: bool) -> Self {
         let mut catalog = WeightCatalog::new();
         let mut pairs = HashMap::new();
+        let mut widened = HashSet::new();
         for (id, entry) in &base.catalog().entries {
             if let Some(stem) = id.0.strip_suffix(".weight_v") {
                 let g = WeightId(format!("{stem}.weight_g"));
@@ -81,7 +95,22 @@ impl<S: WeightSource> WeightNormSource<S> {
                     .get(&WeightId(format!("{stem}.weight_v")))
                     .is_some()
             });
-            if !is_g_of_pair {
+            if is_g_of_pair {
+                continue;
+            }
+            let half = matches!(
+                entry.encoding,
+                Some(StorageEncoding::Bf16 | StorageEncoding::F16)
+            );
+            if widen && half {
+                let mut e = entry.clone();
+                let elems: u64 = e.shape.0.iter().map(|&d| d as u64).product();
+                e.encoding = Some(StorageEncoding::F32);
+                e.encoding_label = "F32(widened)".into();
+                e.size = elems * 4;
+                catalog.entries.insert(id.clone(), e);
+                widened.insert(id.clone());
+            } else {
                 catalog.entries.insert(id.clone(), entry.clone());
             }
         }
@@ -89,27 +118,31 @@ impl<S: WeightSource> WeightNormSource<S> {
             base,
             catalog,
             pairs,
+            widened,
         }
     }
 
+    /// A float tensor of the base, decoded to f32.
     async fn read_f32(&self, id: &WeightId) -> Result<Vec<f32>, WeightNormError<S::Error>> {
-        let entry = self
+        let read = |m: String| WeightNormError::Read(format!("{}: {m}", id.0));
+        let enc = self
             .base
             .catalog()
             .get(id)
-            .ok_or_else(|| WeightNormError::Read(format!("missing {}", id.0)))?;
-        if entry.encoding != Some(StorageEncoding::F32) {
-            return Err(WeightNormError::Read(format!(
-                "{}: weight_norm pairs must be f32, got {}",
-                id.0, entry.encoding_label
-            )));
-        }
+            .and_then(|e| e.encoding)
+            .ok_or_else(|| read("missing or undecodable".into()))?;
         let mut r = self.base.open(id).await.map_err(WeightNormError::Base)?;
         let mut bytes = vec![0u8; r.len() as usize];
         r.read_at(0, &mut bytes)
             .await
-            .map_err(|e| WeightNormError::Read(format!("{}: {e:?}", id.0)))?;
-        Ok(bytemuck::pod_collect_to_vec(&bytes))
+            .map_err(|e| read(format!("{e:?}")))?;
+        if enc == StorageEncoding::F32 {
+            return Ok(bytemuck::pod_collect_to_vec(&bytes));
+        }
+        let mut out = vec![0u8; bytes.len() * 2];
+        let n = decode_into(enc, &bytes, &mut out).map_err(|e| read(format!("{e:?}")))?;
+        out.truncate(n);
+        Ok(bytemuck::pod_collect_to_vec(&out))
     }
 }
 
@@ -134,6 +167,12 @@ impl<S: WeightSource> WeightSource for WeightNormSource<S> {
     }
 
     async fn open(&self, id: &WeightId) -> Result<Self::Reader, Self::Error> {
+        if self.widened.contains(id) {
+            let w = self.read_f32(id).await?;
+            return Ok(WeightNormReader::Folded(VecReader::from_vec(
+                bytemuck::cast_slice(&w).to_vec(),
+            )));
+        }
         let Some((g, v)) = self.pairs.get(id) else {
             let r = self.base.open(id).await.map_err(WeightNormError::Base)?;
             return Ok(WeightNormReader::Base(r));

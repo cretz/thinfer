@@ -6,5 +6,7 @@
 
 pub mod gguf;
 pub mod pytorch;
+pub mod rows;
 pub mod safetensors;
 pub mod union;
+pub mod zip;

@@ -44,7 +44,8 @@ symphonia = { version = "0.5", features = ["mp3", "aac", "isomp4"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # Optional adapter derives, gated so non-consumers stay dep-clean.
 clap = { version = "4", features = ["derive"], optional = true }
-serde = { version = "1", features = ["derive"], optional = true }
+# Always on: the character document (GLB extras) is serde.
+serde = { version = "1", features = ["derive"] }
 utoipa = { version = "5", optional = true }
 # Model configs (LLM `config.json` / `generation_config.json`), vault + remote wire.
 serde_json = "1"
@@ -78,7 +79,7 @@ default = []
 # app enums as its `--model` etc. value types (one name per concept).
 cli = ["dep:clap", "thinfer-client/clap", "rewrite", "vault"]
 # serde derives on the canonical id enums (kebab-case ids matching the CLI).
-serde = ["dep:serde"]
+serde = []
 # serde + utoipa `ToSchema`, so thinfer-serve reuses the id enums as its OpenAPI
 # schema (single source for the variant lists).
 serve = ["serde", "dep:utoipa", "thinfer-client/utoipa", "rewrite", "vault"]
@@ -93,7 +94,7 @@ vault = ["serde", "dep:reqwest", "dep:argon2", "dep:aes-gcm", "dep:base64", "dep
 rewrite = []
 # The `RemoteExecutor` (thinfer-cli --remote) over `thinfer_client::Client`.
 # Pulls reqwest; other app consumers (serve) stay free of it.
-remote = ["serde", "thinfer-client/http"]
+remote = ["serde", "thinfer-client/http", "dep:base64"]
 # Opt-in Qwen-Image-Edit host PREPROCESS parity test (real PNG -> ViT/VAE/tokens
 # vs the HF/diffusers reference via `uv run`). Touches the HF cache for the
 # tokenizer/preprocessor; skips cleanly when uncached.

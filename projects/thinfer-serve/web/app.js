@@ -49,7 +49,36 @@ const MODELS = {
   // Audio (AudioSpec): speech in a described voice (design) or a clip's voice
   // (clone), and sound effects from a description.
   audio: ["qwen3-tts-design", "qwen3-tts", "moss-sfx"],
+  // Character (CharacterSpec): one part per job, each on top of a character
+  // GLB: a body (words + photos), clothing, or a motion clip.
+  character: ["anny", "anny-outfit", "kimodo-q4", "kimodo-q8", "mh-asset"],
+  // Music (MusicSpec): a song from a description (the prompt) and lyrics.
+  music: ["minimax-music3", "acestep-1.5-turbo", "acestep-1.5-xl-turbo"],
 };
+// Shown names where a license asks for the model's name.
+const MODEL_LABEL = { "minimax-music3": "MiniMax-Music3", "acestep-1.5-turbo": "ACE-Step 1.5 turbo",
+  "acestep-1.5-xl-turbo": "ACE-Step 1.5 XL turbo (larger, slower)",
+};
+// Music models that take a reference recording (and no guidance).
+const isAceStep = (model) => model === "acestep-1.5-turbo" || model === "acestep-1.5-xl-turbo";
+
+// Character models -> the part they make, and how the prompt reads for it.
+const CHARACTER_PART = {
+  anny: "body",
+  "anny-outfit": "outfit",
+  "kimodo-q4": "motion",
+  "kimodo-q8": "motion",
+  "mh-asset": "asset",
+};
+const CHARACTER_PROMPT = {
+  body: "Describe the person",
+  outfit: "Describe the clothing",
+  motion: "Describe the motion",
+  asset: "Notes (unused: pick assets in the vault section)",
+};
+// Character vault entries (MakeHuman asset zips) live under this model id,
+// whatever part a job makes: a character wearing them needs the password.
+const ASSET_VAULT = "mh-asset";
 
 // Audio models: speech that takes a written voice (`instruct`) vs a voice
 // clip, sound models (a description -> a clip of `seconds`), and the
@@ -83,7 +112,7 @@ $("language").replaceChildren(
 function textFormat() {
   const type = $("text-format").value;
   const body = $("text-format-body").value;
-  if (!type) return undefined;
+  if (!type || type === "decision") return undefined;
   if (type === "lark") return { type, grammar: body };
   try {
     return { type, schema: JSON.parse(body) };
@@ -91,8 +120,32 @@ function textFormat() {
     throw new Error(`Reply format: the JSON Schema does not parse (${e.message})`);
   }
 }
+// A decision's options (one per line), or undefined for a reply.
+function textDecision() {
+  if ($("text-format").value !== "decision") return undefined;
+  const options = $("text-format-body")
+    .value.split("\n")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (options.length < 2 || options.length > 26) throw new Error("Decision: give 2 to 26 options, one per line");
+  return options;
+}
+// A decision reply (`{choice, probs, mass}`) as a readable line.
+function decisionText(json, options) {
+  try {
+    const d = JSON.parse(json);
+    const pct = (p) => `${Math.round(p * 100)}%`;
+    const odds = options.map((o, i) => `${String.fromCharCode(65 + i)}. ${o} ${pct(d.probs[i])}`).join("\n");
+    return `${options[d.choice]}\n\n${odds}\n(label mass ${pct(d.mass)}${d.mass < 0.5 ? ", unreliable" : ""})`;
+  } catch {
+    return json;
+  }
+}
 $("text-format").addEventListener("change", () => {
-  $("text-format-field").hidden = !$("text-format").value;
+  const type = $("text-format").value;
+  $("text-format-field").hidden = !type;
+  $("text-format-label").textContent =
+    type === "decision" ? "Options, one per line (the model picks one)" : "Schema / grammar (applies after any thinking)";
 });
 
 // The chat transcript of the text kind: `{ role, content }` turns, oldest first.
@@ -635,11 +688,12 @@ function downloadName(ext) {
   return `thinfer-${stamp}-${tag}.${ext}`;
 }
 
-// Seal a video file under the job key and POST it to /uploads as a raw body
-// (no base64, no JSON); returns its opaque id. The server stores only this
-// ciphertext and cannot read it until the job's key arrives.
-async function uploadVideo(file, jobKey) {
-  setStatus("Encrypting + uploading video…");
+// Seal a media file (a video, a recording) under the job key and POST it to
+// /uploads as a raw body (no base64, no JSON); returns its opaque id. The
+// server stores only this ciphertext and cannot read it until the job's key
+// arrives.
+async function uploadMedia(file, jobKey, what) {
+  setStatus(`Encrypting + uploading ${what}…`);
   const sealed = await seal(jobKey, new Uint8Array(await file.arrayBuffer()));
   const resp = await fetch("uploads", {
     method: "POST",
@@ -734,14 +788,14 @@ function applyKind() {
   const kind = $("kind").value;
   document.body.className = `kind-${kind}`;
   // Text chats send a message (the image placeholder prompt would be odd).
-  $("prompt-label").textContent = { text: "Message", audio: "Text to speak" }[kind] ?? "Prompt";
-  if ((kind === "text" || kind === "audio") && $("prompt").value === DEFAULT_PROMPT) $("prompt").value = "";
+  $("prompt-label").textContent = { text: "Message", audio: "Text to speak", music: "Music description" }[kind] ?? "Prompt";
+  if (["text", "audio", "character", "music"].includes(kind) && $("prompt").value === DEFAULT_PROMPT) $("prompt").value = "";
   const model = $("model");
   model.replaceChildren(
     ...MODELS[kind].map((m, i) => {
       const o = document.createElement("option");
       o.value = m;
-      o.textContent = m;
+      o.textContent = MODEL_LABEL[m] ?? m;
       o.selected = i === 0;
       return o;
     }),
@@ -754,6 +808,28 @@ function applyKind() {
   applyModel();
 }
 $("kind").addEventListener("change", applyKind);
+
+// Music lyrics: written by the user, or described and written by a text model.
+function applyLyricsSource() {
+  const describe = $("lyrics-source").value === "describe";
+  for (const el of document.querySelectorAll(".lyrics-write")) el.hidden = describe;
+  for (const el of document.querySelectorAll(".lyrics-describe")) el.hidden = !describe;
+}
+$("lyrics-model").replaceChildren(
+  ...MODELS.text.map((m) => {
+    const o = document.createElement("option");
+    o.value = m;
+    o.textContent = MODEL_LABEL[m] ?? m;
+    return o;
+  }),
+);
+$("lyrics-source").addEventListener("change", applyLyricsSource);
+applyLyricsSource();
+$("lyrics-use").addEventListener("click", () => {
+  $("lyrics").value = $("lyrics-written").value.trim();
+  $("lyrics-source").value = "write";
+  applyLyricsSource();
+});
 const growPrompt = () => {
   const el = $("prompt");
   el.style.height = "auto";
@@ -825,6 +901,93 @@ $("ref-audios").addEventListener("change", () => {
 // Re-grid the size controls + reference-image picker + steps for the selected
 // model. LTX switches to its /64 preset grid; edit models reveal the image
 // picker.
+// --- character ------------------------------------------------------------------
+// The character on the page (GLB bytes): the next part builds on it when
+// "Build on the character shown" is ticked. Its viewer (three.js) loads on
+// the first character result only.
+let currentCharacterBytes = null;
+let viewer = null;
+function applyCharacter(model) {
+  const part = CHARACTER_PART[model];
+  for (const p of ["body", "outfit", "motion", "asset"]) {
+    for (const el of document.querySelectorAll(`.char-${p}-only`)) el.hidden = p !== part;
+  }
+  $("prompt-label").textContent = CHARACTER_PROMPT[part];
+  const chained = currentCharacterBytes !== null;
+  $("char-chain-row").hidden = !chained;
+  $("char-base-row").hidden = chained && $("char-chain").checked;
+}
+$("char-chain").addEventListener("change", () => applyCharacter($("model").value));
+const MAX_CHARACTER_PHOTOS = 4;
+const charPhotos = [];
+function renderCharPhotos() {
+  renderChosen($("char-photos-order"), charPhotos, (f) => f.name, (i) => {
+    charPhotos.splice(i, 1);
+    renderCharPhotos();
+  });
+}
+$("char-photos").addEventListener("change", () => {
+  const input = $("char-photos");
+  charPhotos.push(...[...input.files].slice(0, MAX_CHARACTER_PHOTOS - charPhotos.length));
+  input.value = ""; // so re-picking the same file fires `change` again
+  renderCharPhotos();
+});
+// `name=value, name=value` -> { name: value } (null when empty).
+function parseControls(text) {
+  const out = {};
+  for (const item of text.split(/[,;\n]/).map((s) => s.trim()).filter(Boolean)) {
+    const [k, v] = item.split("=").map((s) => s.trim());
+    const n = Number(v);
+    if (!k || v === undefined || v === "" || !Number.isFinite(n)) throw new Error(`body control "${item}": expected name=number`);
+    out[k] = n;
+  }
+  return Object.keys(out).length ? out : null;
+}
+// Motion seconds: "5" (every sentence) or "3, 2, 4" (one per sentence).
+function parseSeconds(text) {
+  const parts = text.split(/[,;\s]+/).filter(Boolean);
+  if (!parts.length) return null;
+  const nums = parts.map((p) => {
+    const n = Number(p);
+    if (!Number.isFinite(n)) throw new Error(`seconds "${p}": expected a number`);
+    return n;
+  });
+  return nums.length === 1 ? nums[0] : nums;
+}
+// Motion path: "seconds: x, z; ..." -> [{seconds, x, z}] (meters).
+function parseWaypoints(text) {
+  const out = [];
+  for (const item of text.split(/[;\n]/).map((s) => s.trim()).filter(Boolean)) {
+    const m = item.match(/^([^:]+):\s*([^,]+),\s*(.+)$/);
+    const nums = m ? [m[1], m[2], m[3]].map(Number) : [];
+    if (nums.length !== 3 || !nums.every(Number.isFinite)) {
+      throw new Error(`path point "${item}": expected seconds: x, z`);
+    }
+    out.push({ seconds: nums[0], x: nums[1], z: nums[2] });
+  }
+  return out.length ? out : null;
+}
+async function showCharacter(bytes) {
+  currentCharacterBytes = bytes;
+  const out = $("character-out");
+  out.hidden = false;
+  viewer?.dispose();
+  viewer = null;
+  const { show } = await import("./viewer.js");
+  viewer = await show(out, bytes, $("char-clips"), $("char-play"), $("char-still"));
+  $("char-bvh").hidden = $("char-clips").hidden;
+  applyCharacter($("model").value);
+}
+
+// A one-shot export job (set by the button, taken by the next generate()):
+// the shown character's selected clip as a file, not a new character.
+let exportRequest = null;
+$("char-bvh").addEventListener("click", () => {
+  const clip = $("char-clips").selectedOptions[0]?.textContent ?? null;
+  exportRequest = { format: "bvh", clip };
+  void generate();
+});
+
 function applyModel() {
   const model = $("model").value;
   const kind = $("kind").value;
@@ -836,13 +999,32 @@ function applyModel() {
   for (const el of document.querySelectorAll(".speech-only")) el.hidden = sound;
   for (const el of document.querySelectorAll(".sound-only")) el.hidden = !sound;
   if (kind === "audio") $("prompt-label").textContent = sound ? "Sound to make" : "Text to speak";
+  if (kind === "music") {
+    const ace = isAceStep(model);
+    $("music-reference-row").hidden = !ace;
+    // A cover or repaint follows its source song: no plan.
+    const source = ace && $("music-source").files.length > 0;
+    const repaint = source && $("music-source-use").value === "repaint";
+    $("music-source-row").hidden = !ace;
+    $("music-source-use-row").hidden = !source;
+    $("music-repaint-start-row").hidden = !repaint;
+    $("music-repaint-end-row").hidden = !repaint;
+    $("music-plan-row").hidden = !ace || source;
+    $("music-keep-caption-row").hidden = !ace || source || !$("music-plan").checked;
+    $("music-guidance-row").hidden = ace;
+    $("music-steps").placeholder = ace ? "8 (model default)" : "30 (model default)";
+    $("music-steps").max = ace ? "20" : "100";
+    $("music-seconds").max = ace ? "600" : "360";
+  }
   const edit = kind === "image" && isEditModel(model);
   const multiImage = kind === "image" && isMultiImageModel(model);
   // The causal Hunyuan TI2V optionally animates a first-frame image: same
   // picker as the image-edit models, but NOT required (no image = text-only).
-  // FastH3-Trim / MiniMax-H3 take it as an FL2VA first frame.
+  // FastH3-Trim / MiniMax-H3 take it as an FL2VA first frame; the Ref2VA
+  // models as a pinned first frame (<Picture 1>, the references after it).
   const i2v =
-    kind === "video" && (isHunyuanI2vModel(model) || isLtxRapid(model) || isMinimaxFl2va(model));
+    kind === "video" &&
+    (isHunyuanI2vModel(model) || isLtxRapid(model) || isMinimaxFl2va(model) || takesRefs(model));
   $("input-image-row").hidden = !edit && !i2v;
   refreshCurrentImageOption();
   // Frame-0 strength: ltx2-rapid I2V only (optional image, so always visible for
@@ -879,7 +1061,9 @@ function applyModel() {
   $("trim-start-row").hidden = !faceSwap;
   $("trim-end-row").hidden = !faceSwap;
   setLabeledHidden("prompt", faceSwap);
-  $("prompt").required = !faceSwap;
+  // A body may come from photos alone; clothing and motion need words.
+  $("prompt").required = !faceSwap && !(kind === "character" && ["body", "asset"].includes(CHARACTER_PART[model]));
+  if (kind === "character") applyCharacter(model);
   $("guide-scale-row").hidden = !dreamid; // DreamID-V image-CFG guidance scale
   $("cfg-every-row").hidden = !dreamid;
   $("face-crop-row").hidden = !dreamid;
@@ -903,6 +1087,7 @@ function applyModel() {
   $("audio-row").hidden = !isLtxVideo && !isMinimax;
   // RelayVSR super-resolution runs on the H3 family's finished video.
   $("super-res-row").hidden = !isMinimax;
+  $("last-frame-row").hidden = !isMinimax;
   $("upscale-row").hidden = !isLtxVideo || rapid;
   // HQ audio (finer denoise) applies to EVERY LTX line: the coarse distilled
   // sigma jumps under-resolve the joint audio residual on all of them. It refines
@@ -986,12 +1171,16 @@ function applyModel() {
   // Adapter (LoRA) vault: only image models that support adapters. Clear any
   // rendered list on a model switch so a stale other-model list can't linger
   // (adapters are per-model, so a fresh List is required after switching).
-  const adapters = supportsAdapters(kind, model);
+  // Characters use the same vault for their assets (any part: a character
+  // wearing vault assets needs the password for every later part).
+  const adapters = supportsAdapters(kind, model) || kind === "character";
   $("adapters-section").hidden = !adapters;
+  $("adapters-title").textContent = kind === "character" ? "Vault assets (MakeHuman)" : "Adapters (LoRA)";
   if (adapters) {
     $("adapters-list").replaceChildren();
     $("adapters-status").textContent = "";
   }
+  $("library").hidden = kind !== "character";
   // Coopmat (tensor-core) only accelerates the Wan-family video DiT hot path; it
   // is inert for image, face-swap, LTX (own pipeline), and Hunyuan. Hide the
   // toggle where it does nothing rather than show a dead control. (The
@@ -1012,6 +1201,9 @@ function applyModel() {
   refreshDimsWarning();
 }
 $("model").addEventListener("change", applyModel);
+$("music-plan").addEventListener("change", applyModel);
+$("music-source").addEventListener("change", applyModel);
+$("music-source-use").addEventListener("change", applyModel);
 
 // The LTX default clip length is resolution-derived on the server
 // (min(121, ltx_max_frames(w,h))): the 8GB activation envelope caps frames at
@@ -1144,6 +1336,17 @@ async function refreshCapabilities() {
 }
 refreshCapabilities();
 
+// Checked character assets as wire refs (null when none).
+function pickedAssets() {
+  const picks = [...document.querySelectorAll(".asset-pick")].filter((cb) => cb.checked);
+  return picks.length ? picks.map((cb) => ({ id: cb.dataset.id, item: cb.dataset.item })) : null;
+}
+// "a, b" -> ["a", "b"] (null when empty).
+function splitNames(text) {
+  const out = text.split(/[,;\n]/).map((s) => s.trim()).filter(Boolean);
+  return out.length ? out : null;
+}
+
 // --- adapter (LoRA) vault -----------------------------------------------------
 // All three ops POST JSON to same-origin serve endpoints (through authHeaders,
 // like the job calls) carrying the vault password. The server holds no key; the
@@ -1153,6 +1356,10 @@ function renderAdapters(adapters) {
   box.replaceChildren();
   if (!adapters.length) {
     box.textContent = "No adapters stored for this model yet.";
+    return;
+  }
+  if ($("kind").value === "character") {
+    renderAssets(box, adapters);
     return;
   }
   for (const a of adapters) {
@@ -1184,8 +1391,145 @@ function renderAdapters(adapters) {
   }
 }
 
+// Character vault entries: one checkbox per asset in each entry (a pack
+// lists many; their paths ride in the entry's encrypted settings).
+function renderAssets(box, entries) {
+  for (const a of entries) {
+    const items = (a.extra?.items ?? "").split("\n").filter(Boolean);
+    const head = document.createElement("div");
+    head.className = "adapter-item";
+    const title = document.createElement("span");
+    title.textContent = `${a.name} (${(a.size / (1024 * 1024)).toFixed(1)} MB)`;
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.textContent = "✕";
+    rm.title = "Remove from the vault";
+    rm.addEventListener("click", () => void removeAdapter(a.id, a.name));
+    head.append(title, rm);
+    box.append(head);
+    for (const item of items) {
+      const row = document.createElement("div");
+      row.className = "adapter-item asset-item";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.className = "asset-pick";
+      cb.dataset.id = a.id;
+      cb.dataset.item = item;
+      cb.id = `asset-${a.id}-${item}`;
+      const label = document.createElement("label");
+      label.htmlFor = cb.id;
+      label.textContent = item.split("/").pop().replace(/\.[^.]+$/, "");
+      label.title = item;
+      row.append(cb, label);
+      box.append(row);
+    }
+    // Library assets under a license that asks for credit carry it.
+    if (a.extra?.credit && a.extra?.license && a.extra.license.toUpperCase() !== "CC0") {
+      const credit = document.createElement("div");
+      credit.className = "hint";
+      credit.textContent = `Credit: ${a.extra.credit}`;
+      box.append(credit);
+    }
+  }
+}
+
+// --- MakeHuman library ---------------------------------------------------------
+// The index is public and fetched per search (the server keeps no copy); the
+// page keeps the last one while it is open. Thumbnails come through the
+// server (the page's CSP allows no remote images) as blob: URLs.
+let libraryIndex = null;
+const libraryBlobs = [];
+
+async function searchLibrary() {
+  const status = $("library-status");
+  status.textContent = libraryIndex ? "Searching…" : "Loading the library…";
+  try {
+    if (!libraryIndex) {
+      const resp = await fetch("character/library", { headers: authHeaders() });
+      if (!resp.ok) throw new Error(await errorText(resp));
+      libraryIndex = await resp.json();
+    }
+    const words = $("library-query").value.toLowerCase().split(/\s+/).filter(Boolean);
+    const kind = $("library-kind").value;
+    const license = $("library-license").value;
+    const hits = libraryIndex.filter((e) => {
+      if (kind && e.kind !== kind) return false;
+      if (license && e.license.toUpperCase() !== license) return false;
+      const hay = `${e.title} ${e.category} ${e.author}`.toLowerCase();
+      return words.every((w) => hay.includes(w));
+    });
+    renderLibrary(hits.slice(0, 48));
+    status.textContent = `${hits.length} match(es)${hits.length > 48 ? ", first 48" : ""}.`;
+  } catch (e) {
+    status.textContent = `Failed: ${e.message ?? e}`;
+  }
+}
+
+function renderLibrary(entries) {
+  for (const u of libraryBlobs.splice(0)) URL.revokeObjectURL(u);
+  const box = $("library-results");
+  box.replaceChildren();
+  for (const e of entries) {
+    const card = document.createElement("div");
+    card.className = "library-card";
+    const img = document.createElement("img");
+    img.alt = "";
+    const title = document.createElement("span");
+    title.className = "title";
+    title.textContent = e.title;
+    title.title = e.title;
+    const meta = document.createElement("span");
+    meta.className = "meta";
+    meta.textContent = `${e.category || e.kind} · ${e.license} · ${e.author}`;
+    const add = document.createElement("button");
+    add.type = "button";
+    add.className = "secondary";
+    add.textContent = "Add to vault";
+    add.addEventListener("click", () => void addFromLibrary(e, add));
+    card.append(img, title, meta, add);
+    box.append(card);
+    if (e.thumb) void loadThumb(img, e.thumb);
+  }
+}
+
+async function loadThumb(img, url) {
+  try {
+    const resp = await fetch(`character/library/thumb?url=${encodeURIComponent(url)}`, { headers: authHeaders() });
+    if (!resp.ok) return;
+    const blobUrl = URL.createObjectURL(await resp.blob());
+    libraryBlobs.push(blobUrl);
+    img.src = blobUrl;
+  } catch {
+    // A missing thumbnail leaves the placeholder.
+  }
+}
+
+async function addFromLibrary(entry, btn) {
+  const password = vaultPassword();
+  if (!password) {
+    $("library-status").textContent = "Enter the vault password first.";
+    return;
+  }
+  btn.disabled = true;
+  $("library-status").textContent = `Fetching "${entry.title}"…`;
+  try {
+    const resp = await vaultFetch("vault/adapters/add", { model: ASSET_VAULT, library: entry.id, password });
+    const info = await resp.json();
+    const credit = entry.license.toUpperCase() !== "CC0" ? ` Credit: "${entry.title}" by ${entry.author} (${entry.license}).` : "";
+    $("library-status").textContent = `Added "${info.name}".${credit}`;
+    await listAdapters();
+  } catch (e) {
+    $("library-status").textContent = `Add failed: ${e.message ?? e}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 // The vault password from the adapters section (kept in memory only).
 const vaultPassword = () => $("vault-password").value;
+// The vault model the section works on: the chosen model's adapters, or the
+// character assets.
+const vaultModel = () => ($("kind").value === "character" ? ASSET_VAULT : $("model").value);
 
 async function vaultFetch(path, body) {
   const resp = await fetch(path, {
@@ -1205,7 +1549,7 @@ async function listAdapters() {
   }
   $("adapters-status").textContent = "Loading…";
   try {
-    const resp = await vaultFetch("vault/adapters/list", { model: $("model").value, password });
+    const resp = await vaultFetch("vault/adapters/list", { model: vaultModel(), password });
     const { adapters } = await resp.json();
     renderAdapters(adapters);
     $("adapters-status").textContent = `${adapters.length} adapter(s).`;
@@ -1225,7 +1569,7 @@ async function addAdapter() {
     $("adapters-status").textContent = "Enter a download URL.";
     return;
   }
-  const body = { model: $("model").value, url, password };
+  const body = { model: vaultModel(), url, password };
   const token = $("adapter-token").value.trim();
   if (token) body.token = token;
   const name = $("adapter-name").value.trim();
@@ -1279,6 +1623,10 @@ $("adapter-add-form").addEventListener("submit", (ev) => {
   ev.preventDefault();
   void addAdapter();
 });
+$("library-form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  void searchLibrary();
+});
 
 // --- spec building ------------------------------------------------------------
 const intOrNull = (v) => {
@@ -1294,8 +1642,17 @@ const floatOrNull = (v) => {
   return Number.isFinite(n) ? n : null;
 };
 
-async function buildSpec(jobKey) {
+async function buildSpec(jobKey, exporting) {
   const kind = $("kind").value;
+  if (exporting) {
+    if (!currentCharacterBytes) throw new Error("no character shown to export from");
+    return {
+      kind: "character",
+      character: bytesToBase64(currentCharacterBytes),
+      clipName: exporting.clip,
+      export: exporting.format,
+    };
+  }
   const seed = intOrNull($("seed").value);
   const width = intOrNull($("width").value);
   const height = intOrNull($("height").value);
@@ -1312,7 +1669,7 @@ async function buildSpec(jobKey) {
       kind: "faceSwap",
       model,
       sourceImageB64: await fileToBase64(face),
-      inputVideoUpload: await uploadVideo(vid, jobKey),
+      inputVideoUpload: await uploadMedia(vid, jobKey, "video"),
       startSecs: floatOrNull($("trim-start").value),
       endSecs: floatOrNull($("trim-end").value),
     };
@@ -1351,7 +1708,12 @@ async function buildSpec(jobKey) {
       messages.push(...turns);
     }
     const sessionRef = keep ? { id: keep.id, from: keep.node, key: bytesToBase64(keep.key.raw) } : undefined;
+    const decision = textDecision();
+    if (decision && $("think").checked) throw new Error("Decision: turn off thinking");
+    // Kept on the pending bubble to label the reply.
+    if (decision) chat.at(-1).options = decision;
     return {
+      decision,
       session: sessionRef,
       kind: "text",
       model,
@@ -1402,6 +1764,89 @@ async function buildSpec(jobKey) {
       temperature: floatOrNull($("audio-temperature").value),
       topK: intOrNull($("audio-top-k").value),
       topP: floatOrNull($("audio-top-p").value),
+    };
+  }
+  if (kind === "music") {
+    const description = $("prompt").value.trim();
+    if (!description) throw new Error("describe the music");
+    const describe = $("lyrics-source").value === "describe";
+    const lyrics = describe ? "" : $("lyrics").value.trim();
+    const lyricsPrompt = describe ? $("lyrics-prompt").value.trim() : "";
+    if (describe && !lyricsPrompt) throw new Error("say what the song should be about");
+    if (!describe && !lyrics) throw new Error("write the lyrics ([instrumental] for none)");
+    // Written lyrics stream back into the "Written lyrics" box.
+    $("lyrics-written").value = "";
+    $("lyrics-written-row").hidden = true;
+    const ace = isAceStep(model);
+    const reference = ace ? $("music-reference").files[0] : null;
+    const source = ace ? $("music-source").files[0] : null;
+    // A repaint names its span (from 0 when blank); a source alone is a cover.
+    const repaint = source && $("music-source-use").value === "repaint";
+    const plan = ace && !source && $("music-plan").checked;
+    return {
+      kind: "music",
+      model,
+      description,
+      lyrics,
+      lyricsPrompt: describe ? lyricsPrompt : null,
+      lyricsModel: describe ? $("lyrics-model").value : null,
+      seconds: floatOrNull($("music-seconds").value),
+      seed: intOrNull($("music-seed").value),
+      steps: intOrNull($("music-steps").value),
+      guidance: ace ? null : floatOrNull($("music-guidance").value),
+      referenceAudioUpload: reference ? await uploadMedia(reference, jobKey, "recording") : null,
+      plan: ace ? plan : null,
+      keepCaption: plan ? $("music-keep-caption").checked : null,
+      sourceAudioUpload: source ? await uploadMedia(source, jobKey, "source song") : null,
+      repaintStart: repaint ? (floatOrNull($("music-repaint-start").value) ?? 0) : null,
+      repaintEnd: repaint ? floatOrNull($("music-repaint-end").value) : null,
+      format: $("music-format").value,
+    };
+  }
+  if (kind === "character") {
+    const part = CHARACTER_PART[model];
+    const prompt = $("prompt").value.trim();
+    if (["outfit", "motion"].includes(part) && !prompt) {
+      throw new Error(`describe the ${part === "outfit" ? "clothing" : "motion"}`);
+    }
+    if (part === "asset" && !pickedAssets() && !splitNames($("char-remove").value)) {
+      throw new Error("pick vault assets to add (List in the vault section) or name assets to take off");
+    }
+    if (part === "asset" && pickedAssets() && !vaultPassword()) throw new Error("enter the vault password");
+    const file = $("char-base").files[0];
+    const base =
+      currentCharacterBytes && $("char-chain").checked
+        ? bytesToBase64(currentCharacterBytes)
+        : file
+          ? await fileToBase64(file)
+          : null;
+    if (part === "motion" && !base) log("No character given: the motion goes on a default body.");
+    return {
+      kind: "character",
+      model,
+      part,
+      prompt,
+      character: base,
+      refImages: part === "body" && charPhotos.length ? await Promise.all(charPhotos.map(fileToBase64)) : null,
+      faceViews: part === "body" ? Number($("char-face-views").value) : null,
+      faceShape: part === "body" ? $("char-face-shape").value === "true" : null,
+      headViews: part === "body" ? $("char-head-views").value === "true" : null,
+      faceRefine: part === "body" ? $("char-face-refine").value === "true" : null,
+      hairStrands: part === "body" && $("char-hair-strands").files.length ? await fileToBase64($("char-hair-strands").files[0]) : null,
+      hairModel: part === "body" ? $("char-hair-model").value : null,
+      portrait: part === "body" && !charPhotos.length ? $("char-portrait").value === "true" : null,
+      controls: part === "body" ? parseControls($("char-controls").value) : null,
+      replace: part === "outfit" && $("char-replace").checked ? true : null,
+      seconds: part === "motion" ? parseSeconds($("char-seconds").value) : null,
+      waypoints: part === "motion" ? parseWaypoints($("char-path").value) : null,
+      steps: part === "motion" ? intOrNull($("char-steps").value) : null,
+      guidance: part === "motion" ? floatOrNull($("char-guidance").value) : null,
+      clipName: part === "motion" ? $("char-clip").value.trim() || null : null,
+      seed: intOrNull($("char-seed").value),
+      assets: part === "asset" ? pickedAssets() : null,
+      removeAssets: part === "asset" ? splitNames($("char-remove").value) : null,
+      // Every part re-fits worn vault assets: send the password when given.
+      password: vaultPassword() || null,
     };
   }
   if (kind === "image") {
@@ -1473,10 +1918,11 @@ async function buildSpec(jobKey) {
       spec.refImageSize = $("ref-image-size").value;
       spec.refCrop = $("ref-crop").value;
     }
-    if (isMinimaxFl2va(model)) {
+    if (isMinimaxFl2va(model) || takesRefs(model)) {
       const image = await inputImageBase64();
       if (image) spec.inputImage = image;
     }
+    if (isMinimaxModel(model) && $("last-frame").checked) spec.lastFrame = true;
     // Vault LoRAs, applied at runtime (stacked low-rank pairs, no refold).
     attachAdapters(spec, "video", model);
     return spec;
@@ -1652,6 +2098,8 @@ function progressText(stage) {
       return `Swapped frame ${stage.done}/${stage.total}`;
     case "audio":
       return `Generated ${(stage.ms / 1000).toFixed(1)}s of audio`;
+    case "bake":
+      return "Building the character";
     default:
       return JSON.stringify(stage);
   }
@@ -1719,6 +2167,12 @@ async function streamOnce(id, jobKey, cursor) {
       if (ev.type === "text") {
         // A sealed piece of the reply: open it and grow the assistant bubble.
         const piece = await openSealed(jobKey, base64ToBytes(ev.sealed));
+        if ($("kind").value === "music") {
+          // A music job's written lyrics, ahead of the song.
+          $("lyrics-written-row").hidden = false;
+          $("lyrics-written").value += new TextDecoder().decode(piece);
+          continue;
+        }
         const last = chat.at(-1);
         if (last?.role === "assistant") {
           last.content += new TextDecoder().decode(piece);
@@ -1805,24 +2259,44 @@ async function errorText(resp) {
 }
 
 // --- result rendering (fetch ciphertext -> open -> in-memory blob) ------------
-async function showResult(kind, result, jobKey) {
+async function showResult(kind, result, jobKey, exporting) {
   const resp = await fetch(result.resultUrl.replace(/^\//, ""), {
     headers: authHeaders({ "x-job-key-sha256": await keyProof(jobKey) }),
     cache: "no-store",
   });
   if (!resp.ok) throw new Error(await errorText(resp));
   const bytes = await openSealed(jobKey, new Uint8Array(await resp.arrayBuffer()));
+  if (exporting) {
+    // A file to save; the shown character (and its download link) stays.
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([bytes], { type: "text/plain" }));
+    a.download = `${(exporting.clip ?? "motion").replace(/[^\w.-]+/g, "_")}.${exporting.format}`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+    log(`Exported ${a.download}`);
+    return;
+  }
   if (kind === "text") {
     // The sealed reply artifact is authoritative (the stream is best effort).
     const last = chat.at(-1);
-    if (last?.role === "assistant") last.content = new TextDecoder().decode(bytes);
+    if (last?.role === "assistant") {
+      const reply = new TextDecoder().decode(bytes);
+      last.content = last.options ? decisionText(reply, last.options) : reply;
+      delete last.options;
+    }
     renderChat();
     bytes.fill(0);
     return;
   }
-  const { mime, ext } = { image: { mime: "image/png", ext: "png" }, audio: { mime: "audio/wav", ext: "wav" } }[
-    kind
-  ] ?? { mime: "video/mp4", ext: "mp4" };
+  const { mime, ext } = {
+    image: { mime: "image/png", ext: "png" },
+    audio: { mime: "audio/wav", ext: "wav" },
+    // A song is WAV ("RIFF") or M4A (an MP4 box).
+    music: bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+      ? { mime: "audio/wav", ext: "wav" }
+      : { mime: "audio/mp4", ext: "m4a" },
+    character: { mime: "model/gltf-binary", ext: "glb" },
+  }[kind] ?? { mime: "video/mp4", ext: "mp4" };
   const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
   const img = $("image-out");
   const video = $("video-out");
@@ -1832,7 +2306,10 @@ async function showResult(kind, result, jobKey) {
     el.removeAttribute("src");
     el.hidden = true;
   }
-  if (kind === "audio") {
+  if (kind !== "character") $("character-out").hidden = true;
+  if (kind === "character") {
+    await showCharacter(bytes);
+  } else if (kind === "audio" || kind === "music") {
     audio.src = url;
     audio.hidden = false;
   } else if (kind === "image") {
@@ -2034,7 +2511,9 @@ async function resumeOrphanJob() {
 resumeOrphanJob();
 
 async function generate() {
-  const kind = $("kind").value;
+  const exporting = exportRequest;
+  exportRequest = null;
+  const kind = exporting ? "character" : $("kind").value;
   $("fields").disabled = true;
   const t0 = performance.now();
   genStart = t0; // stamp every log line with elapsed-from-submit (see `stamp`)
@@ -2051,7 +2530,7 @@ async function generate() {
       renderChat();
       $("prompt").value = "";
     }
-    const spec = await buildSpec(jobKey);
+    const spec = await buildSpec(jobKey, exporting);
     // Coopmat is opt-OUT: only send the flag when the user unticked it (the
     // server treats absent as "use default"). A no-op on GPUs without support.
     if (!$("coopmat").checked) spec.disableCoopmat = true;
@@ -2081,7 +2560,14 @@ async function generate() {
     // The reply's node is where the next turn continues (none kept: the next
     // turn re-sends the history as a new root).
     if (kind === "text" && session) session.node = result.text?.sessionNode ?? null;
-    await showResult(kind, result, jobKey);
+    await showResult(kind, result, jobKey, exporting);
+    // The lossless last frame becomes the next clip's first frame.
+    if (result.lastFrame) {
+      const png = await openSealed(jobKey, base64ToBytes(result.lastFrame));
+      inputImage = new File([png], "last frame.png", { type: "image/png" });
+      renderInputImage();
+      log("Last frame kept as the next clip's first frame (16-bit PNG)");
+    }
     const secs = ((performance.now() - t0) / 1000).toFixed(1);
     const seed = result.seed != null ? `seed ${result.seed}, ` : "";
     const t = result.text;
@@ -2106,6 +2592,7 @@ async function generate() {
     }
     // A failed job leaves no earlier result on show as if it were this one's.
     if (kind !== "text") {
+      // A failed character part keeps the character shown: the next try builds on it.
       for (const id of ["image-out", "video-out", "audio-out", "download"]) $(id).hidden = true;
     }
     setStatus(`Failed: ${e.message ?? e}`);

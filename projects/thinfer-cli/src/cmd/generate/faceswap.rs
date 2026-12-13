@@ -148,4 +148,5 @@ pub async fn run_faceswap(args: GenerateFaceSwap) -> Result<(), String> {
         vram,
     )
     .await
+    .map(drop)
 }

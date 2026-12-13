@@ -29,7 +29,7 @@ use crate::llm::decoder::{
 };
 pub use crate::llm::decoder::{LlmError, LlmState, Output, PhaseTimes, Want};
 use crate::llm::experts::ExpertTensors;
-use crate::llm::kernels::{Act, LlmPipelines, act_bytes};
+use crate::llm::kernels::{Act, LlmPipelines, Mask, act_bytes};
 
 #[derive(Clone, Debug)]
 pub struct Gemma4Config {
@@ -469,6 +469,7 @@ impl Blocks for Gemma4 {
             window,
             ring,
             1.0,
+            Mask::Causal,
         )?;
         let o = s.alloc(act_bytes(t, hd))?;
         p.gemv(

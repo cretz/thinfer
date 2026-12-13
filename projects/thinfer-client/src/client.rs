@@ -159,6 +159,9 @@ pub enum Update<'a> {
 pub struct Finished {
     pub result: JobResult,
     pub tool_calls: Vec<ToolCall>,
+    /// A video's last frame as a 16-bit PNG, when the spec asked
+    /// (`VideoSpec.lastFrame`). Zeroed on drop.
+    pub last_frame: Option<Zeroizing<Vec<u8>>>,
 }
 
 /// A finished job's output, decrypted.
@@ -169,6 +172,9 @@ pub struct Output {
     /// A text reply's tool calls (empty unless `finish_reason` is
     /// `ToolCalls`).
     pub tool_calls: Vec<ToolCall>,
+    /// A video's last frame as a 16-bit PNG, when the spec asked
+    /// (`VideoSpec.lastFrame`). Zeroed on drop.
+    pub last_frame: Option<Zeroizing<Vec<u8>>>,
 }
 
 impl Output {
@@ -322,6 +328,7 @@ impl Client {
             result: finished.result,
             artifact,
             tool_calls: finished.tool_calls,
+            last_frame: finished.last_frame,
         })
     }
 
@@ -385,7 +392,16 @@ impl Client {
                         }
                         None => Vec::new(),
                     };
-                    return Ok(Finished { result, tool_calls });
+                    let last_frame = result
+                        .last_frame
+                        .as_ref()
+                        .map(|sealed| jobkey::open_b64(&job.key, sealed))
+                        .transpose()?;
+                    return Ok(Finished {
+                        result,
+                        tool_calls,
+                        last_frame,
+                    });
                 }
                 // The stream ended or broke before a terminal event.
                 Ok(None) | Err(Error::Transport(_)) if retries < RECONNECTS => {

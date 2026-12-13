@@ -818,6 +818,7 @@ fn qk_norm_rope_case(rot_pairs: u32) {
         };
         assert!(acc.gemm_nvfp4(&plain).expect("gemm"), "gemm declined");
         let separate = ElementwiseOp::QkNormRope {
+            norm: true,
             headwise: false,
             q_only: false,
             qkv: addr(&product),

@@ -439,6 +439,7 @@ impl Job<'_> {
             audio: None,
             session: None,
             tool_calls: Vec::new(),
+            last_frame: None,
             output: req.output.clone(),
             width,
             height,

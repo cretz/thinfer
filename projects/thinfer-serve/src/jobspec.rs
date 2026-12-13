@@ -148,6 +148,7 @@ pub fn spec_into_request(
                 session,
                 tools: s.tools,
                 tool_choice: s.tool_choice.unwrap_or_default(),
+                decision: s.decision,
             };
             req.validate()?;
             Ok(Built {
@@ -192,6 +193,63 @@ pub fn spec_into_request(
             };
             req.validate()?;
             Ok(Built::new(JobRequest::Audio(req), disable_coopmat))
+        }
+        JobSpec::Character(s) => {
+            let req = thinfer_app::character::request_from_spec(
+                s,
+                b64_decode,
+                config.budget()?,
+                config.resolved_vault_dir(),
+                dir.join("character.glb"),
+            )?;
+            Ok(Built::new(
+                JobRequest::Character(Box::new(req)),
+                disable_coopmat,
+            ))
+        }
+        JobSpec::Music(s) => {
+            // A large recording arrives as a sealed upload, kept sealed until
+            // the job decodes it.
+            let reference = match (s.reference_audio_upload, s.reference_audio) {
+                (Some(uid), _) => Some(uploads.consume(&uid, job_id, dir, key)?),
+                (None, Some(b64)) => Some(VideoInput::Ram(b64_decode("referenceAudio", &b64)?)),
+                (None, None) => None,
+            };
+            let source = match (s.source_audio_upload, s.source_audio) {
+                (Some(uid), _) => Some(uploads.consume(&uid, job_id, dir, key)?),
+                (None, Some(b64)) => Some(VideoInput::Ram(b64_decode("sourceAudio", &b64)?)),
+                (None, None) => None,
+            };
+            let repaint = (s.repaint_start.is_some() || s.repaint_end.is_some()).then_some(
+                thinfer_app::music::Span {
+                    start: s.repaint_start.unwrap_or(0.0),
+                    end: s.repaint_end,
+                },
+            );
+            let req = thinfer_app::music::MusicRequest::new(
+                s.model,
+                s.description,
+                s.lyrics,
+                s.lyrics_prompt,
+                s.lyrics_model,
+                s.seconds,
+                s.seed,
+                s.steps,
+                s.guidance,
+                reference,
+                source,
+                repaint,
+                s.plan,
+                s.keep_caption,
+                s.format,
+                config.music_budget()?,
+                dir.join(format!(
+                    "output.{}",
+                    s.format.unwrap_or_default().extension()
+                )),
+            );
+            req.validate()?;
+            Ok(Built::new(JobRequest::Music(req), disable_coopmat))
         }
         JobSpec::Image(s) => {
             let model = s.model.unwrap_or(ImageModelId::DEFAULT);
@@ -281,6 +339,7 @@ pub fn spec_into_request(
                 audio: s.audio.unwrap_or(true),
                 upscale: s.upscale.unwrap_or(model.two_stage_default()),
                 super_res: s.super_res,
+                last_frame: s.last_frame.unwrap_or(false),
                 audio_hq: s.audio_hq.unwrap_or(false),
                 vae_encode_f32: s.vae_encode_f32.unwrap_or(false),
                 bf16_gemm: s.bf16_gemm.unwrap_or(false),

@@ -14,8 +14,8 @@ use zeroize::Zeroizing;
 
 use super::TEXT_LEN;
 use crate::llm::decoder::LlmError;
-use crate::llm::dense::{DenseStack, Io, Rows, StackDims, bf16_row, rope_rows};
-use crate::llm::kernels::{LlmPipelines, act_bytes};
+use crate::llm::dense::{DenseStack, Io, Names, Rows, StackDims, rope_rows, table_row};
+use crate::llm::kernels::{LlmPipelines, Mask, act_bytes};
 
 /// `text_encoder/config.json`.
 pub const ENCODER: StackDims = StackDims {
@@ -27,6 +27,7 @@ pub const ENCODER: StackDims = StackDims {
     ffn: 6144,
     eps: 1e-6,
     rope_theta: 1_000_000.0,
+    qk_norm: true,
 };
 
 const EMBED: &str = "model.embed_tokens.weight";
@@ -41,7 +42,7 @@ impl TextEncoder {
         residency: &WeightResidency<S>,
     ) -> Result<Self, LlmError> {
         Ok(Self {
-            stack: DenseStack::load(backend, residency, "model", ENCODER).await?,
+            stack: DenseStack::load(backend, residency, Names::Hf("model"), ENCODER).await?,
         })
     }
 
@@ -64,7 +65,7 @@ impl TextEncoder {
         let t = ids.len() as u32;
         let mut x = Zeroizing::new(vec![0f32; ids.len() * h]);
         for (i, &id) in ids.iter().enumerate() {
-            bf16_row(residency.source(), EMBED, id, &mut x[i * h..(i + 1) * h]).await?;
+            table_row(residency.source(), EMBED, id, &mut x[i * h..(i + 1) * h]).await?;
         }
         let views = self.stack.views(residency, backend).await?;
         let kv = self.stack.kv(ws, t)?;
@@ -81,8 +82,19 @@ impl TextEncoder {
             s.import_copy(rb.as_buf_ref()),
             s.import_copy(ob.as_buf_ref()),
         );
-        self.stack
-            .encode(&s, p, &views, &kv, ri, xi, t, 0, oi, Rows::All)?;
+        self.stack.encode(
+            &s,
+            p,
+            &views,
+            &kv,
+            Some(ri),
+            xi,
+            t,
+            0,
+            oi,
+            Rows::All,
+            Mask::Causal,
+        )?;
         let rows = Zeroizing::new(io.submit_read(s, &ob, ids.len() * h).await?);
         out[..rows.len()].copy_from_slice(&rows);
         Ok(out)

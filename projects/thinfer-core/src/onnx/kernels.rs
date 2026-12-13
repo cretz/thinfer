@@ -115,31 +115,108 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 }
 "#;
 
-/// Gemm: `out[M,N] = A[M,K] @ B + C`. `trans_b`: B is `[N,K]` (1) or `[K,N]`
-/// (0). `has_bias`: add per-N bias C (broadcast over M). alpha/beta fixed to 1.
-/// Bindings: 0=a, 1=b, 2=bias, 3=out, 4=uniform.
+/// Gemm: `out[M,N] = A[M,K] @ B + C`, batched over the dispatch's z (A and
+/// out contiguous per batch; B advances `b_bstride` elements per batch, 0 =
+/// one B shared by every batch). `trans_b`: B is `[N,K]` (1) or `[K,N]` (0).
+/// `has_bias`: add per-N bias C (broadcast over M). alpha/beta fixed to 1.
+/// 128x64 output tiles through k-major workgroup memory, 8x4 outputs per
+/// thread held in eight vec4 accumulators (no dynamically indexed arrays:
+/// those spill; measured on an RTX 5070 Laptop, 4.5 TFLOP/s against 1.3 for
+/// 64x64 tiles of scalar 4x4 and 3.5 for 128x128 of 8x8, which ran out of
+/// registers); dispatch with `exec::gemm_workgroups`. Bindings: 0=a, 1=b,
+/// 2=bias, 3=out, 4=uniform.
 pub const GEMM: &str = r#"
-struct U { m: u32, n: u32, k: u32, trans_b: u32, has_bias: u32, _p0: u32, _p1: u32, _p2: u32 };
+struct U { m: u32, n: u32, k: u32, trans_b: u32, has_bias: u32, b_bstride: u32, _p0: u32, _p1: u32 };
 @group(0) @binding(0) var<storage, read> a: array<f32>;
 @group(0) @binding(1) var<storage, read> b: array<f32>;
 @group(0) @binding(2) var<storage, read> bias: array<f32>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
 @group(0) @binding(4) var<uniform> u: U;
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
-  let i = gid.y * (ng.x * 64u) + gid.x;
-  if (i >= u.m * u.n) { return; }
-  let col = i % u.n;
-  let row = i / u.n;
-  var acc: f32 = 0.0;
-  for (var kk: u32 = 0u; kk < u.k; kk = kk + 1u) {
-    let av = a[row * u.k + kk];
-    var bv: f32;
-    if (u.trans_b == 1u) { bv = b[col * u.k + kk]; } else { bv = b[kk * u.n + col]; }
-    acc = fma(av, bv, acc);
+// k-major tiles: [16 k][128 rows] of A and [16 k][64 cols] of B, so a
+// thread's 8 rows and its 4 columns sit together (vector reads).
+var<workgroup> ta: array<f32, 2048>;
+var<workgroup> tb: array<f32, 1024>;
+@compute @workgroup_size(16, 16)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let row0 = wid.y * 128u;
+  let col0 = wid.x * 64u;
+  let a_off = wid.z * u.m * u.k;
+  let b_off = wid.z * u.b_bstride;
+  let o_off = wid.z * u.m * u.n;
+  let t = lid.y * 16u + lid.x;
+  // This thread's outputs: rows 8 ty .. +8, columns 4 tx .. +4.
+  var acc0 = vec4<f32>(0.0);
+  var acc1 = vec4<f32>(0.0);
+  var acc2 = vec4<f32>(0.0);
+  var acc3 = vec4<f32>(0.0);
+  var acc4 = vec4<f32>(0.0);
+  var acc5 = vec4<f32>(0.0);
+  var acc6 = vec4<f32>(0.0);
+  var acc7 = vec4<f32>(0.0);
+  // Loads: A's rows t / 4 and 64 + t / 4, k 4 (t % 4) .. +4; B's k t / 16,
+  // columns 4 (t % 16) .. +4 (or for B [N, K]: column t / 4, k 4 (t % 4)).
+  let lr = t / 4u;
+  let lk = 4u * (t % 4u);
+  let bk = t / 16u;
+  let bc = 4u * (t % 16u);
+  for (var k0: u32 = 0u; k0 < u.k; k0 = k0 + 16u) {
+    for (var h: u32 = 0u; h < 2u; h = h + 1u) {
+      let r = lr + 64u * h;
+      let gr = row0 + r;
+      for (var e: u32 = 0u; e < 4u; e = e + 1u) {
+        var v: f32 = 0.0;
+        if (gr < u.m && k0 + lk + e < u.k) { v = a[a_off + gr * u.k + k0 + lk + e]; }
+        ta[(lk + e) * 128u + r] = v;
+      }
+    }
+    if (u.trans_b == 1u) {
+      let gc = col0 + lr;
+      for (var e: u32 = 0u; e < 4u; e = e + 1u) {
+        var v: f32 = 0.0;
+        if (gc < u.n && k0 + lk + e < u.k) { v = b[b_off + gc * u.k + k0 + lk + e]; }
+        tb[(lk + e) * 64u + lr] = v;
+      }
+    } else {
+      let gk = k0 + bk;
+      for (var e: u32 = 0u; e < 4u; e = e + 1u) {
+        var v: f32 = 0.0;
+        if (gk < u.k && col0 + bc + e < u.n) { v = b[b_off + gk * u.n + col0 + bc + e]; }
+        tb[bk * 64u + bc + e] = v;
+      }
+    }
+    workgroupBarrier();
+    let ra = 8u * lid.y;
+    let cb = 4u * lid.x;
+    for (var kk: u32 = 0u; kk < 16u; kk = kk + 1u) {
+      let ai = kk * 128u + ra;
+      let bi = kk * 64u + cb;
+      let a0 = vec4<f32>(ta[ai], ta[ai + 1u], ta[ai + 2u], ta[ai + 3u]);
+      let a1 = vec4<f32>(ta[ai + 4u], ta[ai + 5u], ta[ai + 6u], ta[ai + 7u]);
+      let bv = vec4<f32>(tb[bi], tb[bi + 1u], tb[bi + 2u], tb[bi + 3u]);
+      acc0 = fma(vec4<f32>(a0.x), bv, acc0);
+      acc1 = fma(vec4<f32>(a0.y), bv, acc1);
+      acc2 = fma(vec4<f32>(a0.z), bv, acc2);
+      acc3 = fma(vec4<f32>(a0.w), bv, acc3);
+      acc4 = fma(vec4<f32>(a1.x), bv, acc4);
+      acc5 = fma(vec4<f32>(a1.y), bv, acc5);
+      acc6 = fma(vec4<f32>(a1.z), bv, acc6);
+      acc7 = fma(vec4<f32>(a1.w), bv, acc7);
+    }
+    workgroupBarrier();
   }
-  if (u.has_bias == 1u) { acc = acc + bias[col]; }
-  out[i] = acc;
+  let rows = array<vec4<f32>, 8>(acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7);
+  for (var i: u32 = 0u; i < 8u; i = i + 1u) {
+    let row = row0 + 8u * lid.y + i;
+    if (row >= u.m) { continue; }
+    for (var j: u32 = 0u; j < 4u; j = j + 1u) {
+      let col = col0 + 4u * lid.x + j;
+      if (col < u.n) {
+        var v = rows[i][j];
+        if (u.has_bias == 1u) { v = v + bias[col]; }
+        out[o_off + row * u.n + col] = v;
+      }
+    }
+  }
 }
 "#;
 
@@ -232,8 +309,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 
 /// Elementwise unary activation. `kind`: 0 relu, 1 sigmoid, 2 tanh, 3 leakyrelu
 /// (alpha), 4 identity-clip[0,1], 5 sqrt, 6 hardsigmoid (clip(alpha*x+beta,0,1)),
-/// 7 clip (clamp to [alpha, beta]). Bindings: 0=x, 1=out, 2=uniform.
+/// 7 clip (clamp to [alpha, beta]), 8 reciprocal, 9 exp, 10 erf. Bindings:
+/// 0=x, 1=out, 2=uniform.
 pub const UNARY: &str = r#"
+// Abramowitz & Stegun 7.1.26 (|error| < 1.5e-7).
+fn erf_f32(v: f32) -> f32 {
+  let x = abs(v);
+  let t = 1.0 / (1.0 + 0.3275911 * x);
+  let p = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+  return sign(v) * (1.0 - p * exp(-x * x));
+}
 struct U { total: u32, kind: u32, alpha: f32, beta: f32 };
 @group(0) @binding(0) var<storage, read> x: array<f32>;
 @group(0) @binding(1) var<storage, read_write> out: array<f32>;
@@ -253,6 +338,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     case 5u: { r = sqrt(v); }
     case 6u: { r = clamp(u.alpha * v + u.beta, 0.0, 1.0); }
     case 8u: { r = 1.0 / v; }
+    case 9u: { r = exp(v); }
+    case 10u: { r = erf_f32(v); }
+    case 11u: {
+      // Range-reduced first (2 pi split in two, Cody-Waite): sin of large
+      // arguments loses precision on GPUs.
+      let k = round(v * 0.15915494);
+      r = sin((v - k * 6.28125) - k * 0.0019353072);
+    }
     default: { r = clamp(v, u.alpha, u.beta); }
   }
   out[i] = r;
@@ -430,7 +523,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
   let outer = i / u.astride;
   let base = outer * u.alen * u.astride + inner;
   var s: f32 = 0.0;
-  // mode 0 sum, 1 mean, 2 L2 norm.
+  // mode 0 sum, 1 mean, 2 L2 norm, 3 max.
+  if (u.mode == 3u) {
+    var mx: f32 = x[base];
+    for (var j: u32 = 1u; j < u.alen; j = j + 1u) { mx = max(mx, x[base + j * u.astride]); }
+    out[i] = mx;
+    return;
+  }
   if (u.mode == 2u) {
     for (var j: u32 = 0u; j < u.alen; j = j + 1u) { let v = x[base + j * u.astride]; s = s + v * v; }
     out[i] = sqrt(s);
@@ -678,6 +777,44 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 }
 "#;
 
+/// AveragePool 2D (NCHW) with kernel/stride/pad (no dilation, floor mode).
+/// `count_include_pad` 1 divides by the full window. Bindings: 0=x, 1=out,
+/// 2=uniform.
+pub const AVGPOOL: &str = r#"
+struct U {
+  total: u32, n: u32, c: u32, h: u32, w: u32, ho: u32, wo: u32,
+  kh: u32, kw: u32, stride_h: u32, stride_w: u32, pad_h: u32, pad_w: u32,
+  include_pad: u32, _p: u32,
+};
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<f32>;
+@group(0) @binding(2) var<uniform> u: U;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
+  let i = gid.y * (ng.x * 64u) + gid.x;
+  if (i >= u.total) { return; }
+  let ow = i % u.wo;
+  let oh = (i / u.wo) % u.ho;
+  let c = (i / (u.wo * u.ho)) % u.c;
+  let no = i / (u.wo * u.ho * u.c);
+  let base = (no * u.c + c) * u.h * u.w;
+  var acc: f32 = 0.0;
+  var cnt: u32 = 0u;
+  for (var r: u32 = 0u; r < u.kh; r = r + 1u) {
+    let ih_s = i32(oh * u.stride_h + r) - i32(u.pad_h);
+    if (ih_s < 0 || ih_s >= i32(u.h)) { continue; }
+    for (var s: u32 = 0u; s < u.kw; s = s + 1u) {
+      let iw_s = i32(ow * u.stride_w + s) - i32(u.pad_w);
+      if (iw_s < 0 || iw_s >= i32(u.w)) { continue; }
+      acc = acc + x[base + u32(ih_s) * u.w + u32(iw_s)];
+      cnt = cnt + 1u;
+    }
+  }
+  if (u.include_pad != 0u) { cnt = u.kh * u.kw; }
+  out[i] = acc / f32(max(cnt, 1u));
+}
+"#;
+
 /// MaxPool 2D (NCHW) with kernel/stride/pad/dilation. Bindings: 0=x, 1=out,
 /// 2=uniform.
 pub const MAXPOOL: &str = r#"
@@ -709,5 +846,409 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     }
   }
   out[i] = m;
+}
+"#;
+
+/// Softmax over the last axis: one 256-thread workgroup per row (max, sum of
+/// exponentials, normalize: three passes over the row, the last two reading
+/// it from cache). Rows index `wid.x + 65535 * wid.y`.
+/// Bindings: 0=x, 1=out, 2=uniform `{rows, n}`.
+pub const SOFTMAX: &str = r#"
+struct U { rows: u32, n: u32 };
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<f32>;
+@group(0) @binding(2) var<uniform> u: U;
+var<workgroup> red: array<f32, 256>;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let row = wid.x + 65535u * wid.y;
+  if (row >= u.rows) { return; }
+  let base = row * u.n;
+  let t = lid.x;
+  var m: f32 = -3.4e38;
+  for (var i: u32 = t; i < u.n; i = i + 256u) { m = max(m, x[base + i]); }
+  red[t] = m;
+  workgroupBarrier();
+  for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+    if (t < s) { red[t] = max(red[t], red[t + s]); }
+    workgroupBarrier();
+  }
+  let mx = red[0];
+  workgroupBarrier();
+  var acc: f32 = 0.0;
+  for (var i: u32 = t; i < u.n; i = i + 256u) { acc = acc + exp(x[base + i] - mx); }
+  red[t] = acc;
+  workgroupBarrier();
+  for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+    if (t < s) { red[t] = red[t] + red[t + s]; }
+    workgroupBarrier();
+  }
+  let inv = 1.0 / red[0];
+  for (var i: u32 = t; i < u.n; i = i + 256u) { out[base + i] = exp(x[base + i] - mx) * inv; }
+}
+"#;
+
+/// LayerNormalization / RMSNormalization over the last axis: rows of `tpr`
+/// threads (a power of two, 32..256, the row length rounded up), `256 / tpr`
+/// rows per workgroup, so short rows (DiffLocks' 64-wide q / k heads) keep
+/// every thread busy. Per row: mean, then the mean square of the deviations,
+/// then `(x - mean) / sqrt(var + eps) * scale + bias` (the last two passes
+/// read the row from cache). `flags`: bit 0 = scale, bit 1 = bias present
+/// (absent ones are bound to `x` and unread), bit 2 = RMS (no mean taken).
+/// Workgroups index `wid.x + 65535 * wid.y`.
+/// Bindings: 0=x, 1=scale, 2=bias, 3=out, 4=uniform `{rows, n, eps, flags, tpr}`.
+pub const LAYER_NORM: &str = r#"
+struct U { rows: u32, n: u32, eps: f32, flags: u32, tpr: u32 };
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> scale: array<f32>;
+@group(0) @binding(2) var<storage, read> bias: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@group(0) @binding(4) var<uniform> u: U;
+var<workgroup> red: array<f32, 256>;
+// Sum over this thread's row segment (`seg0` .. + tpr) of red; every thread
+// of the workgroup takes part in the barriers.
+fn total(t: u32, seg0: u32, v: f32) -> f32 {
+  red[t] = v;
+  workgroupBarrier();
+  for (var s: u32 = u.tpr / 2u; s > 0u; s = s >> 1u) {
+    if (t - seg0 < s) { red[t] = red[t] + red[t + s]; }
+    workgroupBarrier();
+  }
+  let r = red[seg0];
+  workgroupBarrier();
+  return r;
+}
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let t = lid.x;
+  let lt = t % u.tpr;
+  let seg0 = t - lt;
+  let row = (wid.x + 65535u * wid.y) * (256u / u.tpr) + t / u.tpr;
+  let live = row < u.rows;
+  let base = row * u.n;
+  let inv_n = 1.0 / f32(u.n);
+  var acc: f32 = 0.0;
+  if (live) { for (var i: u32 = lt; i < u.n; i = i + u.tpr) { acc = acc + x[base + i]; } }
+  var mean = total(t, seg0, acc) * inv_n;
+  if ((u.flags & 4u) != 0u) { mean = 0.0; }
+  acc = 0.0;
+  if (live) {
+    for (var i: u32 = lt; i < u.n; i = i + u.tpr) { let d = x[base + i] - mean; acc = acc + d * d; }
+  }
+  let sd = sqrt(total(t, seg0, acc) * inv_n + u.eps);
+  if (!live) { return; }
+  for (var i: u32 = lt; i < u.n; i = i + u.tpr) {
+    var y = (x[base + i] - mean) / sd;
+    if ((u.flags & 1u) != 0u) { y = y * scale[i]; }
+    if ((u.flags & 2u) != 0u) { y = y + bias[i]; }
+    out[base + i] = y;
+  }
+}
+"#;
+
+/// Rotary embedding, rotate-half form, of x's first `2 * half` dims (the
+/// rest pass through): with `x1, x2` its two halves, `y1 = x1 c - x2 s`,
+/// `y2 = x2 c + x1 s`. Rows = every leading index of x; `c`, `s` hold `half`
+/// values per row (per token and head: tables need not be shared across
+/// heads). One thread per output element.
+/// Bindings: 0=x, 1=cos, 2=sin, 3=out, 4=uniform `{total, d, half}`.
+pub const ROTARY: &str = r#"
+struct U { total: u32, d: u32, half: u32 };
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> c: array<f32>;
+@group(0) @binding(2) var<storage, read> s: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@group(0) @binding(4) var<uniform> u: U;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
+  let i = gid.y * (ng.x * 64u) + gid.x;
+  if (i >= u.total) { return; }
+  let r = i / u.d;
+  let e = i - r * u.d;
+  let base = r * u.d;
+  if (e < u.half) {
+    let t = r * u.half + e;
+    out[i] = x[i] * c[t] - x[base + e + u.half] * s[t];
+  } else if (e < 2u * u.half) {
+    let j = e - u.half;
+    let t = r * u.half + j;
+    out[i] = x[i] * c[t] + x[base + j] * s[t];
+  } else {
+    out[i] = x[i];
+  }
+}
+"#;
+
+/// 2D neighborhood attention (Hassani et al.; NATTEN's `na2d`): every query
+/// cell attends to the `ks x ks` window around it, shifted inside the grid at
+/// the borders; scale 1 (the caller scales q and k). q, k, v, out:
+/// `[h, w, heads, d]`. One workgroup per (cell, head); `ks * ks <= 64`,
+/// `d <= 128`.
+pub const NEIGHBORHOOD_ATTENTION: &str = r#"
+struct U { h: u32, w: u32, heads: u32, d: u32, ks: u32, rows: u32 };
+@group(0) @binding(0) var<storage, read> q: array<f32>;
+@group(0) @binding(1) var<storage, read> k: array<f32>;
+@group(0) @binding(2) var<storage, read> v: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@group(0) @binding(4) var<uniform> u: U;
+var<workgroup> qs: array<f32, 128>;
+var<workgroup> lg: array<f32, 64>;
+var<workgroup> base: array<u32, 64>;
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let row = wid.x + 65535u * wid.y;
+  if (row >= u.rows) { return; }
+  let t = lid.x;
+  let head = row % u.heads;
+  let pix = row / u.heads;
+  let y = i32(pix / u.w);
+  let x = i32(pix % u.w);
+  let half = i32(u.ks / 2u);
+  let sy = u32(clamp(y - half, 0, i32(u.h) - i32(u.ks)));
+  let sx = u32(clamp(x - half, 0, i32(u.w) - i32(u.ks)));
+  let qb = (pix * u.heads + head) * u.d;
+  for (var e: u32 = t; e < u.d; e = e + 64u) { qs[e] = q[qb + e]; }
+  let n = u.ks * u.ks;
+  if (t < n) {
+    let kp = (sy + t / u.ks) * u.w + sx + t % u.ks;
+    base[t] = (kp * u.heads + head) * u.d;
+  }
+  workgroupBarrier();
+  if (t < n) {
+    var s: f32 = 0.0;
+    let kb = base[t];
+    for (var e: u32 = 0u; e < u.d; e = e + 1u) { s = s + qs[e] * k[kb + e]; }
+    lg[t] = s;
+  }
+  workgroupBarrier();
+  if (t == 0u) {
+    var m: f32 = -3.4e38;
+    for (var i: u32 = 0u; i < n; i = i + 1u) { m = max(m, lg[i]); }
+    var z: f32 = 0.0;
+    for (var i: u32 = 0u; i < n; i = i + 1u) { let p = exp(lg[i] - m); lg[i] = p; z = z + p; }
+    let inv = 1.0 / z;
+    for (var i: u32 = 0u; i < n; i = i + 1u) { lg[i] = lg[i] * inv; }
+  }
+  workgroupBarrier();
+  for (var e: u32 = t; e < u.d; e = e + 64u) {
+    var acc: f32 = 0.0;
+    for (var i: u32 = 0u; i < n; i = i + 1u) { acc = acc + lg[i] * v[base[i] + e]; }
+    out[qb + e] = acc;
+  }
+}
+"#;
+
+/// Largest head dim [`attention`] takes: its output accumulators are
+/// registers (4 rows x `d` rounded up to the v slices, per 16 threads), past
+/// this they spill.
+pub const ATTENTION_MAX_D: u32 = 160;
+
+/// Fused attention (online softmax, FlashAttention-2 style) for head dim
+/// `d`: ONNX `Attention`'s 3-D form, `q [b, tq, heads * d]` over
+/// `k, v [b, tk, heads * d]` to `[b, tq, heads * d]`, no mask; no score map
+/// is ever stored. One 16x16 workgroup per 64 query rows of one head
+/// (x = row tile, y = head, z = batch). Per 64-key block: scores as a 64x64
+/// tile GEMM over 16-deep slices of q and k (4x4 per thread), the row max and
+/// sum over the 16 threads sharing a row, the probabilities to workgroup
+/// memory, then `o += p v` over 64-column slices of v (the last 32 or 16
+/// when that holds the remainder), each thread holding 4 rows x 4 (2, 1) columns of every slice
+/// in named registers (generated per `d`). Workgroup memory 32 KiB.
+/// Bindings: 0=q, 1=k, 2=v, 3=out, 4=uniform `{tq, tk, heads, scale}`.
+pub fn attention(d: u32) -> String {
+    const ROWS: [&str; 4] = ["x", "y", "z", "w"];
+    const LANES: [&str; 4] = ["x", "y", "z", "w"];
+    let (mut decl, mut rescale, mut pv, mut store) =
+        (String::new(), String::new(), String::new(), String::new());
+    let (mut c, mut c0) = (0, 0);
+    while c0 < d {
+        // Slice width: 64 columns, the last one only as wide as it must be
+        // (80 = 64 + 16). Never more slices than that: each re-reads p and
+        // costs two barriers (d 40 as 32 + 16 ran 36% slower than one 64).
+        let w = match d - c0 {
+            r if r > 32 => 64,
+            r if r > 16 => 32,
+            _ => 16,
+        };
+        let n = w / 16; // columns per thread
+        let ty = if n == 1 {
+            "f32".to_string()
+        } else {
+            format!("vec{n}<f32>")
+        };
+        let per = w / 4; // staged values per thread
+        for (i, r) in ROWS.iter().enumerate() {
+            decl += &format!("  var o{c}_{i} = {ty}(0.0);\n");
+            rescale += &format!("    o{c}_{i} = o{c}_{i} * al.{r};\n");
+            store += &format!(
+                "  {{ let r = row0 + 4u * ty + {i}u;\n    if (r < u.tq) {{\n      \
+                 let de = {c0}u + {n}u * tx;\n      let ob = qb + r * hd + de;\n"
+            );
+            for (j, lane) in LANES.iter().take(n as usize).enumerate() {
+                let o = if n == 1 {
+                    format!("o{c}_{i}")
+                } else {
+                    format!("o{c}_{i}.{lane}")
+                };
+                store +=
+                    &format!("      if (de + {j}u < D) {{ out[ob + {j}u] = {o} * inv.{r}; }}\n");
+            }
+            store += "    }\n  }\n";
+        }
+        let vv = (0..n)
+            .map(|j| format!("vs[vi + {j}u]"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        pv += &format!(
+            "    for (var e: u32 = 0u; e < {per}u; e = e + 1u) {{\n      \
+             let vc = {per}u * (t % 4u) + e;\n      let de = {c0}u + vc;\n      \
+             var x: f32 = 0.0;\n      \
+             if (vk < u.tk && de < D) {{ x = v[kb + vk * hd + de]; }}\n      \
+             vs[vr * {w}u + vc] = x;\n    }}\n    workgroupBarrier();\n    \
+             for (var kk: u32 = 0u; kk < 64u; kk = kk + 1u) {{\n      \
+             let pi = kk * 64u + 4u * ty;\n      \
+             let pr = vec4<f32>(sh[pi], sh[pi + 1u], sh[pi + 2u], sh[pi + 3u]);\n      \
+             let vi = kk * {w}u + {n}u * tx;\n      let vv = {ty}({vv});\n      \
+             o{c}_0 = fma({ty}(pr.x), vv, o{c}_0);\n      \
+             o{c}_1 = fma({ty}(pr.y), vv, o{c}_1);\n      \
+             o{c}_2 = fma({ty}(pr.z), vv, o{c}_2);\n      \
+             o{c}_3 = fma({ty}(pr.w), vv, o{c}_3);\n    }}\n    workgroupBarrier();\n"
+        );
+        c += 1;
+        c0 += w;
+    }
+    ATTENTION
+        .replace("__D__", &d.to_string())
+        .replace("__DECL__", &decl)
+        .replace("__RESCALE__", &rescale)
+        .replace("__PV__", &pv)
+        .replace("__STORE__", &store)
+}
+
+const ATTENTION: &str = r#"
+struct U { tq: u32, tk: u32, heads: u32, scale: f32 };
+@group(0) @binding(0) var<storage, read> q: array<f32>;
+@group(0) @binding(1) var<storage, read> k: array<f32>;
+@group(0) @binding(2) var<storage, read> v: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@group(0) @binding(4) var<uniform> u: U;
+const D: u32 = __D__u;
+// Scores phase: q slice [16 d][64 rows] at 0, k slice [16 d][64 keys] at
+// 1024. Then the block's probabilities [64 keys][64 rows].
+var<workgroup> sh: array<f32, 4096>;
+// The row reductions' partials [64 rows][16 threads], then a v slice
+// [64 keys][64 or 32 columns].
+var<workgroup> vs: array<f32, 4096>;
+@compute @workgroup_size(16, 16)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let tx = lid.x;
+  let ty = lid.y;
+  let t = ty * 16u + tx;
+  let row0 = wid.x * 64u;
+  let hd = u.heads * D;
+  let qb = wid.z * u.tq * hd + wid.y * D;
+  let kb = wid.z * u.tk * hd + wid.y * D;
+  // Staging: q / k row t / 4, d 4 (t % 4) .. +4; v key t / 4.
+  let lr = t / 4u;
+  let lk = 4u * (t % 4u);
+  let vr = t / 4u;
+  let lo = vec4<f32>(-3.0e38);
+  var m = lo;
+  var l = vec4<f32>(0.0);
+__DECL__
+  for (var k0: u32 = 0u; k0 < u.tk; k0 = k0 + 64u) {
+    var s0 = vec4<f32>(0.0);
+    var s1 = vec4<f32>(0.0);
+    var s2 = vec4<f32>(0.0);
+    var s3 = vec4<f32>(0.0);
+    for (var d0: u32 = 0u; d0 < D; d0 = d0 + 16u) {
+      let qr = row0 + lr;
+      let kr = k0 + lr;
+      for (var e: u32 = 0u; e < 4u; e = e + 1u) {
+        let de = d0 + lk + e;
+        var a: f32 = 0.0;
+        var b: f32 = 0.0;
+        if (de < D) {
+          if (qr < u.tq) { a = q[qb + qr * hd + de] * u.scale; }
+          if (kr < u.tk) { b = k[kb + kr * hd + de]; }
+        }
+        sh[(lk + e) * 64u + lr] = a;
+        sh[1024u + (lk + e) * 64u + lr] = b;
+      }
+      workgroupBarrier();
+      for (var kk: u32 = 0u; kk < 16u; kk = kk + 1u) {
+        let ai = kk * 64u + 4u * ty;
+        let bi = 1024u + kk * 64u + 4u * tx;
+        let av = vec4<f32>(sh[ai], sh[ai + 1u], sh[ai + 2u], sh[ai + 3u]);
+        let bv = vec4<f32>(sh[bi], sh[bi + 1u], sh[bi + 2u], sh[bi + 3u]);
+        s0 = fma(vec4<f32>(av.x), bv, s0);
+        s1 = fma(vec4<f32>(av.y), bv, s1);
+        s2 = fma(vec4<f32>(av.z), bv, s2);
+        s3 = fma(vec4<f32>(av.w), bv, s3);
+      }
+      workgroupBarrier();
+    }
+    // Keys past the end score as nothing.
+    let kc = k0 + 4u * tx;
+    let live = vec4<bool>(kc < u.tk, kc + 1u < u.tk, kc + 2u < u.tk, kc + 3u < u.tk);
+    s0 = select(lo, s0, live);
+    s1 = select(lo, s1, live);
+    s2 = select(lo, s2, live);
+    s3 = select(lo, s3, live);
+    let rb = 64u * ty + tx;
+    vs[rb] = max(max(s0.x, s0.y), max(s0.z, s0.w));
+    vs[rb + 16u] = max(max(s1.x, s1.y), max(s1.z, s1.w));
+    vs[rb + 32u] = max(max(s2.x, s2.y), max(s2.z, s2.w));
+    vs[rb + 48u] = max(max(s3.x, s3.y), max(s3.z, s3.w));
+    workgroupBarrier();
+    var bm = lo;
+    for (var j: u32 = 0u; j < 16u; j = j + 1u) {
+      let ri = 64u * ty + j;
+      bm = max(bm, vec4<f32>(vs[ri], vs[ri + 16u], vs[ri + 32u], vs[ri + 48u]));
+    }
+    workgroupBarrier();
+    let mn = max(m, bm);
+    let al = exp(m - mn);
+    m = mn;
+    let p0 = exp(s0 - vec4<f32>(mn.x));
+    let p1 = exp(s1 - vec4<f32>(mn.y));
+    let p2 = exp(s2 - vec4<f32>(mn.z));
+    let p3 = exp(s3 - vec4<f32>(mn.w));
+    vs[rb] = p0.x + p0.y + p0.z + p0.w;
+    vs[rb + 16u] = p1.x + p1.y + p1.z + p1.w;
+    vs[rb + 32u] = p2.x + p2.y + p2.z + p2.w;
+    vs[rb + 48u] = p3.x + p3.y + p3.z + p3.w;
+    // Probabilities [key][row]: this thread's keys 4 tx .. +4, rows 4 ty .. +4.
+    let c0 = 4u * tx * 64u + 4u * ty;
+    sh[c0] = p0.x;
+    sh[c0 + 1u] = p1.x;
+    sh[c0 + 2u] = p2.x;
+    sh[c0 + 3u] = p3.x;
+    sh[c0 + 64u] = p0.y;
+    sh[c0 + 65u] = p1.y;
+    sh[c0 + 66u] = p2.y;
+    sh[c0 + 67u] = p3.y;
+    sh[c0 + 128u] = p0.z;
+    sh[c0 + 129u] = p1.z;
+    sh[c0 + 130u] = p2.z;
+    sh[c0 + 131u] = p3.z;
+    sh[c0 + 192u] = p0.w;
+    sh[c0 + 193u] = p1.w;
+    sh[c0 + 194u] = p2.w;
+    sh[c0 + 195u] = p3.w;
+    workgroupBarrier();
+    var bs = vec4<f32>(0.0);
+    for (var j: u32 = 0u; j < 16u; j = j + 1u) {
+      let ri = 64u * ty + j;
+      bs = bs + vec4<f32>(vs[ri], vs[ri + 16u], vs[ri + 32u], vs[ri + 48u]);
+    }
+    l = l * al + bs;
+    // The sums are read before v's first slice overwrites them.
+    workgroupBarrier();
+__RESCALE__
+    let vk = k0 + vr;
+__PV__
+  }
+  let inv = 1.0 / l;
+__STORE__
 }
 "#;

@@ -398,6 +398,32 @@ pub fn ensure_safetensors(bytes: &[u8]) -> Result<usize, VaultError> {
     }
 }
 
+/// Validate downloaded `bytes` for `model`'s vault by content: a LoRA is a
+/// safetensors file, a character asset a zip of MakeHuman assets. Returns a
+/// short description and the settings to store (encrypted) with the entry: a
+/// character asset records its assets' paths (`items`, one per line), so a
+/// client can offer them without opening the entry.
+pub fn check_entry(
+    model: &str,
+    bytes: &[u8],
+) -> Result<(String, BTreeMap<String, String>), VaultError> {
+    use thinfer_client::model::{VaultKind, vault_kind};
+    match vault_kind(model) {
+        Some(VaultKind::Adapter) => {
+            ensure_safetensors(bytes).map(|n| (format!("{n} tensors"), BTreeMap::new()))
+        }
+        Some(VaultKind::CharacterAsset) => {
+            let items = crate::character::asset::items(bytes).map_err(VaultError::Format)?;
+            let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+            let extra = BTreeMap::from([("items".to_string(), paths.join("\n"))]);
+            Ok((format!("{} asset(s)", items.len()), extra))
+        }
+        None => Err(VaultError::Format(format!(
+            "{model} keeps no vault entries"
+        ))),
+    }
+}
+
 /// Argon2id(password, salt) -> a ready AES-256-GCM cipher. Memory-hard KDF so a
 /// stolen vault dir can't be brute-forced cheaply.
 fn derive_cipher(password: &str, salt: &[u8]) -> Result<Aes256Gcm, VaultError> {

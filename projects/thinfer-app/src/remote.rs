@@ -16,6 +16,10 @@ use crate::checkpoint::PauseMode;
 use crate::progress::ProgressSink;
 use crate::request::JobSummary;
 
+/// Inline (base64) media past this many bytes goes up as `POST /uploads`
+/// instead: well under the server's JSON body cap.
+const INLINE_MEDIA_MAX: usize = 8 << 20;
+
 /// A `thinfer-serve` deployment. Construct once with the base URL (and an
 /// optional bearer token); reuse across jobs.
 pub struct RemoteExecutor {
@@ -78,6 +82,47 @@ impl RemoteExecutor {
         self.run_inner(spec, output, sink, &mut None).await
     }
 
+    /// `spec` with any inline media too large for the JSON body moved to
+    /// `POST /uploads` (sealed under the job's `key`), or `None` when it has
+    /// none.
+    async fn upload_large_inputs(
+        &self,
+        spec: &JobSpec,
+        key: &JobKey,
+    ) -> Result<Option<JobSpec>, String> {
+        let JobSpec::Music(m) = spec else {
+            return Ok(None);
+        };
+        use base64::Engine;
+        let mut out = m.clone();
+        let mut moved = false;
+        for (what, inline, upload) in [
+            (
+                "reference audio",
+                &mut out.reference_audio,
+                &mut out.reference_audio_upload,
+            ),
+            (
+                "source audio",
+                &mut out.source_audio,
+                &mut out.source_audio_upload,
+            ),
+        ] {
+            let Some(b64) = inline.take_if(|b| b.len() > INLINE_MEDIA_MAX) else {
+                continue;
+            };
+            let b64 = zeroize::Zeroizing::new(b64);
+            let bytes = zeroize::Zeroizing::new(
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64.as_bytes())
+                    .map_err(|e| format!("{what}: {e}"))?,
+            );
+            *upload = Some(self.client.upload(key, &bytes).await?.id);
+            moved = true;
+        }
+        Ok(moved.then_some(JobSpec::Music(out)))
+    }
+
     async fn run_inner(
         &self,
         spec: &JobSpec,
@@ -89,7 +134,12 @@ impl RemoteExecutor {
             priority: self.priority,
             preempt: self.preempt,
         };
-        let job = self.client.submit(spec, JobKey::generate(), &opts).await?;
+        let key = JobKey::generate();
+        let uploaded = self.upload_large_inputs(spec, &key).await?;
+        let job = self
+            .client
+            .submit(uploaded.as_ref().unwrap_or(spec), key, &opts)
+            .await?;
         sink.note(&format!("Submitted job {}", job.id));
         let finished = self
             .client
@@ -126,6 +176,12 @@ impl RemoteExecutor {
                 finish_reason: t.finish_reason,
             }),
             tool_calls: finished.tool_calls,
+            // Moved, not copied, into a locked buffer.
+            last_frame: finished.last_frame.map(|mut png| {
+                crate::request::FramePng(thinfer_core::secmem::Locked::new(std::mem::take(
+                    &mut *png,
+                )))
+            }),
             output: output.to_path_buf(),
             width: result.width,
             height: result.height,

@@ -660,6 +660,8 @@ pub enum ElementwiseOp {
     /// `rot_pairs` per row), and v copied out. Row layout `[q | k | v]` slabs,
     /// or `headwise`: `[q_h | k_h | v_h]` per head.
     QkNormRope {
+        /// RMSNorm q and k first; `false` ropes them as they are.
+        norm: bool,
         headwise: bool,
         /// `qkv` holds only the q projection (`[rows, heads * head_dim]`,
         /// slab layout); `k` / `v` / `k_norm` are ignored.
@@ -685,6 +687,32 @@ pub enum ElementwiseOp {
         rows: u32,
         dim: u32,
         seg: RowSegments,
+    },
+    /// `out = bf16(bf16(bf16(layernorm(x)) * w) + b)` over `[rows, dim]`
+    /// (biased variance, bf16 gains `w` and bias `b`): an affine LayerNorm
+    /// rounded where its three wgpu ops (norm, scale, shift) round.
+    LnAffine {
+        x: u64,
+        w: u64,
+        b: u64,
+        out: u64,
+        rows: u32,
+        dim: u32,
+        eps: f32,
+    },
+    /// `out = bf16(x + y)` over `n` elements.
+    Add { x: u64, y: u64, out: u64, n: u32 },
+    /// GGUF Q8_0 `[n, k]` (34-byte blocks: f16 scale, 32 x i8) to f16
+    /// `[n, k]`, `f16(d * q)` like the backend's dequant.
+    DequantQ8_0F16 { src: u64, dst: u64, n: u32, k: u32 },
+    /// `out = bf16(x)` over `n` f32 (round to nearest even).
+    F32ToBf16 { x: u64, out: u64, n: u32 },
+    /// `out = bf16(silu(gate) * value)` over `n` elements (two buffers).
+    SiluMul {
+        gate: u64,
+        value: u64,
+        out: u64,
+        n: u32,
     },
     /// `out = bf16(x + bias[c])` over `[rows, dim]`. `out` may alias `x`.
     AddBias {

@@ -43,6 +43,18 @@ tts-e2e = []
 # Opt-in MOSS-SoundEffect parity (text encoder, DiT, DAC) vs reference tensors in
 # THINFER_SFX_PARITY; touches the local HF cache, skips cleanly when absent.
 sfx-e2e = []
+# Opt-in MiniMax Music 3 parity (prompt ids, autoregressive stage) vs reference
+# tensors in THINFER_MUSIC_PARITY; touches the local HF cache, skips cleanly when absent.
+music-e2e = []
+# Opt-in ACE-Step 1.5 parity (prompt ids, encoders, DiT steps, VAE, a song) vs the
+# reference dump in THINFER_ACESTEP_PARITY; touches the local HF cache, skips when absent.
+acestep-e2e = []
+# Opt-in Kimodo parity (host math, LLM2Vec encoder, denoiser) vs reference tensors
+# in THINFER_KIMODO_PARITY; touches the local HF cache, skips cleanly when absent.
+kimodo-e2e = []
+# Opt-in character parity (Anny body on the SOMA rig, motion decode) vs reference dumps in
+# THINFER_ANNY_PARITY / THINFER_KIMODO_PARITY; CPU only, skips cleanly when absent.
+character-e2e = []
 # Opt-in Z-Image end-to-end tests that touch the local HF cache. Skip
 # cleanly if the relevant files aren't cached; never trigger a download.
 zimage-e2e = []

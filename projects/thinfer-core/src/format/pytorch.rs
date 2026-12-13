@@ -42,6 +42,20 @@ pub enum PtError {
     },
 }
 
+impl std::fmt::Display for PtError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Opener(e) | Self::Reader(e) => write!(f, "{e}"),
+            Self::BadZip(w) => write!(f, "bad .pt archive: {w}"),
+            Self::Pickle(e) => write!(f, "pickle: {e}"),
+            Self::UnsupportedTensor { name, reason } => write!(f, "tensor {name}: {reason}"),
+            Self::MissingStorage { name, key } => write!(f, "tensor {name}: no storage {key}"),
+        }
+    }
+}
+
+impl std::error::Error for PtError {}
+
 /// `WeightSource` over a single PyTorch `.pt` file. Mirrors
 /// [`crate::format::safetensors::SafetensorsSource`]: a catalog plus an opener
 /// that yields a fresh whole-file reader per tensor, scoped via `OffsetView`.
@@ -389,7 +403,9 @@ struct TensorSpec {
 #[derive(Clone, Debug)]
 enum Val {
     None,
+    Bool(bool),
     Int(i64),
+    Float(f64),
     Str(String),
     Tuple(Vec<Val>),
     List(Vec<Val>),
@@ -403,7 +419,326 @@ enum Val {
         key: String,
     },
     Tensor(TensorSpec),
+    /// `_rebuild_sparse_tensor(layout, data)`: the layout name and the
+    /// component tensors (CSR: crow indices, col indices, values) + size.
+    Sparse {
+        layout: String,
+        parts: Vec<Val>,
+    },
     Mark,
+}
+
+// ---------------------------------------------------------------------------
+// Value tree: a `torch.save` of arbitrary data (dicts, lists, scalars, dense
+// tensors of any dtype, sparse CSR / COO) fully materialized from an in-memory
+// archive. For small data files (rigs, caches), not checkpoints.
+// ---------------------------------------------------------------------------
+
+/// Element type of a [`PtTensor`], from the pickled storage class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtDtype {
+    F64,
+    F32,
+    F16,
+    Bf16,
+    I64,
+    I32,
+    I16,
+    I8,
+    U8,
+    Bool,
+}
+
+impl PtDtype {
+    fn of(storage_class: &str) -> Option<Self> {
+        Some(match storage_class {
+            "DoubleStorage" => Self::F64,
+            "FloatStorage" => Self::F32,
+            "HalfStorage" => Self::F16,
+            "BFloat16Storage" => Self::Bf16,
+            "LongStorage" => Self::I64,
+            "IntStorage" => Self::I32,
+            "ShortStorage" => Self::I16,
+            "CharStorage" => Self::I8,
+            "ByteStorage" => Self::U8,
+            "BoolStorage" => Self::Bool,
+            _ => return None,
+        })
+    }
+
+    pub fn size(self) -> usize {
+        match self {
+            Self::F64 | Self::I64 => 8,
+            Self::F32 | Self::I32 => 4,
+            Self::F16 | Self::Bf16 | Self::I16 => 2,
+            Self::I8 | Self::U8 | Self::Bool => 1,
+        }
+    }
+}
+
+/// A dense tensor, contiguous little-endian bytes.
+#[derive(Clone, Debug)]
+pub struct PtTensor {
+    pub dtype: PtDtype,
+    pub shape: Vec<usize>,
+    pub bytes: Vec<u8>,
+}
+
+impl PtTensor {
+    pub fn numel(&self) -> usize {
+        self.shape.iter().product()
+    }
+
+    /// Every element as f64 (float and integer dtypes).
+    pub fn to_f64(&self) -> Vec<f64> {
+        let b = &self.bytes;
+        let n = self.numel();
+        (0..n)
+            .map(|i| match self.dtype {
+                PtDtype::F64 => f64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap()),
+                PtDtype::F32 => f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()) as f64,
+                PtDtype::F16 => half::f16::from_le_bytes([b[i * 2], b[i * 2 + 1]]).to_f64(),
+                PtDtype::Bf16 => half::bf16::from_le_bytes([b[i * 2], b[i * 2 + 1]]).to_f64(),
+                _ => self.int_at(i) as f64,
+            })
+            .collect()
+    }
+
+    /// Every element as i64 (integer and bool dtypes; floats truncate).
+    pub fn to_i64(&self) -> Vec<i64> {
+        match self.dtype {
+            PtDtype::F64 | PtDtype::F32 | PtDtype::F16 | PtDtype::Bf16 => {
+                self.to_f64().into_iter().map(|x| x as i64).collect()
+            }
+            _ => (0..self.numel()).map(|i| self.int_at(i)).collect(),
+        }
+    }
+
+    fn int_at(&self, i: usize) -> i64 {
+        let b = &self.bytes;
+        match self.dtype {
+            PtDtype::I64 => i64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap()),
+            PtDtype::I32 => i32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()) as i64,
+            PtDtype::I16 => i16::from_le_bytes([b[i * 2], b[i * 2 + 1]]) as i64,
+            PtDtype::I8 => b[i] as i8 as i64,
+            PtDtype::U8 | PtDtype::Bool => b[i] as i64,
+            _ => 0,
+        }
+    }
+}
+
+/// A materialized pickle value. Tuples become lists.
+#[derive(Clone, Debug)]
+pub enum PtValue {
+    None,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    List(Vec<PtValue>),
+    Dict(Vec<(PtValue, PtValue)>),
+    Tensor(PtTensor),
+    /// A CSR matrix: `crow` (rows + 1), `col` and `values` (nnz each).
+    SparseCsr {
+        crow: PtTensor,
+        col: PtTensor,
+        values: PtTensor,
+        size: Vec<usize>,
+    },
+    /// A COO tensor: `indices` `[ndim, nnz]` and `values` `[nnz]`.
+    SparseCoo {
+        indices: PtTensor,
+        values: PtTensor,
+        size: Vec<usize>,
+    },
+}
+
+impl PtValue {
+    /// Dict lookup by string key.
+    pub fn get(&self, key: &str) -> Option<&PtValue> {
+        match self {
+            Self::Dict(items) => items
+                .iter()
+                .find(|(k, _)| matches!(k, Self::Str(s) if s == key))
+                .map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    pub fn tensor(&self) -> Option<&PtTensor> {
+        match self {
+            Self::Tensor(t) => Some(t),
+            _ => None,
+        }
+    }
+    pub fn list(&self) -> Option<&[PtValue]> {
+        match self {
+            Self::List(l) => Some(l),
+            _ => None,
+        }
+    }
+    pub fn str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    pub fn int(&self) -> Option<i64> {
+        match self {
+            Self::Int(i) => Some(*i),
+            _ => None,
+        }
+    }
+}
+
+/// Materialize a whole `torch.save` archive held in memory.
+pub fn load_tree(archive: &[u8]) -> Result<PtValue, PtError> {
+    let mut reader = SliceReader(archive);
+    let dir = poll_ready(ZipDir::read(&mut reader, archive.len() as u64))?;
+    let (pkl_name, pkl) = dir
+        .entries
+        .iter()
+        .find(|(name, _)| name.ends_with("/data.pkl") || *name == "data.pkl")
+        .ok_or(PtError::BadZip("no data.pkl entry"))?;
+    let prefix = pkl_name.strip_suffix("data.pkl").unwrap_or("");
+    let body = |e: &ZipEntry| -> Result<&[u8], PtError> {
+        let off = poll_ready(data_offset(
+            &mut SliceReader(archive),
+            e.local_header_offset,
+        ))? as usize;
+        archive
+            .get(off..off + e.size as usize)
+            .ok_or(PtError::BadZip("entry past end of archive"))
+    };
+    let root = Unpickler::new(body(pkl)?).run().map_err(PtError::Pickle)?;
+    materialize(&root, &|key: &str| {
+        let name = format!("{prefix}data/{key}");
+        let e = dir
+            .entries
+            .get(&name)
+            .ok_or_else(|| PtError::MissingStorage {
+                name: key.to_string(),
+                key: name.clone(),
+            })?;
+        body(e)
+    })
+}
+
+fn materialize<'a>(
+    v: &Val,
+    storage: &dyn Fn(&str) -> Result<&'a [u8], PtError>,
+) -> Result<PtValue, PtError> {
+    Ok(match v {
+        Val::None | Val::Mark | Val::Global(_) | Val::Storage { .. } => PtValue::None,
+        Val::Bool(b) => PtValue::Bool(*b),
+        Val::Int(i) => PtValue::Int(*i),
+        Val::Float(f) => PtValue::Float(*f),
+        Val::Str(s) => PtValue::Str(s.clone()),
+        Val::Tuple(items) | Val::List(items) => PtValue::List(
+            items
+                .iter()
+                .map(|x| materialize(x, storage))
+                .collect::<Result<_, _>>()?,
+        ),
+        Val::Dict(items) => PtValue::Dict(
+            items
+                .iter()
+                .map(|(k, x)| Ok((materialize(k, storage)?, materialize(x, storage)?)))
+                .collect::<Result<_, PtError>>()?,
+        ),
+        Val::Tensor(spec) => PtValue::Tensor(dense(spec, storage)?),
+        Val::Sparse { layout, parts } => {
+            let unsupported = |reason: &str| PtError::UnsupportedTensor {
+                name: layout.clone(),
+                reason: reason.to_string(),
+            };
+            let t = |i: usize| match parts.get(i) {
+                Some(Val::Tensor(spec)) => dense(spec, storage),
+                _ => Err(unsupported("sparse component is not a tensor")),
+            };
+            match (layout.as_str(), parts.len()) {
+                ("sparse_csr", 4) => PtValue::SparseCsr {
+                    crow: t(0)?,
+                    col: t(1)?,
+                    values: t(2)?,
+                    size: int_tuple(Some(&parts[3])).map_err(PtError::Pickle)?,
+                },
+                // (indices, values, size[, is_coalesced])
+                ("sparse_coo", 3 | 4) => PtValue::SparseCoo {
+                    indices: t(0)?,
+                    values: t(1)?,
+                    size: int_tuple(Some(&parts[2])).map_err(PtError::Pickle)?,
+                },
+                _ => return Err(unsupported("only sparse_csr and sparse_coo are supported")),
+            }
+        }
+    })
+}
+
+/// Gather a (possibly strided) tensor view into contiguous bytes.
+fn dense<'a>(
+    spec: &TensorSpec,
+    storage: &dyn Fn(&str) -> Result<&'a [u8], PtError>,
+) -> Result<PtTensor, PtError> {
+    let dtype = PtDtype::of(&spec.storage_dtype).ok_or_else(|| PtError::UnsupportedTensor {
+        name: spec.storage_key.clone(),
+        reason: format!("storage class {}", spec.storage_dtype),
+    })?;
+    let es = dtype.size();
+    let src = storage(&spec.storage_key)?;
+    let numel: usize = spec.shape.iter().product();
+    let mut bytes = Vec::with_capacity(numel * es);
+    let mut idx = vec![0usize; spec.shape.len()];
+    for _ in 0..numel {
+        let e = spec.storage_offset
+            + idx
+                .iter()
+                .zip(&spec.stride)
+                .map(|(i, s)| i * s)
+                .sum::<usize>();
+        bytes.extend_from_slice(src.get(e * es..e * es + es).ok_or_else(|| {
+            PtError::UnsupportedTensor {
+                name: spec.storage_key.clone(),
+                reason: "view past the end of its storage".to_string(),
+            }
+        })?);
+        for d in (0..idx.len()).rev() {
+            idx[d] += 1;
+            if idx[d] < spec.shape[d] {
+                break;
+            }
+            idx[d] = 0;
+        }
+    }
+    Ok(PtTensor {
+        dtype,
+        shape: spec.shape.clone(),
+        bytes,
+    })
+}
+
+/// A reader over bytes already in memory: every read completes immediately.
+struct SliceReader<'a>(&'a [u8]);
+
+impl WeightReader for SliceReader<'_> {
+    type Error = &'static str;
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+    async fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<(), Self::Error> {
+        let s = offset as usize;
+        dst.copy_from_slice(self.0.get(s..s + dst.len()).ok_or("read past end")?);
+        Ok(())
+    }
+}
+
+/// Drive a future that never actually waits (a [`SliceReader`] chain).
+fn poll_ready<T>(f: impl Future<Output = T>) -> T {
+    let mut f = std::pin::pin!(f);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match f.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(v) => v,
+        std::task::Poll::Pending => unreachable!("in-memory reads never pend"),
+    }
 }
 
 /// Walk the pickle and return every tensor reachable from the top-level mapping,
@@ -471,8 +806,8 @@ impl<'a> Unpickler<'a> {
                 }
                 b'1' => self.pop_to_mark().map(|_| ())?, // POP_MARK
                 b'N' => self.stack.push(Val::None),      // NONE
-                0x88 => self.stack.push(Val::None),      // NEWTRUE
-                0x89 => self.stack.push(Val::None),      // NEWFALSE
+                0x88 => self.stack.push(Val::Bool(true)), // NEWTRUE
+                0x89 => self.stack.push(Val::Bool(false)), // NEWFALSE
                 b'K' => {
                     let v = self.u8()? as i64;
                     self.stack.push(Val::Int(v)); // BININT1
@@ -496,8 +831,9 @@ impl<'a> Unpickler<'a> {
                     self.stack.push(Val::Int(v));
                 }
                 b'G' => {
-                    self.skip(8)?; // BINFLOAT (unused operand)
-                    self.stack.push(Val::None);
+                    let s = self.slice(8)?; // BINFLOAT (big-endian f64)
+                    let v = f64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+                    self.stack.push(Val::Float(v));
                 }
                 0x8c => {
                     let n = self.u8()? as usize; // SHORT_BINUNICODE
@@ -737,7 +1073,48 @@ impl<'a> Unpickler<'a> {
                 // (data, requires_grad, backward_hooks) -> the tensor itself.
                 args.into_iter().next().ok_or("empty _rebuild_parameter")?
             }
+            // torch._tensor._rebuild_from_type_v2(func, new_type, args, state):
+            // a tensor (subclass) saved through its rebuild function; the
+            // type and state change nothing we read.
+            Val::Global(name) if name == "_rebuild_from_type_v2" => {
+                let mut it = args.into_iter();
+                let func = it.next();
+                let _new_type = it.next();
+                let inner = match it.next() {
+                    Some(Val::Tuple(t)) => t,
+                    Some(other) => vec![other],
+                    None => return Err("_rebuild_from_type_v2 missing args".to_string()),
+                };
+                match func {
+                    Some(Val::Global(f)) if f == "_rebuild_tensor_v2" || f == "_rebuild_tensor" => {
+                        rebuild_tensor(&inner)?
+                    }
+                    Some(Val::Global(f)) if f == "_rebuild_parameter" => {
+                        inner.into_iter().next().unwrap_or(Val::None)
+                    }
+                    _ => Val::None,
+                }
+            }
             Val::Global(name) if name == "OrderedDict" => Val::Dict(Vec::new()),
+            // torch.serialization._get_layout("torch.sparse_csr") -> the layout name.
+            Val::Global(name) if name == "_get_layout" => match args.first() {
+                Some(Val::Str(s)) => Val::Global(s.trim_start_matches("torch.").to_string()),
+                _ => Val::None,
+            },
+            // torch.Size((d0, d1, ..)) -> the dims tuple.
+            Val::Global(name) if name == "Size" => args.into_iter().next().unwrap_or(Val::None),
+            Val::Global(name) if name == "_rebuild_sparse_tensor" => {
+                let mut it = args.into_iter();
+                let layout = match it.next() {
+                    Some(Val::Global(l)) => l,
+                    _ => return Err("_rebuild_sparse_tensor missing layout".to_string()),
+                };
+                let parts = match it.next() {
+                    Some(Val::Tuple(p)) => p,
+                    _ => return Err("_rebuild_sparse_tensor missing data".to_string()),
+                };
+                Val::Sparse { layout, parts }
+            }
             // Unknown reduce: keep something on the stack so the program runs.
             _ => Val::None,
         };

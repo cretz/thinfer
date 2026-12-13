@@ -23,10 +23,15 @@ use crate::api::{ApiError, AppState};
 #[serde(rename_all = "camelCase")]
 pub struct AddAdapterRequest {
     /// Model id (kebab wire string) these adapters apply to. Image or video;
-    /// validated against [`thinfer_app::model::is_adapter_model`].
+    /// validated against [`thinfer_app::model::vault_kind`].
     pub model: String,
     /// Direct download URL (a Civitai model file link, or any safetensors URL).
+    #[serde(default)]
     pub url: String,
+    /// For `mh-asset` instead of `url`: a MakeHuman library asset by id
+    /// (`GET /character/library`). Its license and author are stored with it.
+    #[serde(default)]
+    pub library: Option<u64>,
     /// Optional download token (Civitai). Appended as a `token` query param.
     #[serde(default)]
     pub token: Option<String>,
@@ -44,7 +49,7 @@ pub struct AddAdapterRequest {
 #[serde(rename_all = "camelCase")]
 pub struct ListAdaptersRequest {
     /// Model id (kebab wire string) these adapters apply to. Image or video;
-    /// validated against [`thinfer_app::model::is_adapter_model`].
+    /// validated against [`thinfer_app::model::vault_kind`].
     pub model: String,
     pub password: String,
 }
@@ -54,7 +59,7 @@ pub struct ListAdaptersRequest {
 #[serde(rename_all = "camelCase")]
 pub struct RemoveAdapterRequest {
     /// Model id (kebab wire string) these adapters apply to. Image or video;
-    /// validated against [`thinfer_app::model::is_adapter_model`].
+    /// validated against [`thinfer_app::model::vault_kind`].
     pub model: String,
     pub id: String,
     pub password: String,
@@ -101,14 +106,15 @@ pub async fn list_adapters(
     Ok(Json(AdaptersResponse { adapters }))
 }
 
-/// Download an adapter from a URL, validate it is safetensors (by content, not
-/// filename), encrypt it into the vault under `model`, and return the new entry.
+/// Download an entry from a URL, validate it by content for `model`'s vault
+/// (a safetensors adapter, or a MakeHuman asset zip for `mh-asset`), encrypt
+/// it into the vault under `model`, and return the new entry.
 #[utoipa::path(
     post, path = "/vault/adapters/add",
     request_body = AddAdapterRequest,
     responses(
         (status = 200, body = VaultEntryInfo),
-        (status = 400, description = "Not a safetensors adapter"),
+        (status = 400, description = "Not a valid entry for this model"),
         (status = 401, description = "Invalid password"),
         (status = 502, description = "Download failed"),
     )
@@ -117,23 +123,32 @@ pub async fn add_adapter(
     State(state): State<AppState>,
     Json(req): Json<AddAdapterRequest>,
 ) -> Result<Json<VaultEntryInfo>, ApiError> {
-    if !thinfer_app::model::is_adapter_model(&req.model) {
+    if thinfer_app::model::vault_kind(&req.model).is_none() {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            format!("{} does not support adapters", req.model),
+            format!("{} keeps no vault entries", req.model),
         ));
     }
     // Download (async), then validate + encrypt (blocking) off the runtime.
-    let (filename, bytes) = thinfer_app::vault::download(&req.url, req.token.as_deref())
-        .await
-        .map_err(map_err)?;
-    thinfer_app::vault::ensure_safetensors(&bytes).map_err(map_err)?;
+    let bad = |e: String| ApiError::new(StatusCode::BAD_GATEWAY, e);
+    let (filename, bytes, provenance) = match req.library {
+        Some(id) => thinfer_app::character::library::fetch(id)
+            .await
+            .map_err(bad)?,
+        None => {
+            let (f, b) = thinfer_app::vault::download(&req.url, req.token.as_deref())
+                .await
+                .map_err(map_err)?;
+            (f, b, Vec::new())
+        }
+    };
+    let (_, mut extra) = thinfer_app::vault::check_entry(&req.model, &bytes).map_err(map_err)?;
+    extra.extend(provenance);
 
     let vault = state.vault.clone();
     let model = req.model.to_string();
     let name = req.name.unwrap_or(filename);
     let password = req.password;
-    let mut extra = std::collections::BTreeMap::new();
     if let Some(w) = req.weight {
         extra.insert("weight".to_string(), w.to_string());
     }
@@ -166,4 +181,56 @@ pub async fn remove_adapter(
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(map_err)?;
     Ok(StatusCode::OK)
+}
+
+/// `GET /character/library`: MakeHuman's asset library (clothes, hair,
+/// skins) for `mh-asset` vault entries. Public data, fetched per request (the
+/// server keeps no copy); clients filter it themselves.
+#[utoipa::path(
+    get, path = "/character/library",
+    responses((status = 200, description = "Library entries", body = [LibraryEntry]))
+)]
+pub async fn library() -> Result<Json<Vec<thinfer_app::character::library::Entry>>, ApiError> {
+    thinfer_app::character::library::index()
+        .await
+        .map(Json)
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))
+}
+
+/// One `GET /character/library` entry (schema only).
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryEntry {
+    pub id: u64,
+    pub title: String,
+    pub kind: String,
+    pub category: String,
+    pub license: String,
+    pub author: String,
+    pub thumb: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ThumbQuery {
+    pub url: String,
+}
+
+/// `GET /character/library/thumb?url=`: a library thumbnail, proxied so the
+/// page (whose CSP allows no remote images) can show it. Only the library's
+/// file host.
+pub async fn library_thumb(
+    axum::extract::Query(q): axum::extract::Query<ThumbQuery>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    let bytes = thinfer_app::character::library::thumbnail(&q.url)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "image/png"),
+            (axum::http::header::CACHE_CONTROL, "private, max-age=86400"),
+        ],
+        bytes,
+    )
+        .into_response())
 }

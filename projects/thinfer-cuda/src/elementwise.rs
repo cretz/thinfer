@@ -69,7 +69,7 @@ extern "C" __global__ void __launch_bounds__(128) qk_norm_rope(
     const unsigned short* __restrict__ qkv, const unsigned short* __restrict__ qw,
     const unsigned short* __restrict__ kw, const unsigned short* __restrict__ freqs,
     unsigned short* __restrict__ q, unsigned short* __restrict__ k, unsigned short* __restrict__ v,
-    unsigned heads, unsigned rot_pairs, float eps, unsigned headwise, unsigned q_only)
+    unsigned heads, unsigned rot_pairs, float eps, unsigned headwise, unsigned q_only, unsigned norm)
 {
     __shared__ float y[128];
     __shared__ float red[4];
@@ -84,9 +84,10 @@ extern "C" __global__ void __launch_bounds__(128) qk_norm_rope(
     const unsigned rot = 2 * rot_pairs;
     for (int which = 0; which < (q_only ? 1 : 2); ++which) {
         const float x = bf(qkv[src + which * part]);
-        const float inv = rsqrtf(block_sum(x * x, red) / (float)D + eps);
+        // `norm` is uniform per launch: every thread takes the same branch.
+        const float inv = norm ? rsqrtf(block_sum(x * x, red) / (float)D + eps) : 1.f;
         const unsigned short* gw = which ? kw : qw;
-        const float n = rnf(x * inv * (gw ? bf(gw[c]) : 1.f));
+        const float n = norm ? rnf(x * inv * (gw ? bf(gw[c]) : 1.f)) : x;
         y[c] = n;
         __syncthreads();
         float o = n;
@@ -122,6 +123,65 @@ extern "C" __global__ void __launch_bounds__(256) add_bias(
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t)rows * dim) return;
     out[i] = rn(bf(x[i]) + bf(bias[i % dim]));
+}
+
+// out = rn(rnf(rnf(layernorm(x)) * w[c]) + b[c]) (biased variance, bf16 w and
+// b): the rounding points of the wgpu norm, scale and shift ops. One block
+// per row.
+extern "C" __global__ void __launch_bounds__(256) ln_affine(
+    const unsigned short* __restrict__ x, const unsigned short* __restrict__ w,
+    const unsigned short* __restrict__ b, unsigned short* __restrict__ out, unsigned dim, float eps)
+{
+    __shared__ float red[8];
+    const unsigned short* xr = x + (size_t)blockIdx.x * dim;
+    float sum = 0.f;
+    for (unsigned c = threadIdx.x; c < dim; c += blockDim.x) sum += bf(xr[c]);
+    const float mean = block_sum(sum, red) / (float)dim;
+    float sq = 0.f;
+    for (unsigned c = threadIdx.x; c < dim; c += blockDim.x) { const float d = bf(xr[c]) - mean; sq += d * d; }
+    const float inv = rsqrtf(block_sum(sq, red) / (float)dim + eps);
+    for (unsigned c = threadIdx.x; c < dim; c += blockDim.x)
+        out[(size_t)blockIdx.x * dim + c] = rn(rnf(rnf((bf(xr[c]) - mean) * inv) * bf(w[c])) + bf(b[c]));
+}
+
+// GGUF Q8_0 [n, k] -> f16: element i = f16(d * q) of its 34-byte block
+// (f16 scale, 32 x i8). Blocks are 2-byte aligned (even stride).
+extern "C" __global__ void __launch_bounds__(256) dequant_q8_0_f16(
+    const unsigned char* __restrict__ src, __half* __restrict__ dst, unsigned long long total)
+{
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const unsigned char* b = src + (i / 32) * 34;
+    const float d = __half2float(*reinterpret_cast<const __half*>(b));
+    dst[i] = __float2half_rn(d * (float)(signed char)b[2 + i % 32]);
+}
+
+// f32 -> bf16 over n.
+extern "C" __global__ void __launch_bounds__(256) f32_to_bf16(
+    const float* __restrict__ src, unsigned short* __restrict__ dst, unsigned n)
+{
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = rn(src[i]);
+}
+
+// out = rn(x + y) over n.
+extern "C" __global__ void __launch_bounds__(256) add_bf16(
+    const unsigned short* __restrict__ x, const unsigned short* __restrict__ y,
+    unsigned short* __restrict__ out, unsigned n)
+{
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = rn(bf(x[i]) + bf(y[i]));
+}
+
+// out = rn(silu(gate) * value) over n (two buffers).
+extern "C" __global__ void __launch_bounds__(256) silu_mul(
+    const unsigned short* __restrict__ gate, const unsigned short* __restrict__ value,
+    unsigned short* __restrict__ out, unsigned n)
+{
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g = bf(gate[i]);
+    out[i] = rn(g / (1.f + expf(-g)) * bf(value[i]));
 }
 
 // out[r, c] = silu(x[r, c]) * x[r, h + c] over x [rows, 2h].
@@ -591,6 +651,11 @@ pub struct ElementwiseKernels {
     mul_weight_f16: sys::CUfunction,
     add_bias: sys::CUfunction,
     silu_mul_fused: sys::CUfunction,
+    ln_affine: sys::CUfunction,
+    dequant_q8_0_f16: sys::CUfunction,
+    f32_to_bf16: sys::CUfunction,
+    add_bf16: sys::CUfunction,
+    silu_mul: sys::CUfunction,
     gn_partial: sys::CUfunction,
     gn_stats: sys::CUfunction,
     gn_apply: sys::CUfunction,
@@ -638,6 +703,11 @@ impl ElementwiseKernels {
             mul_weight_f16: module.function(c"mul_weight_f16", 0)?,
             add_bias: module.function(c"add_bias", 0)?,
             silu_mul_fused: module.function(c"silu_mul_fused", 0)?,
+            ln_affine: module.function(c"ln_affine", 0)?,
+            dequant_q8_0_f16: module.function(c"dequant_q8_0_f16", 0)?,
+            f32_to_bf16: module.function(c"f32_to_bf16", 0)?,
+            add_bf16: module.function(c"add_bf16", 0)?,
+            silu_mul: module.function(c"silu_mul", 0)?,
             gn_partial: module.function(c"gn_partial", 0)?,
             gn_stats: module.function(c"gn_stats", 0)?,
             gn_apply: module.function(c"gn_apply", 0)?,
@@ -688,6 +758,7 @@ impl ElementwiseKernels {
                 )?;
             }
             ElementwiseOp::QkNormRope {
+                norm,
                 headwise,
                 q_only,
                 qkv,
@@ -709,9 +780,15 @@ impl ElementwiseKernels {
                 }
                 let (mut qkv, mut qw, mut kw, mut freqs, mut q, mut k, mut v) =
                     (qkv, q_norm, k_norm, freqs, q, k, v);
-                let (mut heads_, mut rot_pairs, mut eps, mut hw, mut qo) =
-                    (heads, rot_pairs, eps, headwise as u32, q_only as u32);
-                let mut a: [*mut c_void; 12] = [
+                let (mut heads_, mut rot_pairs, mut eps, mut hw, mut qo, mut nm) = (
+                    heads,
+                    rot_pairs,
+                    eps,
+                    headwise as u32,
+                    q_only as u32,
+                    norm as u32,
+                );
+                let mut a: [*mut c_void; 13] = [
                     (&raw mut qkv).cast(),
                     (&raw mut qw).cast(),
                     (&raw mut kw).cast(),
@@ -724,6 +801,7 @@ impl ElementwiseKernels {
                     (&raw mut eps).cast(),
                     (&raw mut hw).cast(),
                     (&raw mut qo).cast(),
+                    (&raw mut nm).cast(),
                 ];
                 self.module.launch(
                     self.qk_norm_rope,
@@ -783,6 +861,102 @@ impl ElementwiseKernels {
                     0,
                     &mut a,
                     "add_bias",
+                )?;
+            }
+            ElementwiseOp::LnAffine {
+                x,
+                w,
+                b,
+                out,
+                rows,
+                dim,
+                eps,
+            } => {
+                let (mut x, mut w, mut b, mut out, mut dim_, mut eps) = (x, w, b, out, dim, eps);
+                let mut a: [*mut c_void; 6] = [
+                    (&raw mut x).cast(),
+                    (&raw mut w).cast(),
+                    (&raw mut b).cast(),
+                    (&raw mut out).cast(),
+                    (&raw mut dim_).cast(),
+                    (&raw mut eps).cast(),
+                ];
+                self.module
+                    .launch(self.ln_affine, (rows, 1, 1), 256, 0, &mut a, "ln_affine")?;
+            }
+            ElementwiseOp::DequantQ8_0F16 { src, dst, n, k } => {
+                if !k.is_multiple_of(32) {
+                    return Ok(false);
+                }
+                let total = n as u64 * k as u64;
+                let (mut s, mut d, mut t) = (src, dst, total);
+                let mut a: [*mut c_void; 3] = [
+                    (&raw mut s).cast(),
+                    (&raw mut d).cast(),
+                    (&raw mut t).cast(),
+                ];
+                self.module.launch(
+                    self.dequant_q8_0_f16,
+                    (blocks(total), 1, 1),
+                    256,
+                    0,
+                    &mut a,
+                    "dequant_q8_0_f16",
+                )?;
+            }
+            ElementwiseOp::F32ToBf16 { x, out, n } => {
+                let (mut s, mut d, mut n_) = (x, out, n);
+                let mut a: [*mut c_void; 3] = [
+                    (&raw mut s).cast(),
+                    (&raw mut d).cast(),
+                    (&raw mut n_).cast(),
+                ];
+                self.module.launch(
+                    self.f32_to_bf16,
+                    (blocks(n as u64), 1, 1),
+                    256,
+                    0,
+                    &mut a,
+                    "f32_to_bf16",
+                )?;
+            }
+            ElementwiseOp::Add { x, y, out, n } => {
+                let (mut x, mut y, mut out, mut n_) = (x, y, out, n);
+                let mut a: [*mut c_void; 4] = [
+                    (&raw mut x).cast(),
+                    (&raw mut y).cast(),
+                    (&raw mut out).cast(),
+                    (&raw mut n_).cast(),
+                ];
+                self.module.launch(
+                    self.add_bf16,
+                    (blocks(n as u64), 1, 1),
+                    256,
+                    0,
+                    &mut a,
+                    "add",
+                )?;
+            }
+            ElementwiseOp::SiluMul {
+                gate,
+                value,
+                out,
+                n,
+            } => {
+                let (mut g, mut v, mut out, mut n_) = (gate, value, out, n);
+                let mut a: [*mut c_void; 4] = [
+                    (&raw mut g).cast(),
+                    (&raw mut v).cast(),
+                    (&raw mut out).cast(),
+                    (&raw mut n_).cast(),
+                ];
+                self.module.launch(
+                    self.silu_mul,
+                    (blocks(n as u64), 1, 1),
+                    256,
+                    0,
+                    &mut a,
+                    "silu_mul",
                 )?;
             }
             ElementwiseOp::SiluMulFused { x, out, rows, h } => {

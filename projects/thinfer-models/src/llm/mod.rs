@@ -3,6 +3,7 @@
 //! VRAM slot pool).
 
 pub mod chat;
+pub mod cpu;
 pub mod decoder;
 pub mod dense;
 pub mod experts;

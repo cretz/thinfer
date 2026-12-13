@@ -17,7 +17,7 @@
 //! `BatchScope`.
 
 use thinfer_core::Backend;
-use thinfer_core::backend::{BufRef, WgpuBackend, WgpuError, WgpuPipeline};
+use thinfer_core::backend::{BufRef, ElementwiseOp, WgpuBackend, WgpuError, WgpuPipeline};
 use thinfer_core::cache::KernelKey;
 use thinfer_core::ops::{
     ActDtype, AddF32, BcastAddF32, BcastAddOp, BcastAffineF32, BcastAffineOp, BcastFmaF32,
@@ -27,6 +27,7 @@ use thinfer_core::ops::{
     ScatterPadRowsOp, SdpaDecode, SdpaF32, SdpaF32LargeD, SdpaOp, SiluF32, SiluMulF32, TanhF32,
     WeightDtype, WgslConfig,
 };
+use thinfer_core::quant::QuantKind;
 use thinfer_core::residency::{GpuView, ResidencyError, WeightHandle, WeightResidency};
 use thinfer_core::trace;
 use thinfer_core::weight::WeightSource;
@@ -203,6 +204,26 @@ impl BlockMatmuls {
 /// Present when the layer's weight for that matmul site is Quant; the matmul
 /// pipeline alongside it is built with `weight_dtype = Bf16, b_nmajor = true`
 /// so it reads the dense dequanted workspace.
+/// Enqueue `op` (built from the device addresses of `bufs`) on the
+/// accelerator when `scope` is deferred; `false`: run the backend op.
+fn accel<'w>(
+    scope: &BatchScope<'w, WgpuBackend>,
+    bufs: &[BatchBuf<'w>],
+    op: impl FnOnce(&[u64]) -> ElementwiseOp,
+) -> bool {
+    if !scope.is_deferred() {
+        return false;
+    }
+    let Some(addrs) = bufs
+        .iter()
+        .map(|&b| scope.accel_addr(b))
+        .collect::<Option<Vec<u64>>>()
+    else {
+        return false;
+    };
+    scope.accel_elementwise(&op(&addrs))
+}
+
 pub struct DequantStep {
     pub pipeline: WgpuPipeline,
     pub scheme: thinfer_core::ops::DequantScheme,
@@ -2630,16 +2651,30 @@ impl Block {
                 Some(PreparedWeight::F16(b)) => scope.import_copy(b),
                 _ => {
                     let b_f16 = scope.alloc(pipelines.act_bytes(n * k))?;
-                    let dq_dims = scope.u32x4_uniform(n, k, 0, 0)?;
-                    scope.dequant(
-                        &cm.dequant_f16.pipeline,
-                        cm.dequant_f16.scheme,
-                        b_weight,
-                        b_f16,
-                        dq_dims,
-                        n,
-                        k,
-                    )?;
+                    // On the accelerator's stream in a deferred scope, so the
+                    // GEMM after it needs no drain of backend work.
+                    let q8 = cm.dequant_f16.scheme.block() == Some(QuantKind::Q8_0);
+                    let on_accel = q8
+                        && accel(scope, &[b_weight, b_f16], |a| {
+                            ElementwiseOp::DequantQ8_0F16 {
+                                src: a[0],
+                                dst: a[1],
+                                n,
+                                k,
+                            }
+                        });
+                    if !on_accel {
+                        let dq_dims = scope.u32x4_uniform(n, k, 0, 0)?;
+                        scope.dequant(
+                            &cm.dequant_f16.pipeline,
+                            cm.dequant_f16.scheme,
+                            b_weight,
+                            b_f16,
+                            dq_dims,
+                            n,
+                            k,
+                        )?;
+                    }
                     b_f16
                 }
             };
@@ -2654,11 +2689,16 @@ impl Block {
             let m_pad = m.next_multiple_of(cm.cfg.wm());
             let a_f16 = scope.alloc(pipelines.act_bytes(m_pad * k))?;
             if bf16_acts {
-                let to_f16 = pipelines
-                    .cast_to_f16
-                    .as_ref()
-                    .expect("cast_to_f16 built whenever a bf16 coopmat step exists (fast_mixed)");
-                scope.dispatch_op::<Bf16ToF16>(to_f16, &[a.data], a_f16)?;
+                if !accel(scope, &[a.data, a_f16], |b| ElementwiseOp::Bf16ToF16 {
+                    x: b[0],
+                    out: b[1],
+                    n: m * k,
+                }) {
+                    let to_f16 = pipelines.cast_to_f16.as_ref().expect(
+                        "cast_to_f16 built whenever a bf16 coopmat step exists (fast_mixed)",
+                    );
+                    scope.dispatch_op::<Bf16ToF16>(to_f16, &[a.data], a_f16)?;
+                }
             } else {
                 // F16 acts: the A-side is ALREADY the coopmat operand dtype, so
                 // the "cast" is just the WM row-block padding. Copy the real rows
@@ -2697,6 +2737,16 @@ impl Block {
             })?;
             scope.coopmat(&cm.matmul, &cm.cfg, a_f16, b_f16, mm_out, dims, m, n)?;
             // (4) cast the output back to the bf16 residual.
+            if accel(scope, &[mm_out, out_scratch], |b| {
+                let (x, out, n) = (b[0], b[1], m * n);
+                if f32_out {
+                    ElementwiseOp::F32ToBf16 { x, out, n }
+                } else {
+                    ElementwiseOp::F16ToBf16 { x, out, n }
+                }
+            }) {
+                return Ok(());
+            }
             if f32_out {
                 let to_bf16 = pipelines
                     .cast_f32_to_bf16

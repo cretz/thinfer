@@ -413,6 +413,9 @@ pub struct VideoRequest {
     /// MiniMax-H3 / FastH3: RelayVSR super-resolution of the finished video by
     /// this factor (every frame, before encoding). `None` = native res.
     pub super_res: Option<SuperRes>,
+    /// MiniMax-H3 / FastH3: also return the last frame as a lossless PNG at
+    /// the generation resolution ([`JobSummary::last_frame`]).
+    pub last_frame: bool,
     /// LTX joint-AV: opt in to a finer denoise schedule for better audio. The
     /// distilled 8-step sigma table takes very coarse late steps, where the
     /// delicate audio residual under-resolves and drifts to gibberish; this
@@ -666,6 +669,12 @@ impl VideoRequest {
                 self.model
             ));
         }
+        if self.last_frame && !self.model.is_minimax() {
+            return Err(format!(
+                "--last-frame applies to the MiniMax-H3 / FastH3 models; {} does not take it",
+                self.model
+            ));
+        }
         if self.attn != AttnPrecision::Bf16 && !self.model.is_minimax() {
             return Err(format!(
                 "--attn {} applies to the MiniMax-H3 family's attention; {} does not take it",
@@ -695,13 +704,18 @@ impl VideoRequest {
         // model, where it is OPTIONAL: with an image the run is I2V; without it
         // the model runs text-only (the upstream `mask_type="t2v"` shape --
         // probe-validated to produce coherent prompt-following video despite the
-        // i2v-trained checkpoint). Every other model rejects it.
-        if !(self.model.is_hunyuan_i2v() || self.model.is_ltx_i2v() || self.model.minimax_fl2va())
+        // i2v-trained checkpoint). The MiniMax reference models take it as a
+        // pinned first frame (<Picture 1>). Every other model rejects it.
+        if !(self.model.is_hunyuan_i2v()
+            || self.model.is_ltx_i2v()
+            || self.model.minimax_fl2va()
+            || self.model.takes_refs())
             && self.input_image.is_some()
         {
             return Err(format!(
                 "--input-image is only supported by hunyuan-video-1.5-ti2v, ltx2-rapid, the FL2VA \
-                 MiniMax line (fasth3-trim, fasth3-v2, minimax-h3, hyperflow-flash) (got {})",
+                 MiniMax line (fasth3-trim, fasth3-v2, minimax-h3, hyperflow-flash) and the \
+                 reference models (fasth3-omni, hyperflow-flash-ref, minimax-h3-turbo-ref) (got {})",
                 self.model
             ));
         }
@@ -797,9 +811,13 @@ impl VideoRequest {
                 self.model
             ));
         }
-        if self.input_image.is_some() && !self.model.minimax_fl2va() {
+        // A pinned first frame: the FL2VA models, and the reference models,
+        // where it is <Picture 1> ahead of the references (keyframe completion
+        // plus reference generation).
+        if self.input_image.is_some() && !self.model.minimax_fl2va() && !self.model.takes_refs() {
             return Err(format!(
-                "{} takes no --input-image (FL2VA first frames: fasth3-trim, fasth3-v2, minimax-h3)",
+                "{} takes no --input-image (pinned first frames: fasth3-trim, fasth3-v2, \
+                 minimax-h3, and the reference models)",
                 self.model
             ));
         }
@@ -823,8 +841,11 @@ impl VideoRequest {
                 self.model
             ));
         }
-        if self.ref_images.len() > max_refs {
-            return Err(format!("at most {max_refs} reference images"));
+        // A pinned first frame is one of the pictures.
+        if self.ref_images.len() + usize::from(self.input_image.is_some()) > max_refs {
+            return Err(format!(
+                "at most {max_refs} pictures (reference images plus any --input-image)"
+            ));
         }
         if !self.ref_audios.is_empty() {
             if !self.model.takes_refs() {
@@ -1322,9 +1343,36 @@ pub enum JobRequest {
     /// Boxed: the video request is several times the others' size.
     Video(Box<VideoRequest>),
     FaceSwap(FaceSwapRequest),
+    /// Boxed: carries a character GLB and reference photos.
+    Character(Box<crate::character::CharacterRequest>),
+    Music(crate::music::MusicRequest),
 }
 
 impl JobRequest {
+    /// Whether the job runs native accelerator (CUDA) ops. A device with the
+    /// accelerator installed slows plain wgpu work several times (measured:
+    /// Kimodo's denoiser 0.6 s/step without, 1.3 s with plain buffers, 4 s
+    /// with exportable ones), so jobs that never use it get a device without.
+    /// Whether the job needs a GPU device at all (a character part that runs
+    /// no model does not; see [`crate::executor::run_on_host`]).
+    pub fn needs_device(&self) -> bool {
+        match self {
+            JobRequest::Character(r) => r.needs_device(),
+            _ => true,
+        }
+    }
+
+    pub fn uses_accelerator(&self) -> bool {
+        match self {
+            // Character models are small (CUDA interop slows them), but a
+            // body's face views run the image-edit model.
+            JobRequest::Character(r) => {
+                r.portrait_request().is_some() || !r.view_requests().is_empty()
+            }
+            _ => true,
+        }
+    }
+
     /// Whether the run can pause and resume (see [`crate::checkpoint`]).
     pub fn pausable(&self) -> bool {
         match self {
@@ -1346,6 +1394,8 @@ impl JobRequest {
             JobRequest::Audio(r) => Ok(r.required_files()),
             JobRequest::Video(r) => r.required_files(),
             JobRequest::FaceSwap(r) => Ok(r.required_files()),
+            JobRequest::Character(r) => Ok(r.required_files()),
+            JobRequest::Music(r) => Ok(r.required_files()),
         }
     }
 }
@@ -1564,7 +1614,13 @@ pub struct TextRequest {
     /// runs them and continues with `tool` turns holding the results.
     pub tools: Vec<crate::tools::ToolDef>,
     pub tool_choice: crate::tools::ToolChoice,
+    /// A decision instead of a reply: the options the model picks from (see
+    /// `wire::TextSpec::decision`). Job data: never logged.
+    pub decision: Vec<String>,
 }
+
+/// Most options a decision takes (one label letter each, `A` to `Z`).
+pub const DECISION_MAX: usize = 26;
 
 pub use thinfer_models::llm::decoder::StateChunk;
 
@@ -1654,6 +1710,23 @@ impl TextRequest {
         if self.tools.is_empty() && self.tool_choice != crate::tools::ToolChoice::Auto {
             return Err("a tool choice needs tools".into());
         }
+        if !self.decision.is_empty() {
+            if !(2..=DECISION_MAX).contains(&self.decision.len()) {
+                return Err(format!("a decision needs 2 to {DECISION_MAX} options"));
+            }
+            if self.think || !self.tools.is_empty() || self.format.is_some() {
+                return Err("a decision takes no thinking, tools or reply format".into());
+            }
+            if self.max_tokens == 0 {
+                return Err("a decision is not a prefix-only request".into());
+            }
+            if self.messages.last().is_none_or(|m| m.role != "user") {
+                return Err("a decision's last turn is the user's question".into());
+            }
+            if self.decision.iter().any(|o| o.trim().is_empty()) {
+                return Err("a decision option is empty".into());
+            }
+        }
         for m in &self.messages {
             match m.role.as_str() {
                 "system" | "user" | "assistant" => {}
@@ -1692,6 +1765,25 @@ pub struct TextStats {
     pub finish_reason: crate::tools::FinishReason,
 }
 
+/// A lossless PNG of a video's frame. Job data: page-locked on a server until
+/// it is sealed, wiped on drop, its bytes never rendered by `Debug`.
+pub struct FramePng(pub thinfer_core::secmem::Locked<u8>);
+
+impl Clone for FramePng {
+    /// Into a fresh locked buffer (never through unlocked memory).
+    fn clone(&self) -> Self {
+        let mut out = thinfer_core::secmem::Locked::<u8>::zeroed(self.0.len());
+        out.copy_from_slice(&self.0);
+        Self(out)
+    }
+}
+
+impl std::fmt::Debug for FramePng {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FramePng(<{} bytes>)", self.0.len())
+    }
+}
+
 /// What a finished job produced.
 #[derive(Clone, Debug, Default)]
 pub struct JobSummary {
@@ -1713,6 +1805,8 @@ pub struct JobSummary {
     /// The tool calls a text reply ended with (job data; see
     /// [`crate::tools::FinishReason::ToolCalls`]).
     pub tool_calls: Vec<crate::tools::ToolCall>,
+    /// A video's last frame, when requested (`VideoRequest::last_frame`).
+    pub last_frame: Option<FramePng>,
 }
 
 /// A finished audio clip.
@@ -1771,6 +1865,7 @@ impl std::fmt::Debug for TextRequest {
             .field("seed", &self.seed)
             .field("format", &self.format.is_some())
             .field("tools", &self.tools.len())
+            .field("decision", &self.decision.len())
             .finish_non_exhaustive()
     }
 }
@@ -1794,6 +1889,9 @@ impl std::fmt::Debug for ImageRequest {
 impl Drop for TextRequest {
     fn drop(&mut self) {
         // The messages wipe themselves (`ChatMessage`'s drop).
+        for o in &mut self.decision {
+            zeroize::Zeroize::zeroize(o);
+        }
         for t in &mut self.tools {
             zeroize::Zeroize::zeroize(&mut t.name);
             zeroize::Zeroize::zeroize(&mut t.description);
@@ -1905,6 +2003,7 @@ mod tests {
             durations,
             fps: None,
             seed: None,
+            last_frame: false,
             input_image: None,
             strength: 1.0,
             ref_images: Vec::new(),
@@ -2035,6 +2134,7 @@ mod tests {
             durations,
             fps: None,
             seed: None,
+            last_frame: false,
             input_image: None,
             strength: 1.0,
             ref_images: Vec::new(),
@@ -2176,6 +2276,26 @@ mod tests {
         assert!(omni.resolve_minimax(row_limit).is_err());
     }
 
+    #[test]
+    fn reference_models_take_a_pinned_first_frame() {
+        let picture = || super::ImageBytes(vec![0u8; 4]);
+        let mut omni = trim_req(1, vec![3.0]);
+        omni.model = crate::model::VideoModelId::Fasth3Omni;
+        omni.input_image = Some(picture());
+        omni.ref_images = vec![picture()];
+        omni.last_frame = true;
+        assert!(omni.resolve().is_ok(), "{:?}", omni.resolve().err());
+        // The pinned frame counts toward the picture cap.
+        omni.ref_images = (0..crate::minimax_ref::MAX_REFERENCES)
+            .map(|_| picture())
+            .collect();
+        assert!(omni.resolve().is_err());
+        // A last frame is the MiniMax family's only.
+        let mut wan = ltx_req(832, 480, vec![], vec![3.0]);
+        wan.last_frame = true;
+        assert!(wan.resolve().is_err());
+    }
+
     fn text(f: impl FnOnce(&mut super::TextRequest)) -> super::TextRequest {
         let mut r = super::TextRequest {
             model: crate::model::TextModelId::DEFAULT,
@@ -2198,9 +2318,43 @@ mod tests {
             session: None,
             tools: Vec::new(),
             tool_choice: crate::tools::ToolChoice::Auto,
+            decision: Vec::new(),
         };
         f(&mut r);
         r
+    }
+
+    #[test]
+    fn decision_validates_its_shape() {
+        let opts = |n: usize| (0..n).map(|i| format!("option {i}")).collect::<Vec<_>>();
+        assert!(text(|r| r.decision = opts(2)).validate().is_ok());
+        assert!(text(|r| r.decision = opts(26)).validate().is_ok());
+        assert!(text(|r| r.decision = opts(1)).validate().is_err());
+        assert!(text(|r| r.decision = opts(27)).validate().is_err());
+        assert!(
+            text(|r| {
+                r.decision = opts(2);
+                r.think = true;
+            })
+            .validate()
+            .is_err()
+        );
+        assert!(
+            text(|r| r.decision = vec!["a".into(), " ".into()])
+                .validate()
+                .is_err()
+        );
+        assert!(
+            text(|r| {
+                r.decision = opts(2);
+                r.messages.push(thinfer_models::llm::chat::ChatMessage::new(
+                    "assistant",
+                    "x",
+                ));
+            })
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]

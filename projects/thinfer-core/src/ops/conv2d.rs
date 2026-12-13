@@ -259,10 +259,12 @@ fn build_wgsl(c: &Conv2dConfig, cfg: &WgslConfig) -> String {
             acc_decls.push_str(&format!("    var acc_{i}_{j}: f32 = 0.0;\n"));
         }
     }
-    // A-tile load: weight [Cout, K] row-major into `tile_a[a_off + idx]` for
-    // K-strip starting at `k0`. B-tile load: virtual im2col [K, M] into
-    // `tile_b[b_off + idx]`; bc is the fast index so consecutive threads gather
-    // consecutive wi (coalesced x reads); zero-fill at padding / OOB.
+    // A-tile load: weight [Cout, K] row-major into the k-major strip
+    // `tile_a[a_off + k * BM + row]` for K-strip starting at `k0`, so a
+    // thread's TM rows sit together (vector reads in the FMA loop). B-tile
+    // load: virtual im2col [K, M] into `tile_b[b_off + idx]`; bc is the fast
+    // index so consecutive threads gather consecutive wi (coalesced x reads);
+    // zero-fill at padding / OOB.
     let emit_load = |k0: &str, a_off: &str, b_off: &str| -> String {
         format!(
             r#"        for (var s: u32 = 0u; s < {a_loads_per_thread}u; s = s + 1u) {{
@@ -276,7 +278,7 @@ fn build_wgsl(c: &Conv2dConfig, cfg: &WgslConfig) -> String {
                 if (gr < u.cout && gc < kdim) {{
                     v = load_w(gr * kdim + gc);
                 }}
-                tile_a[({a_off}) + idx] = v;
+                tile_a[({a_off}) + ac * BM + ar] = v;
             }}
         }}
         for (var s: u32 = 0u; s < {b_loads_per_thread}u; s = s + 1u) {{
@@ -312,7 +314,7 @@ fn build_wgsl(c: &Conv2dConfig, cfg: &WgslConfig) -> String {
         let mut s = String::new();
         for i in 0..tm {
             s.push_str(&format!(
-                "            let a_{i}: f32 = tile_a[({a_off}) + (lid.y * TM + {i}u) * BK + kk];\n"
+                "            let a_{i}: f32 = tile_a[({a_off}) + kk * BM + lid.y * TM + {i}u];\n"
             ));
         }
         for j in 0..tn {

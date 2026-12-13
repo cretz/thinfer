@@ -101,7 +101,7 @@ impl<S: WeightSource> SfxModel<S> {
         let text = TextEncoder::load(&backend, &residency)
             .await
             .map_err(|e| SfxError::Load(format!("text encoder: {e:?}")))?;
-        let dac = DacDecoder::new(&residency)
+        let dac = DacDecoder::new(&residency, &super::dac::LAYOUT)
             .await
             .map_err(|e| SfxError::Load(format!("dac: {e:?}")))?;
         let bv = BigVganPipelines::compile_with(

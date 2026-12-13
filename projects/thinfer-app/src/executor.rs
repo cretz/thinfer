@@ -90,6 +90,20 @@ pub struct LocalExecutor {
     keep_text_host: bool,
 }
 
+/// Run `req` without a GPU device when it needs none (a character part that
+/// runs no model), so such jobs take no VRAM; `None` when it needs one.
+pub async fn run_on_host(
+    req: &JobRequest,
+    sink: &dyn ProgressSink,
+) -> Option<Result<JobSummary, String>> {
+    match req {
+        JobRequest::Character(r) if !req.needs_device() => {
+            Some(crate::character::run(None, r, sink).await)
+        }
+        _ => None,
+    }
+}
+
 impl LocalExecutor {
     pub async fn new(cfg: BackendConfig) -> Result<Self, String> {
         Ok(Self {
@@ -209,7 +223,41 @@ impl LocalExecutor {
             JobRequest::Text(_) | JobRequest::Audio(_) => unreachable!("handled above"),
             JobRequest::Video(r) => self.run_video(r, sink).await,
             JobRequest::FaceSwap(r) => self.run_faceswap(r, sink).await,
+            JobRequest::Character(r) => self.run_character(r, sink).await,
+            JobRequest::Music(r) => crate::music::run(&self.backend, r, sink).await,
         }
+    }
+
+    /// A character part; a body from photos first gets its face views from
+    /// the image-edit model (in RAM, added after the photos).
+    async fn run_character(
+        &self,
+        req: &crate::character::CharacterRequest,
+        sink: &dyn ProgressSink,
+    ) -> Result<JobSummary, String> {
+        let portrait = req.portrait_request();
+        let views = req.view_requests();
+        if portrait.is_none() && views.is_empty() {
+            return crate::character::run(Some(&self.backend), req, sink).await;
+        }
+        let mut req = req.clone();
+        if let Some(p) = portrait {
+            sink.note("painting a portrait from the description");
+            let capture = crate::progress::Capture::new(sink);
+            self.run_image(&p, &capture).await?;
+            let png = capture.take().ok_or("the portrait made no image")?;
+            req.refs.push(crate::request::ImageBytes(png));
+            req.face_views = req.face_views.min(crate::character::views::AFTER_PORTRAIT);
+        }
+        let views = req.view_requests();
+        for (i, v) in views.iter().enumerate() {
+            sink.note(&format!("face view {} of {}", i + 1, views.len()));
+            let capture = crate::progress::Capture::new(sink);
+            self.run_image(v, &capture).await?;
+            let png = capture.take().ok_or("the face view made no image")?;
+            req.refs.push(crate::request::ImageBytes(png));
+        }
+        crate::character::run(Some(&self.backend), &req, sink).await
     }
 
     /// Free the kept text model's VRAM (all of it, or with
@@ -346,6 +394,7 @@ impl LocalExecutor {
             audio: None,
             session: None,
             tool_calls: Vec::new(),
+            last_frame: None,
             output: req.output.clone(),
             width: req.width,
             height: req.height,
@@ -463,6 +512,7 @@ impl LocalExecutor {
             audio: None,
             session: None,
             tool_calls: Vec::new(),
+            last_frame: None,
             output: req.output.clone(),
             width: req.width,
             height: req.height,
@@ -669,6 +719,7 @@ impl LocalExecutor {
             audio: None,
             session: None,
             tool_calls: Vec::new(),
+            last_frame: None,
             output: req.output.clone(),
             width: req.width,
             height: req.height,
@@ -823,6 +874,7 @@ impl LocalExecutor {
             audio: None,
             session: None,
             tool_calls: Vec::new(),
+            last_frame: None,
             output: req.output.clone(),
             width: req.width,
             height: req.height,
@@ -975,6 +1027,7 @@ impl LocalExecutor {
             audio: None,
             session: None,
             tool_calls: Vec::new(),
+            last_frame: None,
             output: req.output.clone(),
             width: req.width,
             height: req.height,
@@ -1289,6 +1342,7 @@ impl LocalExecutor {
             audio: None,
             session: None,
             tool_calls: Vec::new(),
+            last_frame: None,
             output: req.output.clone(),
             width: video.width as u32,
             height: video.height as u32,
@@ -1434,6 +1488,7 @@ impl LocalExecutor {
             audio: None,
             session: None,
             tool_calls: Vec::new(),
+            last_frame: None,
             output: req.output.clone(),
             width: w as u32,
             height: h as u32,
@@ -1698,6 +1753,7 @@ impl LocalExecutor {
             audio: None,
             session: None,
             tool_calls: Vec::new(),
+            last_frame: None,
             output: req.output.clone(),
             width: video.width as u32,
             height: video.height as u32,
@@ -1820,9 +1876,10 @@ fn largest_4k_plus_1(n: usize) -> usize {
     if n == 0 { 0 } else { 4 * ((n - 1) / 4) + 1 }
 }
 
-/// A target video's bytes: a RAM upload borrowed as is, or a decrypted spill
-/// (page-locked on a server, zeroized on drop).
-enum VideoBytes<'a> {
+/// An upload's bytes (a target video, a reference recording): a RAM upload
+/// borrowed as is, or a decrypted spill (page-locked on a server, zeroized
+/// on drop).
+pub(crate) enum VideoBytes<'a> {
     Ram(&'a [u8]),
     #[cfg(feature = "vault")]
     Decrypted(thinfer_core::secmem::Locked<u8>),
@@ -1841,7 +1898,7 @@ impl AsRef<[u8]> for VideoBytes<'_> {
 /// Materialize a target video's bytes in RAM. A `Ram` upload is borrowed
 /// directly; an `Encrypted` spill is read + decrypted with its RAM-held ephemeral
 /// key (the plaintext lives only for the decode, and is never logged).
-fn resolve_video_bytes(input: &VideoInput) -> Result<VideoBytes<'_>, String> {
+pub(crate) fn resolve_video_bytes(input: &VideoInput) -> Result<VideoBytes<'_>, String> {
     match input {
         VideoInput::Ram(b) => Ok(VideoBytes::Ram(b)),
         VideoInput::Encrypted { path, key, nonce } => {

@@ -7,9 +7,11 @@
 //! JSON) into a [`JobRequest`], provide a [`ProgressSink`], ensure the request's
 //! files are cached, and call [`LocalExecutor::run`].
 
+mod ace_plan;
 pub mod audio;
 mod audio_in;
 pub mod catalog;
+pub mod character;
 pub mod checkpoint;
 pub mod codec;
 pub mod config;
@@ -19,9 +21,11 @@ pub mod hunyuan;
 pub mod jobkey;
 pub mod llm;
 pub mod ltx;
+pub mod lyrics;
 pub mod minimax;
 mod minimax_ref;
 pub mod model;
+pub mod music;
 pub mod preprocess;
 pub mod progress;
 mod qwen21;

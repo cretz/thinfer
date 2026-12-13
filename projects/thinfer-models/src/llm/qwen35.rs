@@ -18,7 +18,7 @@ use crate::llm::decoder::{
 };
 pub use crate::llm::decoder::{LlmError, LlmState, Output, PhaseTimes, Want};
 use crate::llm::experts::ExpertTensors;
-use crate::llm::kernels::{Act, LlmPipelines, act_bytes};
+use crate::llm::kernels::{Act, LlmPipelines, Mask, act_bytes};
 
 #[derive(Clone, Debug)]
 pub struct Qwen35Config {
@@ -572,6 +572,7 @@ impl Blocks for Qwen35 {
                     0,
                     0,
                     1.0 / (d as f32).sqrt(),
+                    Mask::Causal,
                 )?;
                 p.gemv(
                     s,

@@ -178,7 +178,8 @@ pub async fn run(
             &output,
             ClipLink {
                 repeats_keyframe: k > 0,
-                hands_off: k + 1 < clips.len(),
+                // The last clip's last frame is kept when the request asks.
+                hands_off: k + 1 < clips.len() || req.last_frame,
             },
             sink,
         )
@@ -208,6 +209,11 @@ pub async fn run(
         }
     }
     let wav = req.audio.then(|| [left, right].concat());
+    // The last clip handed its last frame off (see `ClipLink::hands_off`).
+    let last_frame = keyframe
+        .take()
+        .filter(|_| req.last_frame)
+        .map(|frame| minimax_ref::encode_png(&frame));
     let ((h_px, w_px, f_px), video) = match output.finish()? {
         OutputDone::Encoded(done) => done,
         OutputDone::Collected(frames) => {
@@ -235,7 +241,11 @@ pub async fn run(
             let audio = match &wav {
                 Some(wav) => {
                     sink.note("Encoding MP4 (H.264 + AAC)");
-                    Some(crate::codec::encode_aac_stereo(wav, AUDIO_SR)?)
+                    Some(crate::codec::encode_aac_stereo(
+                        wav,
+                        AUDIO_SR,
+                        crate::codec::SOUNDTRACK_BITRATE,
+                    )?)
                 }
                 None => {
                     sink.note("Encoding MP4 (H.264, no audio)");
@@ -253,6 +263,7 @@ pub async fn run(
         audio: None,
         session: None,
         tool_calls: Vec::new(),
+        last_frame,
         output: req.output.clone(),
         width: w_px as u32,
         height: h_px as u32,
@@ -892,7 +903,7 @@ async fn run_clip(
             let video = clip_frames(decoded.stitch(), frames)?;
             tracing::info!(target: thinfer_core::trace::DIAG, "video frames ready");
             let last = link.hands_off.then(|| minimax_ref::Prepared {
-                rgb: crate::codec::frame_rgb8(&video, video.num_frames - 1).into(),
+                rgb: crate::codec::frame_rgb16(&video, video.num_frames - 1),
                 height: video.height,
                 width: video.width,
             });
@@ -952,6 +963,29 @@ struct Geometry {
     audio_latents: usize,
 }
 
+/// A clip's packed rows: the prompt (`num_text`, picture tokens included),
+/// each picture's conditioning rows (`ref_tokens`), each reference audio
+/// clip's latents on both channels, and the target audio and video.
+/// `thinfer_client::h3::packed_rows` counts the same for clients (a test
+/// keeps them in step).
+fn clip_rows(
+    cfg: &DitConfig,
+    num_text: usize,
+    g: Geometry,
+    ref_tokens: &[usize],
+    audio_refs: &[usize],
+) -> usize {
+    packing::sequence_rows(
+        cfg,
+        num_text,
+        g.latent_frames,
+        g.lat_h,
+        g.lat_w,
+        g.audio_latents,
+    ) + ref_tokens.iter().sum::<usize>()
+        + audio_refs.iter().sum::<usize>() * packing::AUDIO_CHANNELS
+}
+
 /// The encode step: tokenize, the conditioner (+ any keyframe or reference
 /// images), and the reference latents. The DiT's pipelines compile meanwhile.
 #[allow(clippy::too_many_arguments)]
@@ -973,9 +1007,8 @@ async fn encode_clip(
         height,
         frames,
         latent_frames,
-        lat_h,
-        lat_w,
         audio_latents,
+        ..
     } = geometry;
     let manifest = req.model.manifest();
     let enc_path = resolve_role(manifest, role::ENCODER_GGUF)?;
@@ -998,11 +1031,13 @@ async fn encode_clip(
         return Err(format!("{} does not take reference images", req.model));
     }
     // An FL2VA keyframe takes the same two paths as a reference, pinned at
-    // the clip start (the request rejects both together).
-    let (refs, anchor) = match keyframe {
-        Some(k) => (vec![k], Some(KeyframeAnchor::First)),
-        None => (prepare_refs(backend, req).await?, None),
-    };
+    // the clip start: it is <Picture 1>, any reference images follow it.
+    let pinned = keyframe.is_some();
+    let mut refs: Vec<minimax_ref::Prepared> = keyframe.into_iter().collect();
+    refs.extend(prepare_refs(backend, req).await?);
+    let anchors: Vec<Option<KeyframeAnchor>> = (0..refs.len())
+        .map(|i| (pinned && i == 0).then_some(KeyframeAnchor::First))
+        .collect();
     // Reference audio (a voice, a sound), cut to this clip's length.
     let audios = minimax_ref::prepare_audio(&req.ref_audios, frames as f64 / FPS as f64)?;
     let ref_tokens: Vec<usize> = refs
@@ -1017,12 +1052,8 @@ async fn encode_clip(
     let num_text = ids.len();
 
     // Refuse a canvas we cannot run BEFORE loading 13.6 GiB of conditioner.
-    let rows = packing::sequence_rows(cfg, num_text, latent_frames, lat_h, lat_w, audio_latents)
-        + ref_tokens.iter().sum::<usize>()
-        + audios
-            .iter()
-            .map(|a| a.latents() * packing::AUDIO_CHANNELS)
-            .sum::<usize>();
+    let audio_refs: Vec<usize> = audios.iter().map(|a| a.latents()).collect();
+    let rows = clip_rows(cfg, num_text, geometry, &ref_tokens, &audio_refs);
     if rows > row_limit {
         return Err(format!(
             "{width}x{height} at {frames} frames packs {rows} rows, over the {row_limit}-row \
@@ -1048,9 +1079,11 @@ async fn encode_clip(
     let vision = if refs.is_empty() {
         Vec::new()
     } else {
-        sink.note(&match anchor {
-            Some(_) => "Encoding the first frame".to_string(),
-            None => format!("Encoding {} reference image(s)", refs.len()),
+        let references = refs.len() - usize::from(pinned);
+        sink.note(&match (pinned, references) {
+            (true, 0) => "Encoding the first frame".to_string(),
+            (true, n) => format!("Encoding the first frame and {n} reference image(s)"),
+            (false, n) => format!("Encoding {n} reference image(s)"),
         });
         minimax_ref::vision_features(backend, manifest, budget, &refs).await?
     };
@@ -1113,7 +1146,7 @@ async fn encode_clip(
             &vae_path,
             budget,
             &refs,
-            anchor,
+            &anchors,
             !req.vae_encode_f32,
         )
         .await?
@@ -1766,6 +1799,108 @@ mod tests {
                 mmf::RUNTIME_ROLES_T2VA_Q4.contains(&r),
                 "{r} is resolved by the driver but is not a runtime role, so the \
                  downloader will not fetch it"
+            );
+        }
+    }
+}
+
+/// The client's row count (`thinfer_client::h3`) against the engine's.
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+    use thinfer_client::h3;
+
+    fn geometry(width: usize, height: usize, frames: usize) -> Geometry {
+        let frames = packing::align_num_frames(frames).unwrap();
+        let c = VideoVaeConfig::h3().spatial_compression;
+        Geometry {
+            width,
+            height,
+            frames,
+            latent_frames: packing::video_latent_num_frames(frames).unwrap(),
+            lat_h: height / c,
+            lat_w: width / c,
+            audio_latents: packing::audio_latent_num_frames(frames),
+        }
+    }
+
+    #[test]
+    fn client_row_count_matches_the_engine() {
+        let configs = [
+            DitConfig::fasth3_trim(),
+            DitConfig::fasth3_omni(),
+            DitConfig::fasth3_v2(),
+        ];
+        let sizes = [
+            (832, 480, 121),
+            (1344, 768, 243),
+            (768, 1344, 5),
+            (512, 512, 30),
+        ];
+        for cfg in &configs {
+            for &(w, h, frames) in &sizes {
+                let pictures = [(w, h), (512, 768), (1024, 1024)];
+                let audio_seconds = [2.0f64, 60.0];
+                let prompt_tokens = 77;
+                let g = geometry(w, h, frames);
+                // As `encode_clip` assembles them: each picture's label, its
+                // vision tokens between start and end, each audio label.
+                let ref_tokens: Vec<usize> = pictures
+                    .iter()
+                    .map(|&(pw, ph)| (ph / 32) * (pw / 32))
+                    .collect();
+                let num_text = prompt_tokens
+                    + ref_tokens.iter().map(|n| 6 + n + 2).sum::<usize>()
+                    + 5 * audio_seconds.len();
+                let clip_secs = g.frames as f64 / FPS as f64;
+                let audio_refs: Vec<usize> = audio_seconds
+                    .iter()
+                    .map(|&s| {
+                        let samples =
+                            (s.min(clip_secs) * packing::AUDIO_SAMPLE_RATE as f64) as usize;
+                        samples.div_ceil(AudioVaeConfig::h3().hop_length())
+                    })
+                    .collect();
+                let engine = clip_rows(cfg, num_text, g, &ref_tokens, &audio_refs);
+                let client = h3::packed_rows(&h3::Clip {
+                    width: w,
+                    height: h,
+                    frames,
+                    pictures: &pictures,
+                    audio_seconds: &audio_seconds,
+                    prompt_tokens,
+                });
+                assert_eq!(client, engine, "{w}x{h} at {frames} frames");
+            }
+        }
+    }
+
+    /// The label token counts the client assumes, through the real prompt
+    /// assembly. Local only: it reads H3's tokenizer from the HF cache.
+    #[tokio::test]
+    #[ignore = "needs the MiniMax-H3 tokenizer in the HF cache"]
+    async fn client_label_tokens_match_the_tokenizer() {
+        let path = resolve_role(
+            crate::model::VideoModelId::Fasth3Omni.manifest(),
+            role::TOKENIZER,
+        )
+        .unwrap();
+        let tok = HfTokenizer::from_path(&path).await.unwrap();
+        let prompt = "A woman walks along a pier at dusk.";
+        let alone = minimax_ref::assemble(&tok, prompt, &[], 0)
+            .unwrap()
+            .ids
+            .len();
+        for (pictures, audios) in [(1usize, 0usize), (3, 2), (9, 3)] {
+            let tokens = vec![4; pictures];
+            let ids = minimax_ref::assemble(&tok, prompt, &tokens, audios)
+                .unwrap()
+                .ids
+                .len();
+            assert_eq!(
+                ids,
+                alone + pictures * (h3::PICTURE_TEXT_TOKENS + 4) + audios * h3::AUDIO_TEXT_TOKENS,
+                "{pictures} pictures, {audios} audio clips"
             );
         }
     }

@@ -274,6 +274,17 @@ async fn run_with(
         None => None,
     };
     let tool_defs = tools::template_tools(&req.tools);
+    // A decision reads the option labels' next-token logits after its prompt.
+    let labels = (0..req.decision.len())
+        .map(|i| single_token(tokenizer, &decision_label(i).to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let asked;
+    let messages = if req.decision.is_empty() {
+        &req.messages
+    } else {
+        asked = decision_messages(&req.messages, &req.decision);
+        &asked
+    };
 
     // The template's `bos_token` (Gemma opens every prompt with it).
     let bos = match gen_cfg.get("bos_token_id").and_then(|v| v.as_u64()) {
@@ -296,17 +307,15 @@ async fn run_with(
         Some(s) if resume_at > 0 => chat::resume(
             template,
             &s.tail,
-            &req.messages,
+            messages,
             &tool_defs,
             syntax.call_close(),
             !prefix_only,
             req.think,
             &bos,
         )?,
-        _ if prefix_only => {
-            chat::render_prefix(template, &req.messages, &tool_defs, req.think, &bos)?
-        }
-        _ => chat::render(template, &req.messages, &tool_defs, req.think, &bos)?,
+        _ if prefix_only => chat::render_prefix(template, messages, &tool_defs, req.think, &bos)?,
+        _ => chat::render(template, messages, &tool_defs, req.think, &bos)?,
     };
     if !prefix_only && req.messages.last().is_some_and(|m| m.role == "tool") {
         // Grown into a fresh buffer: the old one (prompt text) is wiped.
@@ -320,11 +329,14 @@ async fn run_with(
     let ids = tokenizer.encode(&prompt, false);
     prompt.zeroize();
     let ids = Locked::new(ids.map_err(|e| format!("tokenize: {e:?}"))?);
-    let max_ctx = resume_at + (ids.len() + req.max_tokens as usize + 1) as u32;
+    // A decision generates nothing: no room for a reply.
+    let reply = if labels.is_empty() { req.max_tokens } else { 0 };
+    let max_ctx = resume_at + (ids.len() + reply as usize + 1) as u32;
     let seed = req.seed.unwrap_or_else(random_seed);
     tracing::info!(
         target: thinfer_core::trace::DIAG,
         model = %req.model, prompt_tokens = ids.len(), max_tokens = req.max_tokens,
+        decision = labels.len(),
         think = req.think, seed, resume_at, ram_budget = req.budget.ram_bytes,
         vram_budget = req.budget.vram_bytes, "generate start",
     );
@@ -457,6 +469,7 @@ async fn run_with(
         grammar_env,
         syntax,
         weights,
+        labels,
     };
     match model {
         AnyModel::Qwen35(m) => job.generate(m).await,
@@ -491,6 +504,8 @@ struct Job<'a> {
     syntax: Syntax,
     /// Weights identity (a session node records it).
     weights: String,
+    /// A decision's option label tokens (empty for a reply).
+    labels: Vec<u32>,
 }
 
 impl Job<'_> {
@@ -513,6 +528,7 @@ impl Job<'_> {
             grammar_env,
             syntax,
             weights,
+            labels,
         } = self;
         let accel = model
             .enable_accel(backend, None)
@@ -561,6 +577,36 @@ impl Job<'_> {
             }
         }
         let prefill_secs = t0.elapsed().as_secs_f64();
+
+        // A decision ends at the prefill: its reply is the options' odds. No
+        // session node (it adds no turn to continue from).
+        if !labels.is_empty() {
+            let reply = Zeroizing::new(
+                serde_json::to_string(&decide(&logits, &labels)).expect("decision serializes"),
+            );
+            sink.text(&reply);
+            sink.note(&format!(
+                "{} prompt tokens in {prefill_secs:.2}s ({:.1} tok/s), decision of {} options",
+                ids.len(),
+                ids.len() as f64 / prefill_secs.max(1e-9),
+                labels.len(),
+            ));
+            if let Some(path) = &req.output {
+                crate::progress::write_artifact(sink, path, reply.as_bytes().to_vec())?;
+            }
+            return Ok(JobSummary {
+                output: req.output.clone().unwrap_or_default(),
+                seed: Some(seed),
+                text: Some(TextStats {
+                    prompt_tokens: ids.len() as u32,
+                    generated_tokens: 0,
+                    prefill_secs,
+                    decode_secs: 0.0,
+                    finish_reason: FinishReason::Stop,
+                }),
+                ..Default::default()
+            });
+        }
 
         let mut constraint = match grammar_env {
             Some(g) => Some(Constraint::new(g.grammar, &g.env, g.gate, g.rejected)?),
@@ -751,6 +797,62 @@ fn weights_identity(gguf: &std::path::Path) -> Result<String, String> {
     ))
 }
 
+/// What a decision's question gets, before its lettered options.
+const DECISION_ASK: &str = "\n\nAnswer with only the letter of the best option.";
+
+/// Option `i`'s label (`A` to `Z`).
+fn decision_label(i: usize) -> char {
+    char::from(b'A' + i as u8)
+}
+
+/// The conversation with the options appended to its last (user) turn as
+/// lettered lines. The new turn's text is built in one exact allocation and
+/// the replaced copy is wiped (it is job data).
+fn decision_messages(messages: &[chat::ChatMessage], options: &[String]) -> Vec<chat::ChatMessage> {
+    let mut out = messages.to_vec();
+    let last = out.last_mut().expect("validated: a user turn");
+    // "\nA. " + the option, per option.
+    let len = last.content.len()
+        + DECISION_ASK.len()
+        + options.iter().map(|o| o.trim().len() + 4).sum::<usize>();
+    let mut content = String::with_capacity(len);
+    content.push_str(&last.content);
+    content.push_str(DECISION_ASK);
+    for (i, o) in options.iter().enumerate() {
+        content.push('\n');
+        content.push(decision_label(i));
+        content.push_str(". ");
+        content.push_str(o.trim());
+    }
+    debug_assert_eq!(content.len(), len, "one allocation");
+    last.content.zeroize();
+    last.content = content;
+    out
+}
+
+/// The options' odds from the next-token `logits`: a softmax over the label
+/// tokens, and the share of the full distribution they hold (`mass`).
+fn decide(logits: &[f32], labels: &[u32]) -> thinfer_client::wire::Decision {
+    let lse = |it: &mut dyn Iterator<Item = f64>| {
+        let v: Vec<f64> = it.collect();
+        let m = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        m + v.iter().map(|x| (x - m).exp()).sum::<f64>().ln()
+    };
+    let at: Vec<f64> = labels.iter().map(|&t| logits[t as usize] as f64).collect();
+    let on = lse(&mut at.iter().copied());
+    let all = lse(&mut logits.iter().map(|&v| v as f64));
+    let probs: Vec<f32> = at.iter().map(|x| (x - on).exp() as f32).collect();
+    let choice = probs
+        .iter()
+        .enumerate()
+        .fold(0, |b, (i, p)| if *p > probs[b] { i } else { b });
+    thinfer_client::wire::Decision {
+        choice,
+        probs,
+        mass: (on - all).exp() as f32,
+    }
+}
+
 /// The id of a special token that encodes to exactly one id.
 fn single_token(tokenizer: &HfTokenizer, text: &str) -> Result<u32, String> {
     match tokenizer.encode(text, false).as_deref() {
@@ -840,4 +942,41 @@ fn push_wiped(s: &mut Zeroizing<String>, add: &str) {
         **s = grown;
     }
     s.push_str(add);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decide_reads_label_odds_and_mass() {
+        // Vocab of 4: labels are ids 1 and 3; id 0 holds most of the mass.
+        let logits = [3.0f32, 1.0, -5.0, 0.0];
+        let d = decide(&logits, &[1, 3]);
+        assert_eq!(d.choice, 0);
+        let e = 1f64.exp() + 1.0;
+        assert!((d.probs[0] as f64 - 1f64.exp() / e).abs() < 1e-6);
+        assert!((d.probs.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        let all = 3f64.exp() + 1f64.exp() + (-5f64).exp() + 1.0;
+        assert!((d.mass as f64 - e / all).abs() < 1e-6);
+        // The later, likelier label wins; far-apart logits stay finite.
+        let d = decide(&[-1000.0, 0.0, 900.0], &[0, 2]);
+        assert_eq!(d.choice, 1);
+        assert!(d.probs.iter().all(|p| p.is_finite()) && d.mass.is_finite());
+    }
+
+    #[test]
+    fn decision_lists_options_on_the_last_turn() {
+        let msgs = vec![
+            chat::ChatMessage::new("system", "sys"),
+            chat::ChatMessage::new("user", "Which?"),
+        ];
+        let out = decision_messages(&msgs, &[" left ".into(), "right".into()]);
+        assert_eq!(out[0], msgs[0]);
+        assert_eq!(
+            out[1].content,
+            format!("Which?{DECISION_ASK}\nA. left\nB. right")
+        );
+        assert_eq!(decision_label(25), 'Z');
+    }
 }

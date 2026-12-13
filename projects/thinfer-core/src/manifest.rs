@@ -8,9 +8,12 @@
 /// pins to a commit/branch/tag for reproducibility (`None` = repo default,
 /// typically `main`). No on-disk path; resolution is the caller's job.
 ///
-/// HF-only for now. If we ever need raw HTTP / mirror / local-only sources,
-/// promote this to an enum (`Hf { repo, path, revision } | Url(String) | ...`)
-/// and update resolvers in `thinfer-native::cache` + `thinfer-web::cache`.
+/// A ref with a `url` is a pinned direct download instead (an upstream
+/// package archive with no HF repo, e.g. a PyPI wheel): `repo` is then a
+/// display name, `path` the file name, and `sha256` is required and checked.
+/// Native-only; the web cache serves HF refs alone. With an `entry` the
+/// ref is one member of a zip at `url` (fetched by HTTP range, inflated when
+/// deflated) and `sha256` pins the member's own bytes.
 ///
 /// `slot` names a user-fillable weight slot: the resolver substitutes the
 /// user's sources entry for that slot when one is set (see
@@ -24,6 +27,20 @@ pub struct FileRef {
     pub path: &'static str,
     pub revision: Option<&'static str>,
     pub slot: Option<&'static str>,
+    pub url: Option<&'static str>,
+    pub sha256: Option<&'static str>,
+    pub entry: Option<ZipEntry>,
+}
+
+/// Where a zip member's stored bytes sit in its archive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ZipEntry {
+    /// Offset of the stored (maybe compressed) data, past the local header.
+    pub offset: u64,
+    /// Stored length.
+    pub len: u64,
+    /// Raw deflate (zip method 8); else stored.
+    pub deflated: bool,
 }
 
 impl FileRef {
@@ -33,6 +50,41 @@ impl FileRef {
             path,
             revision: None,
             slot: None,
+            url: None,
+            sha256: None,
+            entry: None,
+        }
+    }
+    /// A pinned direct download: `name` (display), `path` (file name),
+    /// fetched from `url` and verified against `sha256` (lowercase hex).
+    pub const fn url(
+        name: &'static str,
+        path: &'static str,
+        url: &'static str,
+        sha256: &'static str,
+    ) -> Self {
+        Self {
+            repo: name,
+            path,
+            revision: None,
+            slot: None,
+            url: Some(url),
+            sha256: Some(sha256),
+            entry: None,
+        }
+    }
+    /// One member of the zip at `url` (see [`ZipEntry`]), pinned by the
+    /// member's sha256.
+    pub const fn zip_entry(
+        name: &'static str,
+        path: &'static str,
+        url: &'static str,
+        entry: ZipEntry,
+        sha256: &'static str,
+    ) -> Self {
+        Self {
+            entry: Some(entry),
+            ..Self::url(name, path, url, sha256)
         }
     }
     pub const fn pinned(repo: &'static str, path: &'static str, rev: &'static str) -> Self {
@@ -41,6 +93,9 @@ impl FileRef {
             path,
             revision: Some(rev),
             slot: None,
+            url: None,
+            sha256: None,
+            entry: None,
         }
     }
     /// A slot with no default: resolves only once the user's sources fill it.
@@ -50,6 +105,9 @@ impl FileRef {
             path: "",
             revision: None,
             slot: Some(slot),
+            url: None,
+            sha256: None,
+            entry: None,
         }
     }
     /// Make this (default) ref overridable through the user's sources `slot`.

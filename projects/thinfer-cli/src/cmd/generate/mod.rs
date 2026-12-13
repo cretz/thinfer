@@ -22,14 +22,18 @@ use thinfer_core::manifest::FileRef;
 use thinfer_native::cache::DownloadProgress;
 
 mod audio;
+mod character;
 mod faceswap;
 mod image;
+mod music;
 mod text;
 mod video;
 
 use audio::GenerateAudio;
+use character::GenerateCharacter;
 use faceswap::GenerateFaceSwap;
 use image::GenerateImage;
+use music::GenerateMusic;
 use text::GenerateText;
 use video::GenerateVideo;
 
@@ -46,6 +50,10 @@ pub enum GenerateCmd {
     /// Swap a face from a source image into every frame of an input video.
     #[command(name = "face-swap")]
     FaceSwap(GenerateFaceSwap),
+    /// Generate a 3D character part (body, outfit or motion) as a GLB.
+    Character(GenerateCharacter),
+    /// Generate a song from a description and lyrics, as a stereo WAV.
+    Music(GenerateMusic),
 }
 
 pub async fn run(cmd: GenerateCmd) -> ExitCode {
@@ -55,6 +63,8 @@ pub async fn run(cmd: GenerateCmd) -> ExitCode {
         GenerateCmd::Text(args) => text::run_text(args).await,
         GenerateCmd::Audio(args) => audio::run_audio(args).await,
         GenerateCmd::FaceSwap(args) => faceswap::run_faceswap(args).await,
+        GenerateCmd::Character(args) => character::run_character(args).await,
+        GenerateCmd::Music(args) => music::run_music(args).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -135,12 +145,12 @@ pub(super) async fn run_remote(
     remote: &RemoteArgs,
     spec: JobSpec,
     output: PathBuf,
-) -> Result<(), String> {
+) -> Result<JobSummary, String> {
     let executor = remote.executor()?;
     let sink = CliSink::new();
     let summary = executor.run(&spec, &output, &sink).await?;
     sink.footer(&summary);
-    Ok(())
+    Ok(summary)
 }
 
 /// Shared run path: consent + download missing files, build the backend, run the
@@ -153,8 +163,18 @@ pub(super) async fn run_job(
     download_as_needed: bool,
     ram: u64,
     vram: u64,
-) -> Result<(), String> {
-    let executor = local_executor(files, download_as_needed).await?;
+) -> Result<JobSummary, String> {
+    ensure_files(files, download_as_needed).await?;
+    // Jobs that run no model never open a GPU device.
+    let sink = CliSink::new();
+    if let Some(done) = thinfer_app::executor::run_on_host(&req, &sink).await {
+        let done = done?;
+        sink.footer(&done);
+        return Ok(done);
+    }
+    let mut cfg = backend_config_from_env();
+    cfg.cuda &= req.uses_accelerator();
+    let executor = LocalExecutor::new(cfg).await?;
 
     // Timer starts post-download + post-GPU-init, so it reflects generation work
     // (matches the historical CLI placement).
@@ -165,16 +185,7 @@ pub(super) async fn run_job(
     if std::env::var_os("THINFER_TRACE").is_some() {
         report_mem(executor.backend(), ram, vram);
     }
-    Ok(())
-}
-
-/// Consent + download missing `files`, then build the local backend.
-async fn local_executor(
-    files: &[FileRef],
-    download_as_needed: bool,
-) -> Result<LocalExecutor, String> {
-    ensure_files(files, download_as_needed).await?;
-    new_local().await
+    Ok(summary)
 }
 
 /// Consent + download the missing `files`.
@@ -329,6 +340,7 @@ impl ProgressSink for CliSink {
                     eprintln!("{} Generated {} s of audio", self.stamp(), ms / 1000);
                 }
             }
+            Stage::Bake => eprintln!("{} Building the character", self.stamp()),
         }
     }
 

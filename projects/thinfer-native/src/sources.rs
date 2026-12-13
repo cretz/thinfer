@@ -30,10 +30,16 @@ struct SourcesFile {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SlotEntry {
-    repo: String,
-    path: String,
+    repo: Option<String>,
+    path: Option<String>,
     revision: Option<String>,
+    /// A file on this machine (weights whose download needs the user, such
+    /// as a license-gated archive), used where it lies.
+    file: Option<String>,
 }
+
+/// The `url` scheme of a slot filled by a local file.
+pub const LOCAL_SCHEME: &str = "file:";
 
 /// Env var naming the sources file (overrides the default location).
 pub const SOURCES_ENV: &str = "THINFER_SOURCES";
@@ -66,20 +72,39 @@ fn load(path: &std::path::Path) -> Result<HashMap<String, FileRef>, String> {
     let file: SourcesFile = toml::from_str(&text).map_err(|e| e.to_string())?;
     // Leaked once per process: `FileRef` is `&'static` data end to end.
     let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
-    Ok(file
-        .slots
+    file.slots
         .into_iter()
         .map(|(slot, e)| {
             let slot = leak(slot);
-            let file = FileRef {
-                repo: leak(e.repo),
-                path: leak(e.path),
-                revision: e.revision.map(leak),
-                slot: Some(slot),
+            let file = match (e.file, e.repo, e.path) {
+                (Some(local), None, None) => {
+                    let name = std::path::Path::new(&local)
+                        .file_name()
+                        .map_or_else(|| local.clone(), |n| n.to_string_lossy().into_owned());
+                    FileRef {
+                        repo: "local file",
+                        path: leak(name),
+                        revision: None,
+                        slot: Some(slot),
+                        url: Some(leak(format!("{LOCAL_SCHEME}{local}"))),
+                        sha256: None,
+                        entry: None,
+                    }
+                }
+                (None, Some(repo), Some(path)) => FileRef {
+                    repo: leak(repo),
+                    path: leak(path),
+                    revision: e.revision.map(leak),
+                    slot: Some(slot),
+                    url: None,
+                    sha256: None,
+                    entry: None,
+                },
+                _ => return Err(format!("slot {slot}: give `file`, or `repo` and `path`")),
             };
-            (slot.to_string(), file)
+            Ok((slot.to_string(), file))
         })
-        .collect())
+        .collect()
 }
 
 /// The ref to actually fetch for `file`: the user's entry for its slot when one

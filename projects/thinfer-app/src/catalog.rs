@@ -11,8 +11,9 @@ use thinfer_client::wire::{
 };
 
 use crate::model::{
-    AudioKind, AudioModelId, ImageKind, ImageModelEngine, ImageModelId, SwapModel, SwapModelEngine,
-    TextModelId, VideoModelId,
+    AudioKind, AudioModelId, CharacterModelId, CharacterPart, ImageKind, ImageModelEngine,
+    ImageModelId, MusicModelId, SwapModel, SwapModelEngine, TextModelId, VideoModelEngine,
+    VideoModelId,
 };
 
 /// One model: its description, and the default job whose weight files say
@@ -40,6 +41,7 @@ fn slot(
         Media::Image => IMAGE_FORMATS,
         Media::Audio => crate::audio_in::FORMATS,
         Media::Video => &["mp4"],
+        Media::Model => &["glb"],
         Media::Text => &[],
     };
     InputSlot {
@@ -112,6 +114,8 @@ fn image(m: ImageModelId) -> Entry {
             }),
             video: None,
             audio: None,
+            character: None,
+            music: None,
         },
         spec: (m.kind() != ImageKind::QwenImageEdit).then_some(spec),
         files: if m.kind() == ImageKind::QwenImageEdit {
@@ -126,10 +130,22 @@ fn image(m: ImageModelId) -> Entry {
     }
 }
 
-fn video(m: VideoModelId) -> Entry {
+fn video(m: VideoModelId, accelerated: bool) -> Entry {
     let (w, h) = m.video_defaults();
     let mut inputs = Vec::new();
-    if m.is_hunyuan_i2v() || m.is_ltx_i2v() || m.minimax_fl2va() {
+    if m.takes_refs() {
+        inputs.push(slot(
+            "inputImage",
+            Media::Image,
+            InputUse::FirstFrame,
+            (0, 1),
+            Some("<Picture 1>"),
+            "The video's first frame, stretched to the output size and pinned. It is \
+             \"<Picture 1>\" (any refImages follow from \"<Picture 2>\"); say so in the \
+             prompt, e.g. \"<Picture 1> is the first frame of [Shot 1].\" A 16-bit PNG \
+             keeps full precision (a returned lastFrame chains clips without loss).",
+        ));
+    } else if m.is_hunyuan_i2v() || m.is_ltx_i2v() || m.minimax_fl2va() {
         inputs.push(slot(
             "inputImage",
             Media::Image,
@@ -147,7 +163,8 @@ fn video(m: VideoModelId) -> Entry {
             (0, crate::minimax_ref::MAX_REFERENCES as u32),
             Some("<Picture {n}>"),
             "People, objects, places or styles the video shows, in order: \"<Picture 1>\" is \
-             the first. Define what each one provides, then use the subject label in the \
+             the first (\"<Picture 2>\" when an inputImage is pinned as <Picture 1>). Define \
+             what each one provides, then use the subject label in the \
              scene (e.g. \"<Subject 1> is the woman in <Picture 1>. <Subject 1> waves.\").",
         ));
         inputs.push(slot(
@@ -212,8 +229,13 @@ fn video(m: VideoModelId) -> Entry {
                 frame_offset,
                 frames_round_up: m.is_minimax(),
                 chained_clips: m.minimax_fl2va(),
+                max_rows: m
+                    .is_minimax()
+                    .then(|| m.minimax_row_limit(accelerated) as u32),
             }),
             audio: None,
+            character: None,
+            music: None,
         },
         spec: Some(JobSpec::Video(VideoSpec {
             model: Some(m),
@@ -261,6 +283,8 @@ fn swap(m: SwapModel) -> Entry {
             size: None,
             video: None,
             audio: None,
+            character: None,
+            music: None,
         },
         spec: None,
         files,
@@ -281,6 +305,8 @@ fn text(m: TextModelId) -> Entry {
             size: None,
             video: None,
             audio: None,
+            character: None,
+            music: None,
         },
         spec: Some(JobSpec::Text(TextSpec {
             model: Some(m),
@@ -357,21 +383,168 @@ fn audio(m: AudioModelId) -> Entry {
                 languages,
                 notes: notes.into(),
             }),
+            character: None,
+            music: None,
         },
         spec,
         files,
     }
 }
 
-/// Every model this build runs: text, image, audio, video, face swap.
-pub fn entries() -> Vec<Entry> {
+fn character(m: CharacterModelId) -> Entry {
+    use thinfer_client::wire::{CharacterInfo, CharacterSpec};
+    let part = m.part();
+    let mut inputs = vec![slot(
+        "character",
+        Media::Model,
+        InputUse::Character,
+        (0, 1),
+        None,
+        "A previous character GLB to build on: the result is the whole character again, with this part added or changed. Without one, a default body is used.",
+    )];
+    if part == CharacterPart::Body {
+        inputs.push(slot(
+            "refImages",
+            Media::Image,
+            InputUse::Reference,
+            (0, 4),
+            None,
+            "Photos of the person, face visible: the face shape is fitted to all of them and their skin painted onto the head; skin, eye and hair color and long hair come from them too.",
+        ));
+    }
+    let notes = match part {
+        CharacterPart::Body => {
+            "Describe the person (\"a tall muscular man in his forties, short gray hair, blue eyes, tanned skin\"); controls set any body measure exactly (0..1). Output: a rigged GLB on the SOMA 77-joint skeleton with 52 ARKit face blendshapes."
+        }
+        CharacterPart::Outfit => {
+            "Describe the clothing (\"a red t-shirt, dark blue jeans and white sneakers\", \"a long black silk dress\"). Each piece replaces the same kind of piece already worn; replace: true starts from nothing. Clothing refits any body."
+        }
+        CharacterPart::Asset => {
+            "MakeHuman-compatible assets from your vault (add a zip to the vault under mh-asset: one asset or a whole pack). Meshes (clothes, hair, body parts) are fitted to the body and follow every later reshape; a skin replaces the painted one. Assets of type hair, eyebrows or eyelashes replace the built-in ones. The vault password is needed for every later part of a character wearing vault assets."
+        }
+        CharacterPart::Motion => {
+            "Describe the motion one sentence per action (\"A person jogs forward. They stop and wave.\"): each sentence is a segment, joined smoothly to the one before. seconds is one length for every sentence or one per sentence (up to 10 s each, 60 s in all). waypoints pin where the hips pass at given times (meters; the clip starts at the origin facing +z, x to its left). Clips stack on the character: each is a named glTF animation."
+        }
+    };
+    let controls = if part == CharacterPart::Body {
+        thinfer_models::anny::PHENOTYPES
+            .iter()
+            .map(|p| (p.to_string(), 0.0, 1.0))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Entry {
+        info: ModelInfo {
+            id: m.to_string(),
+            kind: ModelKind::Character,
+            title: m.title().into(),
+            default: m == CharacterModelId::for_part(part),
+            downloaded: false,
+            pausable: false,
+            inputs,
+            outputs: vec![Media::Model],
+            size: None,
+            video: None,
+            audio: None,
+            character: Some(CharacterInfo {
+                part,
+                max_seconds: (part == CharacterPart::Motion)
+                    .then_some(crate::character::motion::MAX_SECONDS),
+                max_total_seconds: (part == CharacterPart::Motion)
+                    .then_some(crate::character::motion::MAX_TOTAL_SECONDS),
+                controls,
+                notes: notes.into(),
+            }),
+            music: None,
+        },
+        spec: Some(JobSpec::Character(CharacterSpec {
+            model: Some(m),
+            prompt: "x".into(),
+            remove_assets: (part == CharacterPart::Asset).then(|| vec!["x".into()]),
+            ..Default::default()
+        })),
+        files: Vec::new(),
+    }
+}
+
+fn music(m: MusicModelId) -> Entry {
+    use thinfer_client::wire::{MusicInfo, MusicSpec};
+    let notes = match m {
+        MusicModelId::MinimaxMusic3 => {
+            "Describe the music in description: genre, mood, tempo, key, the singer's voice, instruments, arrangement (\"warm acoustic pop, 96 bpm, gentle female vocals, fingerpicked guitar and soft piano\"). lyrics is what is sung, section tags on their own lines ([verse], [chorus], [bridge], [outro]); [instrumental] alone makes an instrumental. Or leave lyrics empty and set lyricsPrompt (what the song should say): a text model (lyricsModel) writes tagged lyrics, which stream back as text first. format: wav (lossless, default) or m4a (AAC 256 kbps). seconds caps the length: the song may end sooner. English and Chinese lyrics."
+        }
+        MusicModelId::AceStep15Turbo | MusicModelId::AceStep15XlTurbo => {
+            "Fast: 8 flow-matching steps over the whole song at once. Describe the music in description (genre, mood, instruments, the singer's voice); lyrics as for any song model (section tags on their own lines, [instrumental] alone for none), or lyricsPrompt for written lyrics. referenceAudioUpload (or referenceAudio, base64; optional) is a recording the song takes after: its timbre, mix and performance, not its notes. plan (default on) lets a 5 Hz LM plan the song first (bpm, key, a fuller caption, its structure); keepCaption keeps the description as written for the song while the plan still applies. sourceAudioUpload (or sourceAudio) is a song to cover (its melody and structure, restyled by description and lyrics; the length is the source's) or, with repaintStart / repaintEnd in seconds, to regenerate only that span (an end past the source extends it). A cover or repaint does not plan. seconds is the song's length (exact). steps: 8 by default, at most 20. No guidance (the model is distilled without it). format: wav or m4a. 48 kHz stereo, up to 10 minutes. acestep-1.5-xl-turbo is the same over a 4B DiT: more detail, about twice the DiT time."
+        }
+    };
+    let mut inputs = Vec::new();
+    if m.takes_reference() {
+        inputs.push(slot(
+            "referenceAudioUpload",
+            Media::Audio,
+            InputUse::Reference,
+            (0, 1),
+            None,
+            "A recording whose sound (timbre, mix, performance) the song takes after: an id from \
+             POST /uploads (referenceAudio, base64, also works for short clips). 30 s of it \
+             (looped if shorter) is sampled from its start, middle and end.",
+        ));
+    }
+    if m.takes_source() {
+        inputs.push(slot(
+            "sourceAudioUpload",
+            Media::Audio,
+            InputUse::Target,
+            (0, 1),
+            None,
+            "A song to cover, or to repaint between repaintStart and repaintEnd: an id from \
+             POST /uploads (sourceAudio, base64, also works for short songs).",
+        ));
+    }
+    Entry {
+        info: ModelInfo {
+            id: m.to_string(),
+            kind: ModelKind::Music,
+            title: m.title().into(),
+            default: m == MusicModelId::DEFAULT,
+            downloaded: false,
+            pausable: false,
+            inputs,
+            outputs: vec![Media::Audio],
+            size: None,
+            video: None,
+            audio: None,
+            character: None,
+            music: Some(MusicInfo {
+                sample_rate: m.sample_rate(),
+                max_seconds: m.max_seconds(),
+                notes: notes.into(),
+            }),
+        },
+        spec: Some(JobSpec::Music(MusicSpec {
+            model: Some(m),
+            description: "x".into(),
+            lyrics: "x".into(),
+            ..Default::default()
+        })),
+        files: Vec::new(),
+    }
+}
+
+/// Every model this build runs: text, image, audio, video, face swap,
+/// character, music.
+/// `accelerated`: the server has the native accelerator (row limits).
+pub fn entries(accelerated: bool) -> Vec<Entry> {
     TextModelId::ALL
         .into_iter()
         .map(text)
         .chain(ImageModelId::ALL.into_iter().map(image))
         .chain(AudioModelId::ALL.into_iter().map(audio))
-        .chain(VideoModelId::ALL.into_iter().map(video))
+        .chain(VideoModelId::ALL.into_iter().map(|m| video(m, accelerated)))
         .chain(SwapModel::ALL.into_iter().map(swap))
+        .chain(CharacterModelId::ALL.into_iter().map(character))
+        .chain(MusicModelId::ALL.into_iter().map(music))
         .collect()
 }
 
@@ -381,7 +554,7 @@ mod tests {
 
     #[test]
     fn every_model_is_listed_once_with_its_input_rules() {
-        let e = entries();
+        let e = entries(true);
         let ids: Vec<&str> = e.iter().map(|e| e.info.id.as_str()).collect();
         let mut sorted = ids.clone();
         sorted.sort();
@@ -449,10 +622,15 @@ mod tests {
         assert_eq!(clone.inputs[0].used_as, InputUse::Voice);
         assert!(!clone.audio.as_ref().unwrap().instruct);
         assert!(get("qwen3-tts-design").audio.as_ref().unwrap().instruct);
-        assert_eq!(
-            e.iter().filter(|e| e.info.default).count(),
-            5,
-            "one default per kind"
-        );
+        // One default per kind, and per part within Character.
+        let mut defaults = std::collections::HashMap::new();
+        for x in e.iter().filter(|e| e.info.default) {
+            let part = x.info.character.as_ref().map(|c| c.part);
+            let key = format!("{:?} {part:?}", x.info.kind);
+            *defaults.entry(key).or_insert(0) += 1;
+        }
+        assert!(defaults.values().all(|&n| n == 1), "{defaults:?}");
+        // Image, Video, FaceSwap, Text, Audio, then Character's parts.
+        assert_eq!(defaults.len(), 5 + CharacterPart::ALL.len(), "{defaults:?}");
     }
 }

@@ -92,7 +92,9 @@ pub async fn run_audio(args: GenerateAudio) -> Result<(), String> {
             steps: args.steps,
             guidance: args.guidance,
         });
-        return super::run_remote(&args.remote, spec, args.output).await;
+        return super::run_remote(&args.remote, spec, args.output)
+            .await
+            .map(drop);
     }
     let ram = parse_budget(
         "--ram-budget",
@@ -144,4 +146,5 @@ pub async fn run_audio(args: GenerateAudio) -> Result<(), String> {
         vram,
     )
     .await
+    .map(drop)
 }

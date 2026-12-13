@@ -16,6 +16,8 @@ half = { version = "2", features = ["bytemuck"] }
 png = "0.17"
 # LLM architecture configs are read from the upstream `config.json`.
 serde_json = "1"
+# Ordered JSON object walk (Anny target.json).
+serde = "1"
 # LLM chat prompts render through the model's own Jinja chat template.
 minijinja = { version = "2", default-features = false, features = ["builtins", "macros", "multi_template", "loop_controls", "adjacent_loop_items", "serde", "json"] }
 minijinja-contrib = { version = "2", default-features = false, features = ["pycompat"] }

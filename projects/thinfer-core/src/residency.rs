@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::arbiter::{MemArbiter, MemReclaimer, MemTier};
-use crate::backend::{Backend, BufRef, StagedWrite, WeightPrep};
+use crate::backend::{Backend, BufRef, MappedHost, StagedWrite, WeightPrep};
 use crate::mem::{RamCategory, RamCharge, VramCategory};
 use crate::policy::ResidencyBudget;
 use crate::quant::QuantKind;
@@ -94,6 +94,15 @@ fn yield_now() -> impl core::future::Future<Output = ()> {
 /// into VRAM and busts the budget; a band this size is comfortably covered by
 /// evicting unpinned residents. Rounded down to whole (even) rows per weight.
 const PREP_BAND_BYTES: u64 = 32 * 1024 * 1024;
+
+/// See [`WeightResidency::enable_host_tier`].
+#[derive(Default)]
+struct HostTier {
+    /// The weights that take the tier.
+    members: HashSet<WeightHandle>,
+    entries: HashMap<WeightHandle, (Box<dyn MappedHost>, RamCharge)>,
+    bytes: u64,
+}
 
 /// See [`WeightResidency`]'s `host_cache`.
 #[derive(Default)]
@@ -224,6 +233,8 @@ pub enum ResidencyError<SE: core::fmt::Debug, BE: core::fmt::Debug> {
     /// `WeightSource::Error`; stringified to avoid a third generic on every
     /// `ResidencyError`.
     Reader(String),
+    /// The accelerator failed a host-tier copy or pinned allocation.
+    Accelerator(String),
     /// One weight's footprint exceeds its tier budget; no eviction policy can
     /// satisfy. Caller's `ResidencyBudget` is too tight for this model.
     BudgetTooSmall {
@@ -344,6 +355,9 @@ pub struct WeightResidency<S: WeightSource> {
     /// Pinned weights are never re-uploaded, so they are not cached. Cleared
     /// at phase boundaries by [`Self::evict_all_and_free`].
     host_cache: Mutex<HostCache>,
+    /// Page-locked host copies of streamed passthrough weights (see
+    /// [`Self::enable_host_tier`]). Cleared at phase boundaries.
+    host_tier: Mutex<HostTier>,
     /// Sticky VRAM reserve the weight-acquire path holds free on every weight
     /// admission, so the streamed weight working set caps at `budget - reserve`
     /// and the in-flight transient envelope (concurrent upload staging + the
@@ -365,6 +379,7 @@ impl<S: WeightSource> WeightResidency<S> {
             budget,
             prep_staging: Mutex::new(Vec::new()),
             host_cache: Mutex::new(HostCache::default()),
+            host_tier: Mutex::new(HostTier::default()),
             transient_reserve: AtomicU64::new(0),
             inner: Arc::new(Mutex::new(Inner {
                 metas: Vec::new(),
@@ -520,6 +535,37 @@ impl<S: WeightSource> WeightResidency<S> {
     pub fn total_registered_bytes(&self) -> u64 {
         let g = self.inner.lock().unwrap();
         g.metas.iter().map(|m| m.storage_bytes()).sum()
+    }
+
+    /// Keep `handles` (when streamed) in page-locked host memory (until the
+    /// next phase boundary): the first acquire reads a passthrough weight from the
+    /// source into it, every later one is a DMA on the accelerator's side
+    /// stream (`copy_ahead`, then `join_ahead`), no source read or staging
+    /// copy, at bus speed. Weights that do not fit three quarters of the RAM
+    /// budget, pinned weights (uploaded once anyway) and backends without an
+    /// accelerator keep the streaming path.
+    ///
+    /// Other weights keep the streaming path, so a caller whose readers mix
+    /// engines (backend and accelerator) is unaffected. The contract for
+    /// `handles`: work that reads an acquired weight runs on the
+    /// accelerator's stream (later main-stream work waits for the copy;
+    /// backend work does not), and a view is dropped only after the work
+    /// reading it completed (the copy into a recycled buffer is not ordered
+    /// after earlier readers).
+    pub fn enable_host_tier(&self, handles: impl IntoIterator<Item = WeightHandle>) {
+        self.host_tier.lock().unwrap().members.extend(handles);
+    }
+
+    /// The source tensor behind `handle`.
+    pub fn weight_id(&self, handle: WeightHandle) -> WeightId {
+        self.inner.lock().unwrap().metas[handle.0 as usize]
+            .id
+            .clone()
+    }
+
+    /// GPU bytes `handle` takes once resident.
+    pub fn storage_bytes(&self, handle: WeightHandle) -> u64 {
+        self.inner.lock().unwrap().metas[handle.0 as usize].storage_bytes()
     }
 
     /// Largest transient upload-staging footprint a single acquire can take:
@@ -778,10 +824,16 @@ impl<S: WeightSource> WeightResidency<S> {
                 );
             }
             None if meta.is_passthrough() => {
-                // Pure passthrough: stream straight into the weight buffer
-                // (storage padding past the on-disk bytes is zero-filled).
-                self.stream_source_to_gpu(backend, &meta, id, 0, meta.on_disk_bytes, gpu_size)
-                    .await?;
+                // Pure passthrough: DMA from the host tier, else stream
+                // straight into the weight buffer (storage padding past the
+                // on-disk bytes is zero-filled).
+                if !self
+                    .host_tier_copy(backend, handle, &meta, id, gpu_size)
+                    .await?
+                {
+                    self.stream_source_to_gpu(backend, &meta, id, 0, meta.on_disk_bytes, gpu_size)
+                        .await?;
+                }
             }
             None => {
                 // CPU transform fallback (backend lacks GPU prep, or the
@@ -1289,6 +1341,90 @@ impl<S: WeightSource> WeightResidency<S> {
         res
     }
 
+    /// Copy `handle` into `dst` from its page-locked host copy (read from
+    /// the source on first touch) on the accelerator's side stream. `false`:
+    /// not in the tier (not a member, pinned, no room or no accelerator); nothing was
+    /// done.
+    async fn host_tier_copy<B: Backend>(
+        &self,
+        backend: &B,
+        handle: WeightHandle,
+        meta: &WeightMeta,
+        dst: GpuBufferId,
+        padded: u64,
+    ) -> Result<bool, ResidencyError<S::Error, B::Error>> {
+        let (Some(acc), Some(d)) = (
+            backend.accelerator(),
+            backend.device_address(&BufRef::new(dst, padded)),
+        ) else {
+            return Ok(false);
+        };
+        if self.inner.lock().unwrap().pinned.contains(&handle) {
+            return Ok(false);
+        }
+        let cached = {
+            let t = self.host_tier.lock().unwrap();
+            if !t.members.contains(&handle) {
+                return Ok(false);
+            }
+            match t.entries.get(&handle) {
+                Some((h, _)) => Some(h.device_addr()),
+                None if t.bytes + padded <= self.budget.ram_bytes / 4 * 3 => None,
+                None => return Ok(false),
+            }
+        };
+        let src = match cached {
+            Some(a) => a,
+            None => {
+                let Some(mut host) = acc
+                    .host_alloc(padded)
+                    .map_err(ResidencyError::Accelerator)?
+                else {
+                    return Ok(false);
+                };
+                let mut reader = self
+                    .source
+                    .open(&meta.id)
+                    .await
+                    .map_err(ResidencyError::Source)?;
+                let n = meta.on_disk_bytes;
+                reader.will_read(0, n);
+                let bytes = host.bytes();
+                let mut off = 0u64;
+                while off < n {
+                    let len = (n - off).min(UPLOAD_CHUNK_BYTES);
+                    reader
+                        .read_at(off, &mut bytes[off as usize..(off + len) as usize])
+                        .await
+                        .map_err(|e| ResidencyError::Reader(format!("{e:?}")))?;
+                    off += len;
+                    yield_now().await;
+                }
+                bytes[n as usize..padded as usize].fill(0);
+                backend.mem_account().add_source_bytes(n);
+                let a = host.device_addr();
+                let charge =
+                    RamCharge::new(backend.mem_account().clone(), RamCategory::Other, padded);
+                let mut t = self.host_tier.lock().unwrap();
+                t.bytes += padded;
+                t.entries.insert(handle, (host, charge));
+                a
+            }
+        };
+        let queued = acc
+            .copy_ahead(d, src, padded)
+            .map_err(ResidencyError::Accelerator)?;
+        if !queued
+            && !acc
+                .copy(d, src, padded)
+                .map_err(ResidencyError::Accelerator)?
+        {
+            return Ok(false);
+        }
+        acc.join_ahead().map_err(ResidencyError::Accelerator)?;
+        Ok(true)
+    }
+
     async fn stream_source_to_gpu<B: Backend>(
         &self,
         backend: &B,
@@ -1533,6 +1669,15 @@ impl<S: WeightSource> WeightResidency<S> {
         // streaming right after a VAE encode). The next phase sets its own.
         self.transient_reserve.store(0, Ordering::Relaxed);
         *self.host_cache.lock().unwrap() = HostCache::default();
+        // Host-tier copies may still be in flight: let them land before
+        // their pinned sources go.
+        let tier = std::mem::take(&mut *self.host_tier.lock().unwrap());
+        if !tier.entries.is_empty()
+            && let Some(acc) = backend.accelerator()
+            && let Err(e) = acc.sync()
+        {
+            tracing::warn!(target: crate::trace::ADAPTER, error = %e, "host tier sync failed");
+        }
         // Release the persistent prep staging bands too: the next phase
         // re-allocates them lazily (while VRAM is empty again), so their
         // reserved headroom does not carry across a phase boundary.

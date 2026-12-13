@@ -41,6 +41,9 @@ pub struct AppState {
     /// path. Probed once at startup; surfaced via `GET /capabilities` so the web
     /// UI can grey the coopmat toggle on hardware that can't accelerate.
     pub coopmat_supported: bool,
+    /// Whether the native accelerator (CUDA) is present. Probed with coopmat;
+    /// sets the MiniMax-H3 family's row limits in `GET /models`.
+    pub accelerator: bool,
     /// The encrypted adapter (LoRA) vault, rooted at the configured dir. Shared
     /// with the CLI (same on-disk vault); every op re-derives the key from the
     /// request password.
@@ -64,7 +67,7 @@ async fn list_models(State(state): State<AppState>) -> Json<ModelList> {
     // is written), names the files a job needs.
     let key = JobKey::generate();
     let probe = state.config.artifact_dir.join("models-probe");
-    let models = thinfer_app::catalog::entries()
+    let models = thinfer_app::catalog::entries(state.accelerator)
         .into_iter()
         .map(|e| {
             let files = match e.spec {
@@ -100,6 +103,7 @@ async fn list_models(State(state): State<AppState>) -> Json<ModelList> {
 async fn capabilities(State(state): State<AppState>) -> Json<Capabilities> {
     Json(Capabilities {
         coopmat: state.coopmat_supported,
+        accelerator: state.accelerator,
     })
 }
 
@@ -145,6 +149,8 @@ pub fn router(state: AppState) -> Router {
         .route("/vault/adapters/list", post(crate::vault::list_adapters))
         .route("/vault/adapters/add", post(crate::vault::add_adapter))
         .route("/vault/adapters/remove", post(crate::vault::remove_adapter))
+        .route("/character/library", get(crate::vault::library))
+        .route("/character/library/thumb", get(crate::vault::library_thumb))
         .route("/capabilities", get(capabilities))
         .route("/models", get(list_models))
         .route("/openapi.json", get(openapi))
@@ -778,7 +784,9 @@ Every job is end-to-end sealed. The client generates a 32-byte AES-256-GCM key p
 
 Pausing: `POST /jobs/{id}/pause` stops a running job whose model can pause (`JobStatus.pausable`) at a step boundary and gives its worker up; its state stays sealed under the job key and the resumed run asks for the key again (`keyRequired`), then continues where it stopped, with the same result. `preempt` at submit runs a job next, pausing the lowest-priority pausable running job when no worker is free.
 
-Tool calling: a text job with `tools` may end with `TextResult.finishReason` = `toolCalls` and `TextResult.toolCalls` = a JSON array of `ToolCall` sealed under the job key. Every call names a defined tool and its arguments match that tool's schema. Run the calls, then submit the next text job with the assistant turn (`toolCalls` as returned) and one `tool` turn per call (`toolCallId`, `name`, `content`), the tools sent again; with a session, continue from the reply's `sessionNode` with just the `tool` turns."
+Tool calling: a text job with `tools` may end with `TextResult.finishReason` = `toolCalls` and `TextResult.toolCalls` = a JSON array of `ToolCall` sealed under the job key. Every call names a defined tool and its arguments match that tool's schema. Run the calls, then submit the next text job with the assistant turn (`toolCalls` as returned) and one `tool` turn per call (`toolCallId`, `name`, `content`), the tools sent again; with a session, continue from the reply's `sessionNode` with just the `tool` turns.
+
+Decisions: a text job with `decision` (2 to 26 options) picks one option for its last user turn in a single prefill, with no generation. Its reply (the sealed result, like any reply) is a `Decision` as JSON: `choice` (index), `probs` (per option, summing to 1) and `mass` (the share of the next-token distribution on the option labels; low = unreliable). A session is resumed but gets no new node."
     ),
     paths(
         create_job,
@@ -805,8 +813,10 @@ Tool calling: a text job with `tools` may end with `TextResult.finishReason` = `
         crate::vault::list_adapters,
         crate::vault::add_adapter,
         crate::vault::remove_adapter,
+        crate::vault::library,
     ),
     components(schemas(
+        crate::vault::LibraryEntry,
         SealedJob,
         JobKeyDelivery,
         JobPatch,
@@ -829,6 +839,7 @@ Tool calling: a text job with `tools` may end with `TextResult.finishReason` = `
         thinfer_app::wire::TextSpec,
         thinfer_app::wire::TextMessage,
         thinfer_app::wire::TextResult,
+        thinfer_app::wire::Decision,
         thinfer_app::wire::TextSessionRef,
         CreateSession,
         SessionPatch,

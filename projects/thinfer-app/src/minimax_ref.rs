@@ -55,12 +55,200 @@ const VISION_START: (&str, u32) = ("<|vision_start|>", 151_652);
 const VISION_END: (&str, u32) = ("<|vision_end|>", 151_653);
 const IMAGE_PAD: (&str, u32) = ("<|image_pad|>", 151_655);
 
-/// One reference image, prepared: RGB8 `[height, width, 3]`. User media, so
-/// page-locked on a server and zeroed on drop.
+/// One reference image or keyframe, prepared: RGB at 16 bits per channel
+/// `[height, width, 3]`, so a 16-bit keyframe (a chained clip's first frame)
+/// reaches the VAE without 8-bit rounding. User media, so page-locked on a
+/// server and zeroed on drop.
 pub struct Prepared {
-    pub rgb: thinfer_core::secmem::Locked<u8>,
+    pub rgb: thinfer_core::secmem::Locked<u16>,
     pub height: usize,
     pub width: usize,
+}
+
+impl Prepared {
+    /// The pixels at 8 bits per channel (the vision tower's input, as the
+    /// reference processor reads 8-bit images).
+    fn rgb8(&self) -> thinfer_core::secmem::Locked<u8> {
+        let mut out = thinfer_core::secmem::Locked::<u8>::zeroed(self.rgb.len());
+        for (o, &v) in out.iter_mut().zip(self.rgb.iter()) {
+            *o = ((u32::from(v) + 128) / 257) as u8;
+        }
+        out
+    }
+}
+
+/// `frame` as a lossless 16-bit-per-channel RGB PNG, written straight into
+/// one locked buffer of its exact size: no encoder holds the pixels in
+/// unlocked memory. The pixel data goes in stored (uncompressed) deflate
+/// blocks: 16-bit video noise barely compresses, so the file is only a little
+/// larger (~2.4 MB at 832x480 vs ~2.0 MB deflated).
+pub fn encode_png(frame: &Prepared) -> crate::request::FramePng {
+    const STORED_MAX: usize = 65_535;
+    let (w, h) = (frame.width, frame.height);
+    let row = 1 + w * 6; // filter byte + RGB16 big-endian samples
+    let raw = h * row;
+    let blocks = raw.div_ceil(STORED_MAX).max(1);
+    let zlib = 2 + blocks * 5 + raw + 4;
+    let total = 8 + (12 + 13) + (12 + zlib) + 12;
+    let mut out = PngOut {
+        buf: thinfer_core::secmem::Locked::<u8>::zeroed(total),
+        at: 0,
+    };
+    out.put(b"\x89PNG\r\n\x1a\n");
+    // IHDR: size, 16-bit depth, RGB (type 2), deflate, no filter method, no
+    // interlace.
+    let mut ihdr = [0u8; 13];
+    ihdr[..4].copy_from_slice(&(w as u32).to_be_bytes());
+    ihdr[4..8].copy_from_slice(&(h as u32).to_be_bytes());
+    ihdr[8] = 16;
+    ihdr[9] = 2;
+    out.put(&13u32.to_be_bytes());
+    let start = out.at;
+    out.put(b"IHDR");
+    out.put(&ihdr);
+    out.crc_from(start);
+    // IDAT: one zlib stream of stored blocks over the filtered rows.
+    out.put(&(zlib as u32).to_be_bytes());
+    let start = out.at;
+    out.put(b"IDAT");
+    out.put(&[0x78, 0x01]);
+    let mut adler = Adler32::default();
+    let mut left = raw;
+    // Position in the raw stream: row, then byte within the row.
+    let (mut r, mut c) = (0usize, 0usize);
+    loop {
+        let n = left.min(STORED_MAX);
+        let last = n == left;
+        out.put(&[u8::from(last)]);
+        out.put(&(n as u16).to_le_bytes());
+        out.put(&(!(n as u16)).to_le_bytes());
+        for _ in 0..n {
+            let b = if c == 0 {
+                0 // filter: none
+            } else {
+                let sample = frame.rgb[r * w * 3 + (c - 1) / 2];
+                sample.to_be_bytes()[(c - 1) % 2]
+            };
+            adler.push(b);
+            out.put(&[b]);
+            c += 1;
+            if c == row {
+                (r, c) = (r + 1, 0);
+            }
+        }
+        left -= n;
+        if last {
+            break;
+        }
+    }
+    out.put(&adler.value().to_be_bytes());
+    out.crc_from(start);
+    out.put(&0u32.to_be_bytes());
+    let start = out.at;
+    out.put(b"IEND");
+    out.crc_from(start);
+    debug_assert_eq!(out.at, total, "PNG size accounting");
+    crate::request::FramePng(out.buf)
+}
+
+/// A PNG being written into its locked, exactly sized buffer.
+struct PngOut {
+    buf: thinfer_core::secmem::Locked<u8>,
+    at: usize,
+}
+
+impl PngOut {
+    fn put(&mut self, bytes: &[u8]) {
+        self.buf[self.at..self.at + bytes.len()].copy_from_slice(bytes);
+        self.at += bytes.len();
+    }
+
+    /// Close a chunk: the CRC of its type and data, written from `start`.
+    fn crc_from(&mut self, start: usize) {
+        let crc = crc32(&self.buf[start..self.at]);
+        self.put(&crc.to_be_bytes());
+    }
+}
+
+/// The PNG chunk checksum (CRC-32, ISO 3309).
+fn crc32(bytes: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut t = [0u32; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut c = i as u32;
+            let mut k = 0;
+            while k < 8 {
+                c = if c & 1 != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+                k += 1;
+            }
+            t[i] = c;
+            i += 1;
+        }
+        t
+    };
+    !bytes.iter().fold(!0u32, |c, &b| {
+        TABLE[((c ^ u32::from(b)) & 0xff) as usize] ^ (c >> 8)
+    })
+}
+
+/// The zlib stream checksum.
+struct Adler32 {
+    a: u32,
+    b: u32,
+}
+
+impl Default for Adler32 {
+    fn default() -> Self {
+        Self { a: 1, b: 0 }
+    }
+}
+
+impl Adler32 {
+    fn push(&mut self, byte: u8) {
+        self.a = (self.a + u32::from(byte)) % 65_521;
+        self.b = (self.b + self.a) % 65_521;
+    }
+
+    fn value(&self) -> u32 {
+        (self.b << 16) | self.a
+    }
+}
+
+/// `img` as locked RGB16 pixels; the decoded copies this code owns (the
+/// image and any converted copy) are wiped. Decoder internals are not ours to
+/// wipe.
+fn locked_rgb16(mut img: image::DynamicImage) -> thinfer_core::secmem::Locked<u16> {
+    let mut rgb = img.to_rgb16();
+    wipe_image(&mut img);
+    let mut out = thinfer_core::secmem::Locked::<u16>::zeroed(rgb.len());
+    out.copy_from_slice(&rgb);
+    let pixels: &mut [u16] = &mut rgb;
+    zeroize::Zeroize::zeroize(pixels);
+    out
+}
+
+/// Zero a decoded image's pixels in place (user media, before it is dropped).
+fn wipe_image(img: &mut image::DynamicImage) {
+    use image::DynamicImage as D;
+    use zeroize::Zeroize;
+    match img {
+        D::ImageLuma8(b) => (**b).zeroize(),
+        D::ImageLumaA8(b) => (**b).zeroize(),
+        D::ImageRgb8(b) => (**b).zeroize(),
+        D::ImageRgba8(b) => (**b).zeroize(),
+        D::ImageLuma16(b) => (**b).zeroize(),
+        D::ImageLumaA16(b) => (**b).zeroize(),
+        D::ImageRgb16(b) => (**b).zeroize(),
+        D::ImageRgba16(b) => (**b).zeroize(),
+        D::ImageRgb32F(b) => (**b).zeroize(),
+        D::ImageRgba32F(b) => (**b).zeroize(),
+        _ => {}
+    }
 }
 
 /// Python's `round` (half to even), as the reference sizes with it.
@@ -74,7 +262,7 @@ fn round_half_even(x: f64) -> f64 {
 }
 
 /// Decode one user image, EXIF-oriented.
-fn decode_oriented(bytes: &[u8], what: &str) -> Result<image::DynamicImage, String> {
+pub(crate) fn decode_oriented(bytes: &[u8], what: &str) -> Result<image::DynamicImage, String> {
     use image::ImageDecoder;
     let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
@@ -94,14 +282,16 @@ fn decode_oriented(bytes: &[u8], what: &str) -> Result<image::DynamicImage, Stri
 pub fn prepare_keyframe(bytes: &[u8], height: usize, width: usize) -> Result<Prepared, String> {
     let mut img = decode_oriented(bytes, "input image")?;
     if (img.width() as usize, img.height() as usize) != (width, height) {
-        img = img.resize_exact(
+        let sized = img.resize_exact(
             width as u32,
             height as u32,
             image::imageops::FilterType::Lanczos3,
         );
+        wipe_image(&mut img);
+        img = sized;
     }
     Ok(Prepared {
-        rgb: img.to_rgb8().into_raw().into(),
+        rgb: locked_rgb16(img),
         height,
         width,
     })
@@ -270,11 +460,15 @@ pub fn prepare(
     width: usize,
     height: usize,
 ) -> Result<Prepared, String> {
+    // Each replaced copy is user media: wiped before it goes.
     if let Some([x, y, cw, ch]) = crop {
-        img = img.crop_imm(x, y, cw, ch);
+        let cropped = img.crop_imm(x, y, cw, ch);
+        wipe_image(&mut img);
+        img = cropped;
     }
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w > MAX_ASPECT * h || h > MAX_ASPECT * w {
+        wipe_image(&mut img);
         return Err(format!(
             "reference image {w}x{h} is flatter than {MAX_ASPECT}:1"
         ));
@@ -284,10 +478,12 @@ pub fn prepare(
     let side = |x: usize| (round_half_even(x as f64 * scale / m) * m).max(m) as usize;
     let (tw, th) = (side(w), side(h));
     if (tw, th) != (w, h) {
-        img = img.resize_exact(tw as u32, th as u32, image::imageops::FilterType::Lanczos3);
+        let sized = img.resize_exact(tw as u32, th as u32, image::imageops::FilterType::Lanczos3);
+        wipe_image(&mut img);
+        img = sized;
     }
     Ok(Prepared {
-        rgb: img.to_rgb8().into_raw().into(),
+        rgb: locked_rgb16(img),
         height: th,
         width: tw,
     })
@@ -374,7 +570,14 @@ pub async fn vision_features(
     for r in refs {
         out.push(
             vision::forward(
-                backend, &bp, &residency, &ws, &handles, &r.rgb, r.height, r.width,
+                backend,
+                &bp,
+                &residency,
+                &ws,
+                &handles,
+                &r.rgb8(),
+                r.height,
+                r.width,
             )
             .await
             .map_err(|e| format!("vision forward: {e:?}"))?,
@@ -393,9 +596,11 @@ pub async fn latent_conditions(
     vae_path: &std::path::Path,
     budget: ResidencyBudget,
     refs: &[Prepared],
-    anchor: Option<KeyframeAnchor>,
+    // Per image: a pinned keyframe's anchor, or `None` for a reference.
+    anchors: &[Option<KeyframeAnchor>],
     bf16_conv: bool,
 ) -> Result<(Vec<Condition>, Vec<f32>), String> {
+    assert_eq!(refs.len(), anchors.len(), "one anchor slot per image");
     let raw = open_st(vae_path).await?;
     let channels = cfg.latents_dim;
     let mean = read_vec(&raw, "latents_mean", channels).await?;
@@ -407,12 +612,12 @@ pub async fn latent_conditions(
         .map_err(|e| format!("compile vae encoder: {e:?}"))?;
     let ws = Workspace::new(Arc::clone(backend), Arc::clone(residency.arbiter()));
     let (mut conditions, mut rows) = (Vec::new(), Vec::new());
-    for r in refs {
+    for (r, anchor) in refs.iter().zip(anchors) {
         let plane = r.height * r.width;
         let mut planar = vec![0f32; 3 * plane];
         for (i, px) in r.rgb.chunks_exact(3).enumerate() {
             for c in 0..3 {
-                planar[c * plane + i] = px[c] as f32 / 255.0;
+                planar[c * plane + i] = f32::from(px[c]) / 65535.0;
             }
         }
         let frame = enc
@@ -444,7 +649,7 @@ pub async fn latent_conditions(
             )
             .map_err(|e| format!("patchify reference: {e:?}"))?,
         );
-        conditions.push(match anchor {
+        conditions.push(match *anchor {
             Some(a) => Condition::Keyframe(a),
             None => Condition::Reference {
                 latent_height: frame.height,
@@ -558,6 +763,34 @@ mod tests {
         assert_eq!(round_half_even(3.5), 4.0);
         assert_eq!(round_half_even(2.4), 2.0);
         assert_eq!(round_half_even(-2.5), -2.0);
+    }
+
+    /// The hand-written PNG decodes to the exact 16-bit samples, across
+    /// several stored blocks, and a 16-bit PNG comes back in unrounded.
+    #[test]
+    fn last_frame_png_round_trips_losslessly() {
+        for (width, height) in [(3, 2), (200, 60), (832, 480)] {
+            let n = width * height * 3;
+            let mut rgb = thinfer_core::secmem::Locked::<u16>::zeroed(n);
+            for (i, v) in rgb.iter_mut().enumerate() {
+                *v = (i as u32).wrapping_mul(2_654_435_761).rotate_left(7) as u16;
+            }
+            let frame = Prepared { rgb, height, width };
+            let png = encode_png(&frame);
+            let img = image::load_from_memory(&png.0).unwrap();
+            assert!(
+                matches!(img, image::DynamicImage::ImageRgb16(_)),
+                "{width}x{height}"
+            );
+            assert_eq!(
+                img.to_rgb16().into_raw(),
+                frame.rgb.to_vec(),
+                "{width}x{height}"
+            );
+            // Back in as a first frame: the same samples (no 8-bit trip).
+            let back = prepare_keyframe(&png.0, height, width).unwrap();
+            assert_eq!(&*back.rgb, &*frame.rgb, "{width}x{height}");
+        }
     }
 
     fn png(width: u32, height: u32) -> Vec<u8> {

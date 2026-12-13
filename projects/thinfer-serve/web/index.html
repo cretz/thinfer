@@ -4,10 +4,11 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <!-- Served same-origin by thinfer-serve, so everything is 'self'. blob: is
-         the generated PNG (img) / MP4 (media) object URL. -->
+         the generated PNG (img) / MP4 (media) object URL, and the character
+         GLB's embedded textures (fetched by the loader). -->
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; media-src blob:; base-uri 'none'; form-action 'none'"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' blob:; img-src blob:; media-src blob:; base-uri 'none'; form-action 'none'"
     />
     <title>thinfer</title>
     <link rel="stylesheet" href="./style.css" />
@@ -42,6 +43,8 @@
                   <option value="face-swap">Face swap</option>
                   <option value="text">Text (chat)</option>
                   <option value="audio">Audio</option>
+                  <option value="music">Music</option>
+                  <option value="character">Character (3D)</option>
                 </select>
               </div>
               <div class="field">
@@ -197,6 +200,10 @@
                   <option value="4x">4x RelayVSR (slower)</option>
                 </select>
               </div>
+              <div class="field span-all check" id="last-frame-row" hidden>
+                <input id="last-frame" type="checkbox" />
+                <label for="last-frame" title="The server returns the video's last frame as a lossless 16-bit PNG (encrypted like the video), and it becomes the first frame of the next clip here: no lossy decode of the MP4 between clips.">Keep the last frame (lossless) as the next clip's first frame</label>
+              </div>
               <div class="field span-all" id="attn-row" hidden>
                 <label for="attn">Attention</label>
                 <select id="attn">
@@ -298,7 +305,7 @@
                at rest; the password unlocks them, rides each request only, and is
                kept in this tab's memory. -->
           <details id="adapters-section" class="group panel" hidden>
-            <summary>Adapters (LoRA)</summary>
+            <summary id="adapters-title">Adapters (LoRA)</summary>
             <div class="grid">
               <div class="field span-all">
                 <label for="vault-password">Password</label>
@@ -333,6 +340,37 @@
                   <div class="inline span-all">
                     <button id="adapter-add-btn" form="adapter-add-form" type="submit" class="secondary">Add to vault</button>
                   </div>
+                </div>
+              </details>
+              <!-- Characters: MakeHuman's public library (clothes, hair, skins);
+                   an added asset is fetched, packed and stored like any entry. -->
+              <details id="library" class="span-all char-library" hidden>
+                <summary>Browse MakeHuman library</summary>
+                <div class="grid">
+                  <div class="field span-all">
+                    <label for="library-query">Search</label>
+                    <input id="library-query" form="library-form" type="search" placeholder="e.g. hoodie, ponytail, freckles" />
+                  </div>
+                  <div class="field">
+                    <label for="library-kind">Type</label>
+                    <select id="library-kind" form="library-form">
+                      <option value="">any</option>
+                      <option value="clothes">clothes, hair, brows</option>
+                      <option value="skin">skin</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="library-license">License</label>
+                    <select id="library-license" form="library-form">
+                      <option value="CC0">CC0 (no credit needed)</option>
+                      <option value="">any (CC-BY needs credit)</option>
+                    </select>
+                  </div>
+                  <div class="inline span-all">
+                    <button id="library-search" form="library-form" type="submit" class="secondary">Search</button>
+                    <span id="library-status" class="hint"></span>
+                  </div>
+                  <div id="library-results" class="span-all library-grid"></div>
                 </div>
               </details>
             </div>
@@ -383,10 +421,11 @@
                   <option value="">Free text</option>
                   <option value="jsonSchema">JSON Schema</option>
                   <option value="lark">Lark grammar</option>
+                  <option value="decision">Decision (pick one option)</option>
                 </select>
               </div>
               <div class="field span-all" id="text-format-field" hidden>
-                <label for="text-format-body">Schema / grammar (applies after any thinking)</label>
+                <label for="text-format-body" id="text-format-label">Schema / grammar (applies after any thinking)</label>
                 <textarea id="text-format-body" rows="5" spellcheck="false"></textarea>
               </div>
             </div>
@@ -477,6 +516,209 @@
             </div>
           </section>
 
+          <section class="group music-only">
+            <h2>Music</h2>
+            <div class="grid">
+              <div class="field">
+                <label for="lyrics-source">Lyrics</label>
+                <select id="lyrics-source">
+                  <option value="write" selected>I'll write them</option>
+                  <option value="describe">Describe them (a text model writes them)</option>
+                </select>
+              </div>
+              <div class="field lyrics-describe" hidden>
+                <label for="lyrics-model">Lyrics model</label>
+                <select id="lyrics-model"></select>
+              </div>
+              <div class="field span-all lyrics-write">
+                <label for="lyrics">Lyrics</label>
+                <textarea
+                  id="lyrics"
+                  rows="8"
+                  placeholder="[verse]&#10;Morning light on the window...&#10;&#10;[chorus]&#10;...&#10;&#10;(section tags on their own lines; [instrumental] alone for no vocals)"
+                ></textarea>
+              </div>
+              <div class="field span-all lyrics-describe" hidden>
+                <label for="lyrics-prompt">What the song should say</label>
+                <textarea
+                  id="lyrics-prompt"
+                  rows="4"
+                  placeholder="The story, the tone, the parts: comical, my daughter Sally is bad at 4th-grade math, three verses and a catchy chorus."
+                ></textarea>
+              </div>
+              <div class="field span-all" id="lyrics-written-row" hidden>
+                <label for="lyrics-written">Written lyrics</label>
+                <textarea id="lyrics-written" rows="8" readonly></textarea>
+                <button type="button" id="lyrics-use">Use these as my lyrics</button>
+              </div>
+              <div class="field">
+                <label for="music-seconds">Max seconds</label>
+                <input id="music-seconds" type="number" min="1" max="360" value="60" title="The song may end sooner." />
+              </div>
+              <div class="field">
+                <label for="music-format">File</label>
+                <select id="music-format">
+                  <option value="wav" selected>WAV (lossless)</option>
+                  <option value="m4a">M4A (AAC, ~10x smaller)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="music-seed">Seed</label>
+                <input id="music-seed" type="text" inputmode="numeric" pattern="[0-9]*" placeholder="(random)" />
+              </div>
+              <div class="field">
+                <label for="music-steps">Steps</label>
+                <input id="music-steps" type="number" min="1" max="100" placeholder="30 (model default)" />
+              </div>
+              <div class="field" id="music-guidance-row">
+                <label for="music-guidance">Guidance</label>
+                <input id="music-guidance" type="text" inputmode="decimal" placeholder="1.7 (model default)" />
+              </div>
+              <div class="check span-all" id="music-plan-row" hidden>
+                <input id="music-plan" type="checkbox" checked />
+                <label for="music-plan">Plan the song first (a 5 Hz LM writes its structure: slower, better songs)</label>
+              </div>
+              <div class="check span-all" id="music-keep-caption-row" hidden>
+                <input id="music-keep-caption" type="checkbox" />
+                <label for="music-keep-caption">Keep my description as written (the plan still sets bpm, key and structure)</label>
+              </div>
+              <div class="field span-all" id="music-reference-row" hidden>
+                <label for="music-reference">Reference recording (optional)</label>
+                <input id="music-reference" type="file" accept="audio/*,.wav,.flac,.mp3,.m4a,.ogg" />
+                <small>The song takes after its sound (timbre, mix, performance), not its notes.</small>
+              </div>
+              <div class="field span-all" id="music-source-row" hidden>
+                <label for="music-source">Source song (optional: cover or repaint it)</label>
+                <input id="music-source" type="file" accept="audio/*,.wav,.flac,.mp3,.m4a,.ogg" />
+                <small>Cover: its melody and structure, restyled by the description and lyrics. Repaint: regenerate one span and keep the rest (an end past the song extends it). No planning for either.</small>
+              </div>
+              <div class="field" id="music-source-use-row" hidden>
+                <label for="music-source-use">Use the source to</label>
+                <select id="music-source-use">
+                  <option value="cover">Cover it</option>
+                  <option value="repaint">Repaint a span</option>
+                </select>
+              </div>
+              <div class="field" id="music-repaint-start-row" hidden>
+                <label for="music-repaint-start">Repaint from (s)</label>
+                <input id="music-repaint-start" type="text" inputmode="decimal" placeholder="0" />
+              </div>
+              <div class="field" id="music-repaint-end-row" hidden>
+                <label for="music-repaint-end">Repaint to (s)</label>
+                <input id="music-repaint-end" type="text" inputmode="decimal" placeholder="the song's end" />
+              </div>
+            </div>
+          </section>
+
+          <section class="group character-only">
+            <h2>Character</h2>
+            <div class="grid">
+              <!-- Every part builds on a character GLB (a default body without
+                   one); the result is the whole character again. -->
+              <div class="check span-all" id="char-chain-row" hidden>
+                <input id="char-chain" type="checkbox" checked />
+                <label for="char-chain">Build on the character shown</label>
+              </div>
+              <div class="field span-all" id="char-base-row">
+                <label for="char-base">Character to build on (.glb)</label>
+                <input id="char-base" type="file" accept=".glb,model/gltf-binary" />
+                <small>Optional: without one, a default body is used.</small>
+              </div>
+              <div class="field span-all char-body-only">
+                <label for="char-photos">Photos of the person</label>
+                <input id="char-photos" type="file" accept="image/*" multiple />
+                <div id="char-photos-order" class="chosen"></div>
+                <small>Up to 4, face visible: face shape, skin, eye and hair color come from them.</small>
+              </div>
+              <div class="field char-body-only">
+                <label for="char-portrait">Without photos</label>
+                <select id="char-portrait" title="With no photos and no face yet, the image model can paint a portrait from the description and build the face from it, like from a photo (a few minutes).">
+                  <option value="true" selected>Paint a portrait for the face</option>
+                  <option value="false">Plain base face</option>
+                </select>
+              </div>
+              <div class="field char-body-only">
+                <label for="char-face-views">Generated face views</label>
+                <select id="char-face-views" title="With photos: the image-edit model turns the first photo into more views of the face under even light, so the sides, ears and jaw are textured too (about 2 minutes a view on an 8 GB card).">
+                  <option value="3" selected>Sides and front (best)</option>
+                  <option value="2">Sides only</option>
+                  <option value="0">None (photos only)</option>
+                </select>
+              </div>
+              <div class="field char-body-only">
+                <label for="char-face-shape">Face shape</label>
+                <select id="char-face-shape" title="With photos or a portrait: a face reconstruction network (MICA) gives the face its 3D shape from the person's identity; without it the shape comes from the landmarks alone.">
+                  <option value="true" selected>Reconstructed (best)</option>
+                  <option value="false">Landmarks only</option>
+                </select>
+              </div>
+              <div class="field char-body-only">
+                <label for="char-head-views">Head views</label>
+                <select id="char-head-views" title="With photos: a multi-view head model draws the head from the sides and in profile from the first photo, so the hair gets its real volume and outline and the profile its shape.">
+                  <option value="true" selected>Drawn from the photo (best)</option>
+                  <option value="false">None (photos only)</option>
+                </select>
+              </div>
+              <div class="field char-body-only">
+                <label for="char-face-refine">Face refine</label>
+                <select id="char-face-refine" title="With photos: refine the face's surface vertex by vertex against where the photos show each point, past what the face shape model can express. Experimental: off until it is shown to help.">
+                  <option value="false" selected>Off</option>
+                  <option value="true">Per vertex (experimental)</option>
+                </select>
+              </div>
+              <div class="field char-body-only">
+                <label for="char-hair-model">Hair model</label>
+                <select id="char-hair-model" title="With photos: where the hair's strands come from. Procedural grows cards from what the photos measure; SAFE-Hair is a network that grows the person's strands from the first photo.">
+                  <option value="safe-hair" selected>SAFE-Hair (from the photo)</option>
+                  <option value="procedural">Procedural</option>
+                  <option value="difflocks">DiffLocks (from the photo)</option>
+                </select>
+              </div>
+              <div class="field char-body-only">
+                <label for="char-hair-strands">Hair strands</label>
+                <input id="char-hair-strands" type="file" accept=".safetensors" title="A groom file: a strand model's hair strands and the head they were grown on, cut into the hair in place of the procedural hair." />
+              </div>
+              <div class="field span-all char-body-only">
+                <label for="char-controls">Body controls</label>
+                <input id="char-controls" type="text" placeholder="e.g. height=0.8, muscle=0.6 (0..1; overrides the description)" />
+              </div>
+              <div class="field char-motion-only">
+                <label for="char-seconds">Seconds</label>
+                <input id="char-seconds" type="text" inputmode="decimal" value="5" title="Each sentence of the description is a segment: one length for every sentence, or one per sentence (e.g. 3, 2, 4). Up to 10 s each, 60 s in all." />
+              </div>
+              <div class="field span-all char-asset-only">
+                <label for="char-remove">Take off</label>
+                <input id="char-remove" type="text" placeholder="(optional) worn asset names, comma-separated" title="Assets the character wears that this job removes. Assets to add are picked in the vault section." />
+              </div>
+              <div class="field span-all char-motion-only">
+                <label for="char-path">Path</label>
+                <input id="char-path" type="text" placeholder="(optional) seconds: x, z; ... e.g. 2: 0, 1.5; 4: 1, 3" title="Ground points the hips pass over, in meters. The clip starts at the origin facing +z; x is to the character's left." />
+              </div>
+              <div class="field char-motion-only">
+                <label for="char-steps">Steps</label>
+                <input id="char-steps" type="number" min="1" max="1000" value="100" title="100 is the model's recommended count; fewer is faster and rougher." />
+              </div>
+              <div class="field char-motion-only">
+                <label for="char-guidance">Guidance</label>
+                <input id="char-guidance" type="text" inputmode="decimal" placeholder="2 (model default)" />
+              </div>
+              <div class="field char-motion-only">
+                <label for="char-clip">Clip name</label>
+                <input id="char-clip" type="text" placeholder="(motion N)" />
+              </div>
+              <div class="field">
+                <label for="char-seed">Seed</label>
+                <input id="char-seed" type="text" inputmode="numeric" pattern="[0-9]*" placeholder="(random)" />
+              </div>
+            </div>
+            <div class="checks char-outfit-only">
+              <div class="check">
+                <input id="char-replace" type="checkbox" />
+                <label for="char-replace" title="Start from no clothing instead of changing pieces of the current outfit.">Replace the whole outfit</label>
+              </div>
+            </div>
+          </section>
+
           <details class="group panel" id="advanced">
             <summary>Advanced</summary>
             <div class="grid">
@@ -520,6 +762,13 @@
           <img id="image-out" alt="Generated image" hidden />
           <video id="video-out" controls playsinline hidden></video>
           <audio id="audio-out" controls hidden></audio>
+          <div id="character-out" class="viewer" hidden></div>
+        </div>
+        <div class="viewer-controls character-only">
+          <select id="char-clips" hidden aria-label="Animation clip"></select>
+          <button id="char-play" type="button" class="secondary" hidden>Pause</button>
+          <button id="char-still" type="button" class="secondary" hidden title="Path-trace this view into a still with soft studio light (seconds on a fast GPU). Moving the camera goes back to the live view.">Render</button>
+          <button id="char-bvh" type="button" class="secondary" hidden title="Download the selected clip as BVH (SOMA skeleton), for Blender, MotionBuilder and other tools.">Export BVH</button>
         </div>
         <p><a id="download" class="download" hidden download>Download</a></p>
         <details class="log-panel" open>
@@ -534,6 +783,7 @@
          them runs the vault action instead of submitting a generation. -->
     <form id="vault-form" hidden></form>
     <form id="adapter-add-form" hidden></form>
+    <form id="library-form" hidden></form>
     <script type="module" src="./app.js"></script>
   </body>
 </html>

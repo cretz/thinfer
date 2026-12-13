@@ -35,6 +35,7 @@
 //! ids and encryption. `clap` and `utoipa` add derives for front ends.
 
 mod error;
+pub mod h3;
 pub mod jobkey;
 pub mod model;
 pub mod progress;

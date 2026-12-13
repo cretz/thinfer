@@ -374,6 +374,88 @@ pub const SCRFD: thinfer_core::manifest::FileRef =
     thinfer_core::manifest::FileRef::new("deepghs/insightface", "buffalo_s/det_500m.onnx");
 pub const ARCFACE: thinfer_core::manifest::FileRef =
     thinfer_core::manifest::FileRef::new("facefusion/models-3.0.0", "arcface_w600k_r50.onnx");
+/// 2DFAN4 68-point face landmarks (character likeness).
+pub const FAN68: thinfer_core::manifest::FileRef =
+    thinfer_core::manifest::FileRef::new("facefusion/models-3.0.0", "2dfan4.onnx");
+/// BiSeNet face parsing (character likeness).
+pub const FACE_PARSER: thinfer_core::manifest::FileRef =
+    thinfer_core::manifest::FileRef::new("facefusion/models-3.0.0", "bisenet_resnet_34.onnx");
+/// MICA (fine-tuned ArcFace, mapping network and FLAME): the face's 3D
+/// shape from its identity (character likeness).
+pub const MICA: thinfer_core::manifest::FileRef =
+    thinfer_core::manifest::FileRef::new("alexnasa/pixel3dmm", "mica.tar");
+/// Pixel3DMM's UV network: per pixel of a face crop, the FLAME UV it shows
+/// (dense correspondences refining MICA's shape; character likeness).
+pub const PIXEL3DMM_UV: thinfer_core::manifest::FileRef =
+    thinfer_core::manifest::FileRef::new("alexnasa/pixel3dmm", "uv.ckpt");
+/// SOAP's multi-view head diffusion (UNet, VAE, CLIP image encoder): the
+/// head from the sides and back, drawn from the first photo (character
+/// likeness: the hair's shape, the profile).
+pub const HEAD_VIEWS: [thinfer_core::manifest::FileRef; 3] = [
+    thinfer_core::manifest::FileRef::new(
+        "Luffuly/head-mvimage-diffuser",
+        "unet/diffusion_pytorch_model.safetensors",
+    ),
+    thinfer_core::manifest::FileRef::new(
+        "Luffuly/head-mvimage-diffuser",
+        "vae/diffusion_pytorch_model.safetensors",
+    ),
+    thinfer_core::manifest::FileRef::new(
+        "Luffuly/head-mvimage-diffuser",
+        "image_encoder/model.safetensors",
+    ),
+];
+/// SAFE-Hair (strand hair from the photo): its checkpoint (CC-BY-NC-4.0)
+/// and curl bank.
+pub const SAFE_HAIR: [thinfer_core::manifest::FileRef; 2] = [
+    thinfer_core::manifest::FileRef::new("WANGAndyYucheng/SAFE-Hair", "safehair_hair20k.pt"),
+    thinfer_core::manifest::FileRef::new("WANGAndyYucheng/SAFE-Hair", "curl_bank.npz"),
+];
+/// The USC-HairSalon head and root layout SAFE-Hair's template is built
+/// from (HairStep's copy, pinned; the head may not be redistributed, so it
+/// is fetched, never shipped): both strand models' photo refinement runs on
+/// that head.
+pub const HAIR_TEMPLATE: [thinfer_core::manifest::FileRef; 2] = [
+    thinfer_core::manifest::FileRef::url(
+        "USC-HairSalon head (HairStep)",
+        "head_model.obj",
+        "https://raw.githubusercontent.com/GAP-LAB-CUHK-SZ/HairStep/40ef81a213ac32879bc127c1bc1683bbcacc1b09/data/head_model.obj",
+        "5984a5ebd9b42a57525e021b35a948cc15487a61c44f718bc095a2b2044e92da",
+    ),
+    thinfer_core::manifest::FileRef::url(
+        "USC-HairSalon roots (HairStep)",
+        "roots10k.obj",
+        "https://raw.githubusercontent.com/GAP-LAB-CUHK-SZ/HairStep/40ef81a213ac32879bc127c1bc1683bbcacc1b09/data/roots10k.obj",
+        "f48f79ac1b5dde865a772c34e40e7df01b9aca9eee210e37ac75ccfa1d91b500",
+    ),
+];
+/// DiffLocks (strand hair from the photo): its diffusion model's EMA
+/// weights (safetensors) and strand codec, which the user supplies (the
+/// authors' download is behind their non-commercial license); DINOv2-L with
+/// registers (Meta's, pinned); its scalp and SMPL-X body (the authors'
+/// repository, pinned).
+pub const DIFFLOCKS: [thinfer_core::manifest::FileRef; 5] = [
+    thinfer_core::manifest::FileRef::user("difflocks-diffusion"),
+    thinfer_core::manifest::FileRef::user("difflocks-strand-codec"),
+    thinfer_core::manifest::FileRef::url(
+        "DINOv2 ViT-L/14 with registers",
+        "dinov2_vitl14_reg4_pretrain.pth",
+        "https://dl.fbaipublicfiles.com/dinov2/dinov2_vitl14/dinov2_vitl14_reg4_pretrain.pth",
+        "36e4deffbaef061a2576705b0c36f93621e2ae20bf6274694821b0b492551b51",
+    ),
+    thinfer_core::manifest::FileRef::url(
+        "DiffLocks scalp",
+        "scalp.ply",
+        "https://raw.githubusercontent.com/summ2020/difflocks/fcc73747dc60320c30228b6711000a53fc0c9d84/data_loader/difflocks_bodydata/scalp.ply",
+        "5f111210f98d5785ee7458cd87314987ec8f9416c4bfc7944fe114c1fa76883c",
+    ),
+    thinfer_core::manifest::FileRef::url(
+        "DiffLocks body",
+        "smplx_base.ply",
+        "https://raw.githubusercontent.com/summ2020/difflocks/fcc73747dc60320c30228b6711000a53fc0c9d84/data_loader/difflocks_bodydata/smplx_base.ply",
+        "09d708271ecb602e24dc4817bcbea7d8f0d3be6a4dd9af79f5d94583cef33525",
+    ),
+];
 /// XSeg occlusion mask, pulled in only when `--occlusion-mask` is set.
 pub const XSEG: thinfer_core::manifest::FileRef =
     thinfer_core::manifest::FileRef::new("facefusion/models-3.1.0", "xseg_1.onnx");

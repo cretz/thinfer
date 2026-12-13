@@ -50,6 +50,26 @@ pub fn is_adapter_model(id: &str) -> bool {
     ADAPTER_MODEL_IDS.contains(&id)
 }
 
+/// What a model's vault entries hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VaultKind {
+    /// LoRA adapters (safetensors).
+    Adapter,
+    /// Character assets (a zip of MakeHuman `.mhclo` / `.mhmat` assets).
+    CharacterAsset,
+}
+
+/// The vault kind of model `id`, or `None` when it keeps no vault entries.
+pub fn vault_kind(id: &str) -> Option<VaultKind> {
+    if is_adapter_model(id) {
+        Some(VaultKind::Adapter)
+    } else if id == "mh-asset" {
+        Some(VaultKind::CharacterAsset)
+    } else {
+        None
+    }
+}
+
 /// Resolved per-model image defaults (the registry accessor `thinfer-serve` and
 /// the CLI both read).
 #[derive(Clone, Copy, Debug)]
@@ -1574,6 +1594,257 @@ impl std::fmt::Display for AudioModelId {
             AudioModelId::Qwen3Tts => "qwen3-tts",
             AudioModelId::Qwen3TtsDesign => "qwen3-tts-design",
             AudioModelId::MossSfx => "moss-sfx",
+        })
+    }
+}
+
+/// Default budgets of a music job: the 8B planner (Q8) streams what does not
+/// fit; the DiT window and the decoder are small.
+pub const MUSIC_DEFAULT_VRAM: &str = "5G";
+pub const MUSIC_DEFAULT_RAM: &str = "16G";
+
+/// A song's file: lossless WAV (the default) or AAC in an M4A (a tenth the
+/// size, plays everywhere).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum SongFormat {
+    /// 16-bit PCM WAV, lossless.
+    #[default]
+    Wav,
+    /// AAC-LC at 256 kbps in an MP4 audio container.
+    M4a,
+}
+
+impl SongFormat {
+    /// The file extension (no dot).
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Wav => "wav",
+            Self::M4a => "m4a",
+        }
+    }
+}
+
+/// Music-generation models: songs from a description and lyrics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum MusicModelId {
+    /// MiniMax Music 3 (8B planner + 2.4B flow-matching DiT): a complete
+    /// song with vocals from a description and lyrics, up to 6 minutes at
+    /// 44.1 kHz stereo.
+    #[cfg_attr(feature = "clap", value(name = "minimax-music3"))]
+    #[serde(rename = "minimax-music3")]
+    MinimaxMusic3,
+    /// ACE-Step 1.5 turbo (2B flow-matching DiT, 8 steps): a song from a
+    /// description and lyrics, optionally styled after a reference recording
+    /// (its timbre, mix and performance), up to 10 minutes at 48 kHz stereo.
+    #[cfg_attr(feature = "clap", value(name = "acestep-1.5-turbo"))]
+    #[serde(rename = "acestep-1.5-turbo")]
+    AceStep15Turbo,
+    /// ACE-Step 1.5 XL turbo: the same pipeline over a 4B DiT (about twice
+    /// the compute per step, 8 steps); opt-in for the most detailed songs.
+    #[cfg_attr(feature = "clap", value(name = "acestep-1.5-xl-turbo"))]
+    #[serde(rename = "acestep-1.5-xl-turbo")]
+    AceStep15XlTurbo,
+}
+
+impl MusicModelId {
+    pub const DEFAULT: MusicModelId = MusicModelId::MinimaxMusic3;
+    pub const ALL: [MusicModelId; 3] = [
+        MusicModelId::MinimaxMusic3,
+        MusicModelId::AceStep15Turbo,
+        MusicModelId::AceStep15XlTurbo,
+    ];
+
+    /// ACE-Step (either size): reference, plan, source, no guidance.
+    pub fn is_ace_step(self) -> bool {
+        matches!(self, Self::AceStep15Turbo | Self::AceStep15XlTurbo)
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            // The license asks products to show the model's name.
+            Self::MinimaxMusic3 => {
+                "MiniMax-Music3, songs with vocals from a description and lyrics"
+            }
+            Self::AceStep15Turbo => {
+                "ACE-Step 1.5 turbo, fast songs from a description and lyrics, styled after a reference recording if given"
+            }
+            Self::AceStep15XlTurbo => {
+                "ACE-Step 1.5 XL turbo, the larger ACE-Step (4B): more detail, about twice the generation time"
+            }
+        }
+    }
+
+    /// Output sample rate (Hz).
+    pub fn sample_rate(self) -> u32 {
+        match self {
+            Self::MinimaxMusic3 => 44_100,
+            Self::AceStep15Turbo | Self::AceStep15XlTurbo => 48_000,
+        }
+    }
+
+    /// Longest song one job makes (seconds).
+    pub fn max_seconds(self) -> f32 {
+        match self {
+            Self::MinimaxMusic3 => 360.0,
+            Self::AceStep15Turbo | Self::AceStep15XlTurbo => 600.0,
+        }
+    }
+
+    /// Whether a song can be styled after a reference recording.
+    pub fn takes_reference(self) -> bool {
+        self.is_ace_step()
+    }
+
+    /// Whether a planning LM can write the song's plan first (on by
+    /// default where there is one).
+    pub fn takes_plan(self) -> bool {
+        self.is_ace_step()
+    }
+
+    /// Whether a source song can be covered or partly regenerated.
+    pub fn takes_source(self) -> bool {
+        self.is_ace_step()
+    }
+
+    /// Whether classifier-free guidance applies (turbo is distilled without).
+    pub fn takes_guidance(self) -> bool {
+        matches!(self, Self::MinimaxMusic3)
+    }
+}
+
+impl std::fmt::Display for MusicModelId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            MusicModelId::MinimaxMusic3 => "minimax-music3",
+            MusicModelId::AceStep15Turbo => "acestep-1.5-turbo",
+            MusicModelId::AceStep15XlTurbo => "acestep-1.5-xl-turbo",
+        })
+    }
+}
+
+/// Default budgets of a character job: the motion text encoder (Llama-3-8B
+/// Q8, layer-streamed) peaks near 5.5 GB; body and outfit parts are CPU.
+pub const CHARACTER_DEFAULT_VRAM: &str = "6G";
+pub const CHARACTER_DEFAULT_RAM: &str = "12G";
+
+/// The part of a character a job makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum CharacterPart {
+    /// The body: shape, skin, eyes, hair.
+    Body,
+    /// Clothing layered on a body.
+    Outfit,
+    /// An animation clip for a body.
+    Motion,
+    /// Assets from the vault (MakeHuman-compatible clothes, hair, body parts,
+    /// skins) added to or removed from a body.
+    Asset,
+}
+
+impl CharacterPart {
+    pub const ALL: [CharacterPart; 4] = [Self::Body, Self::Outfit, Self::Motion, Self::Asset];
+}
+
+impl std::fmt::Display for CharacterPart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Body => "body",
+            Self::Outfit => "outfit",
+            Self::Motion => "motion",
+            Self::Asset => "asset",
+        })
+    }
+}
+
+/// 3D character models. Every output is a GLB (glTF 2.0) on NVIDIA's SOMA
+/// 77-joint skeleton; a job may build on a previous character GLB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum CharacterModelId {
+    /// Anny parametric body (MakeHuman topology) on the SOMA rig.
+    #[cfg_attr(feature = "clap", value(name = "anny"))]
+    #[serde(rename = "anny")]
+    Anny,
+    /// Clothing fitted to an Anny body.
+    #[cfg_attr(feature = "clap", value(name = "anny-outfit"))]
+    #[serde(rename = "anny-outfit")]
+    AnnyOutfit,
+    /// Kimodo-SOMA-RP-v1.2 text to motion, Llama-3-8B Q8 encoder.
+    #[cfg_attr(feature = "clap", value(name = "kimodo-q8"))]
+    #[serde(rename = "kimodo-q8")]
+    KimodoQ8,
+    /// Kimodo-SOMA-RP-v1.2 text to motion, Llama-3-8B Q4_K_M encoder.
+    #[cfg_attr(feature = "clap", value(name = "kimodo-q4"))]
+    #[serde(rename = "kimodo-q4")]
+    KimodoQ4,
+    /// MakeHuman / MPFB2 assets from the vault (`.mhclo` meshes, `.mhmat`
+    /// skins), fitted to the body.
+    #[cfg_attr(feature = "clap", value(name = "mh-asset"))]
+    #[serde(rename = "mh-asset")]
+    MhAsset,
+}
+
+impl CharacterModelId {
+    pub const DEFAULT: CharacterModelId = CharacterModelId::Anny;
+    pub const ALL: [CharacterModelId; 5] = [
+        Self::Anny,
+        Self::AnnyOutfit,
+        Self::KimodoQ8,
+        Self::KimodoQ4,
+        Self::MhAsset,
+    ];
+
+    pub fn part(self) -> CharacterPart {
+        match self {
+            Self::Anny => CharacterPart::Body,
+            Self::AnnyOutfit => CharacterPart::Outfit,
+            Self::KimodoQ8 | Self::KimodoQ4 => CharacterPart::Motion,
+            Self::MhAsset => CharacterPart::Asset,
+        }
+    }
+
+    /// The default model of a part.
+    pub fn for_part(part: CharacterPart) -> Self {
+        match part {
+            CharacterPart::Body => Self::Anny,
+            CharacterPart::Outfit => Self::AnnyOutfit,
+            CharacterPart::Motion => Self::KimodoQ4,
+            CharacterPart::Asset => Self::MhAsset,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Anny => "Anny body on the SOMA rig: shape, skin and eyes from a description",
+            Self::AnnyOutfit => "Clothing fitted to an Anny body, from a description",
+            Self::KimodoQ8 => "Kimodo text to motion (Llama-3-8B Q8 encoder, reference)",
+            Self::KimodoQ4 => "Kimodo text to motion (Llama-3-8B Q4 encoder)",
+            Self::MhAsset => "MakeHuman-compatible assets from your vault, fitted to the body",
+        }
+    }
+}
+
+impl std::fmt::Display for CharacterModelId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Anny => "anny",
+            Self::AnnyOutfit => "anny-outfit",
+            Self::KimodoQ8 => "kimodo-q8",
+            Self::KimodoQ4 => "kimodo-q4",
+            Self::MhAsset => "mh-asset",
         })
     }
 }

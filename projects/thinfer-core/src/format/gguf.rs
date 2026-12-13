@@ -270,7 +270,14 @@ pub fn catalog_from(h: &GgufHeader, file_size: Option<u64>) -> WeightCatalog {
         } else {
             file_size.unwrap_or(abs_offset + t.on_disk_bytes.unwrap_or(0))
         };
-        let size = next_abs.saturating_sub(abs_offset);
+        // The gap to the next tensor includes the alignment padding after
+        // this one; a small tensor (a 1-element scale) would read padding as
+        // data. The exact size wins whenever it fits in the gap.
+        let gap = next_abs.saturating_sub(abs_offset);
+        let size = match t.on_disk_bytes {
+            Some(n) if n <= gap => n,
+            _ => gap,
+        };
         // Innermost-first GGUF dims -> outer-first engine convention. A float
         // tensor the converter reshaped takes its recorded logical shape (the
         // element order is unchanged, so only the dims differ). A quantized
@@ -680,6 +687,12 @@ mod tests {
     /// Build a synthetic GGUF file: magic + version + n_tensors=2 + n_kv=1,
     /// one alignment KV, two Q8_0 tensors of [32] and [64] elements.
     fn build_minimal_gguf() -> (Vec<u8>, u64, u64) {
+        build_gguf_with_second_at(34)
+    }
+
+    /// The minimal file with tensor `bb` at `bb_offset` (34 packs it right
+    /// after `a`; 64 is the 32-aligned layout real writers emit).
+    fn build_gguf_with_second_at(bb_offset: u64) -> (Vec<u8>, u64, u64) {
         let mut b = Vec::<u8>::new();
         b.extend_from_slice(&MAGIC.to_le_bytes());
         b.extend_from_slice(&VERSION.to_le_bytes());
@@ -711,15 +724,15 @@ mod tests {
         b.extend_from_slice(&32u64.to_le_bytes());
         b.extend_from_slice(&2u64.to_le_bytes());
         b.extend_from_slice(&8u32.to_le_bytes());
-        b.extend_from_slice(&34u64.to_le_bytes());
+        b.extend_from_slice(&bb_offset.to_le_bytes());
 
         let pre_pad_len = b.len() as u64;
         let alignment = 32u64;
         let pad = (alignment - (pre_pad_len % alignment)) % alignment;
         b.resize((pre_pad_len + pad) as usize, 0);
         let data_offset = b.len() as u64;
-        // Tensor 0 (34 bytes Q8_0) + Tensor 1 (68 bytes Q8_0)
-        b.resize((data_offset + 34 + 68) as usize, 0);
+        // Tensor 0 (34 bytes Q8_0), padding, Tensor 1 (68 bytes Q8_0)
+        b.resize((data_offset + bb_offset + 68) as usize, 0);
         let total = b.len() as u64;
         (b, data_offset, total)
     }
@@ -740,6 +753,15 @@ mod tests {
         // Header keeps raw GGUF (innermost-first) order; the catalog reverses.
         assert_eq!(bb.shape.0, vec![32, 2]);
         assert_eq!(bb.on_disk_bytes, Some(68));
+    }
+
+    #[test]
+    fn catalog_sizes_exclude_alignment_padding() {
+        let (buf, _, file_size) = build_gguf_with_second_at(64);
+        let h = parse_header(&buf).unwrap();
+        let c = catalog_from(&h, Some(file_size));
+        assert_eq!(c.get(&WeightId("a".into())).unwrap().size, 34);
+        assert_eq!(c.get(&WeightId("bb".into())).unwrap().size, 68);
     }
 
     #[test]

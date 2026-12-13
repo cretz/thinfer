@@ -20,6 +20,9 @@ serde_json = "1"
 # measures instead of panicking (`std::time::Instant::now` aborts on wasm32).
 web-time = "1"
 safetensors = { version = "0.4", optional = true }
+# In-memory ZIP/gzip data archives (`format::zip`): pure-Rust inflate.
+miniz_oxide = "0.8"
+crc32fast = "1"
 # `secmem`: zeroize-on-drop job plaintext, page-locked on native targets.
 zeroize = "1"
 

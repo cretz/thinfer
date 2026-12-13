@@ -96,6 +96,7 @@ pub fn spawn_worker(index: usize, ctx: WorkerCtx) {
 struct Warm {
     executor: LocalExecutor,
     disable_coopmat: bool,
+    cuda: bool,
 }
 
 /// The warm-model TTLs (text, audio).
@@ -229,12 +230,29 @@ async fn run_job(ctx: &WorkerCtx, job: &Arc<JobHandle>, warm: &mut Option<Warm>)
     // The warm device when it matches this job's setup, else a fresh one (see
     // module docs). The per-request coopmat opt-out layers over the server
     // default.
+    // A job that runs no model takes no device (a warm one stays as is).
+    if !request.needs_device() {
+        process(
+            None,
+            job,
+            &request,
+            &key,
+            ctx.config.download_as_needed,
+            lock_mark,
+            resume,
+            session.map(|c| (c, ctx.sessions.as_ref())),
+        )
+        .await;
+        job.set_pausable(false);
+        return;
+    }
     let mut cfg: BackendConfig = ctx.config.backend_config();
     if let Some(disable) = disable_coopmat {
         cfg.disable_coopmat = disable;
     }
+    cfg.cuda &= request.uses_accelerator();
     let executor = match warm.take() {
-        Some(w) if w.disable_coopmat == cfg.disable_coopmat => w.executor,
+        Some(w) if w.disable_coopmat == cfg.disable_coopmat && w.cuda == cfg.cuda => w.executor,
         stale => {
             // Released before the new device is built.
             drop(stale);
@@ -256,7 +274,7 @@ async fn run_job(ctx: &WorkerCtx, job: &Arc<JobHandle>, warm: &mut Option<Warm>)
     let (text_ttl, audio_ttl) = ttls(&ctx.config);
     executor.expire_warm(text_ttl, audio_ttl);
     let ran = process(
-        &executor,
+        Some(&executor),
         job,
         &request,
         &key,
@@ -288,6 +306,7 @@ async fn run_job(ctx: &WorkerCtx, job: &Arc<JobHandle>, warm: &mut Option<Warm>)
         *warm = Some(Warm {
             executor,
             disable_coopmat: cfg.disable_coopmat,
+            cuda: cfg.cuda,
         });
     } else if clean && left > 0 {
         tracing::warn!(
@@ -350,7 +369,7 @@ fn decrypt_request(
 }
 
 async fn process(
-    executor: &LocalExecutor,
+    executor: Option<&LocalExecutor>,
     job: &Arc<JobHandle>,
     request: &JobRequest,
     key: &JobKey,
@@ -401,7 +420,13 @@ async fn process(
         resume: std::sync::Mutex::new(resume),
         suspended: std::sync::atomic::AtomicBool::new(false),
     };
-    let summary = match executor.run(request, &sink).await {
+    let ran = match executor {
+        Some(e) => e.run(request, &sink).await,
+        None => thinfer_app::executor::run_on_host(request, &sink)
+            .await
+            .unwrap_or_else(|| Err("this job needs a GPU device".into())),
+    };
+    let summary = match ran {
         Ok(summary) => summary,
         // A cancel-requested job that errored out was interrupted by the user's
         // cancel (the denoise loop bails with GenerateError::Cancelled); report
@@ -503,7 +528,12 @@ fn to_result(id: &str, s: &JobSummary, session_node: Option<String>, key: &JobKe
         );
         base64::engine::general_purpose::STANDARD.encode(key.seal(&json))
     });
+    let last_frame = s
+        .last_frame
+        .as_ref()
+        .map(|png| base64::engine::general_purpose::STANDARD.encode(key.seal(&png.0)));
     JobResult {
+        last_frame,
         width: s.width,
         height: s.height,
         frames: s.frames,

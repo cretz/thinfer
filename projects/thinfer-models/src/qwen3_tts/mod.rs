@@ -24,6 +24,7 @@ pub const TALKER: StackDims = StackDims {
     ffn: 6144,
     eps: 1e-6,
     rope_theta: 1_000_000.0,
+    qk_norm: true,
 };
 
 pub const PREDICTOR: StackDims = StackDims {
@@ -35,6 +36,7 @@ pub const PREDICTOR: StackDims = StackDims {
     ffn: 3072,
     eps: 1e-6,
     rope_theta: 1_000_000.0,
+    qk_norm: true,
 };
 
 /// Codebooks per frame (the talker's own + the predictor's 15).

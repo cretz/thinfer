@@ -25,6 +25,8 @@ pub enum ParseError {
         dtype: i32,
         bytes: usize,
     },
+    /// A value no node produces.
+    MissingValue(String),
 }
 
 impl std::fmt::Display for ParseError {
@@ -34,6 +36,7 @@ impl std::fmt::Display for ParseError {
             ParseError::BadWireType(w) => write!(f, "onnx: bad wire type {w}"),
             ParseError::BadVarint => write!(f, "onnx: malformed varint"),
             ParseError::UnsupportedDtype(d) => write!(f, "onnx: unsupported tensor dtype {d}"),
+            ParseError::MissingValue(v) => write!(f, "onnx: no node produces {v}"),
             ParseError::RaggedRawData { dtype, bytes } => {
                 write!(
                     f,
@@ -181,6 +184,38 @@ pub struct Graph {
     pub initializers: Vec<OnnxTensor>,
     pub inputs: Vec<ValueInfo>,
     pub outputs: Vec<ValueInfo>,
+}
+
+impl Graph {
+    /// Keep only `outputs` and the nodes and initializers they depend on (a
+    /// host-side tail, such as a decode with ops the executor lacks, is cut).
+    pub fn prune_to(&mut self, outputs: &[&str]) -> Result<(), ParseError> {
+        let mut need: std::collections::HashSet<String> =
+            outputs.iter().map(|s| s.to_string()).collect();
+        for o in outputs {
+            if !self.nodes.iter().any(|n| n.outputs.iter().any(|x| x == o)) {
+                return Err(ParseError::MissingValue(o.to_string()));
+            }
+        }
+        let mut keep = vec![false; self.nodes.len()];
+        for (i, n) in self.nodes.iter().enumerate().rev() {
+            if n.outputs.iter().any(|o| need.contains(o)) {
+                keep[i] = true;
+                need.extend(n.inputs.iter().filter(|s| !s.is_empty()).cloned());
+            }
+        }
+        let mut k = keep.iter();
+        self.nodes.retain(|_| *k.next().unwrap_or(&false));
+        self.initializers.retain(|t| need.contains(&t.name));
+        self.outputs = outputs
+            .iter()
+            .map(|o| ValueInfo {
+                name: o.to_string(),
+                dims: Vec::new(),
+            })
+            .collect();
+        Ok(())
+    }
 }
 
 // --- Wire reader ------------------------------------------------------------

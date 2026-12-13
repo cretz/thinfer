@@ -51,6 +51,15 @@ pub struct Mat<'s> {
     pub slot_bytes: u32,
 }
 
+/// Which keys a query row attends to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mask {
+    /// Keys at or before the row's position (decoders).
+    Causal,
+    /// Every key of the forward (bidirectional encoders, e.g. LLM2Vec).
+    Full,
+}
+
 /// Row-strided view of an f32 activation buffer.
 #[derive(Clone, Copy)]
 pub struct Act<'s> {
@@ -469,12 +478,17 @@ impl LlmPipelines {
         window: u32,
         ring: u32,
         scale: f32,
+        mask: Mask,
     ) -> Result<(), WgpuError> {
         debug_assert!(
             ring == 0 || window == 0 || ring >= window + rows,
             "KV ring too small for this forward"
         );
         let (g, ghs) = gate.unwrap_or((q, q_head_stride));
+        let mask_flag = match mask {
+            Mask::Causal => 0,
+            Mask::Full => k::ATTN_FULL,
+        };
         let u = k::AttnUniform {
             rows,
             heads,
@@ -483,7 +497,7 @@ impl LlmPipelines {
             pos0,
             window,
             scale,
-            flags: if gate.is_some() { k::ATTN_GATE } else { 0 },
+            flags: mask_flag | if gate.is_some() { k::ATTN_GATE } else { 0 },
             q_stride: q.stride,
             q_head_stride,
             q_off: q.off,

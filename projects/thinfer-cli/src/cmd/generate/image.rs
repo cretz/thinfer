@@ -149,7 +149,9 @@ pub async fn run_image(args: GenerateImage) -> Result<(), String> {
             lora: Vec::new(),
             password: None,
         });
-        return super::run_remote(&args.remote, spec, args.output).await;
+        return super::run_remote(&args.remote, spec, args.output)
+            .await
+            .map(drop);
     }
     let ram = parse_budget("--ram-budget", args.ram_budget.as_deref())?;
     let vram = parse_budget("--vram-budget", args.vram_budget.as_deref())?;
@@ -204,6 +206,7 @@ pub async fn run_image(args: GenerateImage) -> Result<(), String> {
         vram,
     )
     .await
+    .map(drop)
 }
 
 /// Parse a `--lora` value: `NAME_OR_ID` optionally suffixed with `:WEIGHT`. The

@@ -18,7 +18,7 @@ use crate::mem::VramCategory;
 use crate::tensor::GpuBufferId;
 
 use super::kernels;
-use super::proto::Graph;
+use super::proto::{Graph, Node};
 use super::shape::{Plan, PlanError, Step};
 
 #[derive(Debug)]
@@ -49,6 +49,9 @@ impl From<WgpuError> for OnnxError {
         OnnxError::Wgpu(e)
     }
 }
+
+/// Constant bytes queued for upload between submits (see `upload_constants`).
+const STAGING_FLUSH: u64 = 256 << 20;
 
 /// Owned GPU buffer that frees on drop.
 struct GpuBuf {
@@ -188,15 +191,20 @@ struct Pipelines {
     /// Direct conv (groups / dilation): SCRFD depthwise etc.
     conv2d: WgpuPipeline,
     /// Tuned implicit-GEMM conv (group=1, dilation=1): the HyperSwap/ArcFace
-    /// bulk. Three tile regimes by output shape (see `pick_tiled_conv`).
+    /// bulk. Four tile regimes by output shape (see `pick_tiled_conv`).
     conv2d_tiled: TiledConv,
     conv2d_tiled_wide: TiledConv,
+    conv2d_tiled_tall: TiledConv,
     conv2d_tiled_small_n: TiledConv,
     /// Opt-in i8 DP4A conv (`THINFER_ONNX_I8_CONV`) + its activation quantizer
     /// (clear -> max-abs -> quant). `None` unless the gate is set.
     conv_i8: Option<I8ConvPipelines>,
     convt2d: WgpuPipeline,
     gemm: WgpuPipeline,
+    softmax: WgpuPipeline,
+    layer_norm: WgpuPipeline,
+    rotary: WgpuPipeline,
+    neighborhood_attention: WgpuPipeline,
     instance_norm: WgpuPipeline,
     channel_affine: WgpuPipeline,
     prelu: WgpuPipeline,
@@ -207,6 +215,7 @@ struct Pipelines {
     depth_to_space: WgpuPipeline,
     resize: WgpuPipeline,
     maxpool: WgpuPipeline,
+    avgpool: WgpuPipeline,
     zero_upsample: WgpuPipeline,
     concat2: WgpuPipeline,
     slice: WgpuPipeline,
@@ -251,9 +260,21 @@ impl Pipelines {
             prefetch: std::env::var_os("THINFER_ONNX_CONV_PREFETCH").is_some(),
             ..Conv2dConfig::DEFAULT
         };
+        // Many output channels (the head views' UNet, 320..1280): 8x4 outputs
+        // per thread over 16-deep strips, 3.5-3.9 TFLOP/s on its 3x3 convs
+        // against 2.8-3.0 for the default tile (RTX 5070 Laptop, conv_bench).
+        const TALL: Conv2dConfig = Conv2dConfig {
+            bm: 128,
+            bn: 64,
+            bk: 16,
+            tm: 8,
+            tn: 4,
+            prefetch: false,
+        };
         Ok(Self {
             conv2d: p("onnx_conv2d", kernels::CONV2D, 3).await?,
             conv2d_tiled: TiledConv::compile(backend, "onnx_conv2d_tiled", default_tile).await?,
+            conv2d_tiled_tall: TiledConv::compile(backend, "onnx_conv2d_tiled_tall", TALL).await?,
             conv2d_tiled_wide: TiledConv::compile(backend, "onnx_conv2d_tiled_wide", WIDE).await?,
             conv2d_tiled_small_n: TiledConv::compile(backend, "onnx_conv2d_tiled_small_n", SMALL_N)
                 .await?,
@@ -264,6 +285,15 @@ impl Pipelines {
             },
             convt2d: p("onnx_convt2d", kernels::CONVT2D, 3).await?,
             gemm: p("onnx_gemm", kernels::GEMM, 3).await?,
+            softmax: p("onnx_softmax", kernels::SOFTMAX, 1).await?,
+            layer_norm: p("onnx_layer_norm", kernels::LAYER_NORM, 3).await?,
+            rotary: p("onnx_rotary", kernels::ROTARY, 3).await?,
+            neighborhood_attention: p(
+                "onnx_neighborhood_attention",
+                kernels::NEIGHBORHOOD_ATTENTION,
+                3,
+            )
+            .await?,
             instance_norm: p("onnx_instance_norm", kernels::INSTANCE_NORM, 3).await?,
             channel_affine: p("onnx_channel_affine", kernels::CHANNEL_AFFINE, 3).await?,
             prelu: p("onnx_prelu", kernels::PRELU, 2).await?,
@@ -274,6 +304,7 @@ impl Pipelines {
             depth_to_space: p("onnx_depth_to_space", kernels::DEPTH_TO_SPACE, 1).await?,
             resize: p("onnx_resize", kernels::RESIZE, 1).await?,
             maxpool: p("onnx_maxpool", kernels::MAXPOOL, 1).await?,
+            avgpool: p("onnx_avgpool", kernels::AVGPOOL, 1).await?,
             zero_upsample: p("onnx_zero_upsample", kernels::ZERO_UPSAMPLE, 1).await?,
             concat2: p("onnx_concat2", kernels::CONCAT2, 2).await?,
             slice: p("onnx_slice", kernels::SLICE, 1).await?,
@@ -318,6 +349,9 @@ pub struct OnnxModel {
     /// elementwise/activation dispatches into single-read-single-write kernels.
     fusion: super::fusion::Fusion,
     fused_pipelines: Vec<WgpuPipeline>,
+    /// Fused `Attention` ([`kernels::attention`]), one pipeline per head dim
+    /// the graph uses.
+    attention: HashMap<u32, WgpuPipeline>,
     /// Resident constant buffers (weights, biases, folded BN affine, etc.),
     /// keyed by value name (BN affine uses synthetic `name__bn_a/b`).
     consts: HashMap<String, Rc<GpuBuf>>,
@@ -381,6 +415,49 @@ fn numel(shape: &[i64]) -> u64 {
     shape.iter().product::<i64>().max(1) as u64
 }
 
+/// Head dim of an `Attention` node (ONNX's 3-D form: q, k, v
+/// `[b, t, heads * d]`), checked against what [`kernels::attention`] takes:
+/// no mask or past state, as many kv heads as q heads, `d <=`
+/// [`kernels::ATTENTION_MAX_D`], k and v the same shape.
+fn attention_head_dim(node: &Node, plan: &Plan) -> Result<u32, OnnxError> {
+    let shape = |i: usize| -> Result<Vec<i64>, OnnxError> {
+        let name = node.inputs.get(i).filter(|s| !s.is_empty());
+        let name = name.ok_or_else(|| OnnxError::Unsupported(format!("Attention input {i}")))?;
+        Ok(plan.shape_of(name)?.to_vec())
+    };
+    let (q, k, v) = (shape(0)?, shape(1)?, shape(2)?);
+    let heads = node.attr_i("q_num_heads", 0);
+    let bad = || OnnxError::Unsupported(format!("Attention q {q:?} k {k:?} v {v:?}"));
+    if node.inputs.len() > 3
+        || q.len() != 3
+        || k != v
+        || k.len() != 3
+        || q[0] != k[0]
+        || q[2] != k[2]
+        || heads <= 0
+        || node.attr_i("kv_num_heads", heads) != heads
+        || q[2] % heads != 0
+    {
+        return Err(bad());
+    }
+    let d = (q[2] / heads) as u32;
+    if d > kernels::ATTENTION_MAX_D {
+        return Err(bad());
+    }
+    Ok(d)
+}
+
+/// Workgroups for [`kernels::GEMM`]: one per 64x64 output tile, z = batch.
+pub(crate) fn gemm_workgroups(m: u32, n: u32, batch: u32) -> Result<[u32; 3], OnnxError> {
+    let wg = [n.div_ceil(64), m.div_ceil(128), batch];
+    if wg.iter().any(|&d| d > 65535) {
+        return Err(OnnxError::Unsupported(format!(
+            "gemm {m}x{n} batch {batch} exceeds the dispatch limit"
+        )));
+    }
+    Ok(wg)
+}
+
 impl OnnxModel {
     /// Parse + plan + compile + upload constants. `input_shapes` binds each
     /// graph input to its fixed runtime shape.
@@ -401,9 +478,19 @@ impl OnnxModel {
         input_shapes: &HashMap<String, Vec<i64>>,
         opts: LoadOptions,
     ) -> Result<Self, OnnxError> {
-        let i8_conv = opts.i8_conv;
         let graph =
             super::proto::parse_model(onnx_bytes).map_err(|e| OnnxError::Io(e.to_string()))?;
+        Self::load_graph(backend, graph, input_shapes, opts).await
+    }
+
+    /// As [`load_with`], from an already parsed (possibly pruned) graph.
+    pub async fn load_graph(
+        backend: Arc<WgpuBackend>,
+        graph: super::proto::Graph,
+        input_shapes: &HashMap<String, Vec<i64>>,
+        opts: LoadOptions,
+    ) -> Result<Self, OnnxError> {
+        let i8_conv = opts.i8_conv;
         let plan = super::shape::plan(&graph, input_shapes)?;
         let pipelines = Pipelines::compile(&backend, i8_conv).await?;
 
@@ -424,6 +511,19 @@ impl OnnxModel {
                 .await?;
             fused_pipelines.push(pipe);
         }
+        let mut attention = HashMap::new();
+        for node in graph.nodes.iter().filter(|n| n.op_type == "Attention") {
+            let d = attention_head_dim(node, &plan)?;
+            if let std::collections::hash_map::Entry::Vacant(e) = attention.entry(d) {
+                let lay = layout(3);
+                let wgsl = kernels::attention(d);
+                e.insert(
+                    backend
+                        .create_pipeline(&format!("onnx_attention_{d}"), &wgsl, "main", &lay)
+                        .await?,
+                );
+            }
+        }
 
         let input_names: Vec<String> = graph
             .inputs
@@ -441,6 +541,7 @@ impl OnnxModel {
             pipelines,
             fusion,
             fused_pipelines,
+            attention,
             consts: HashMap::new(),
             i8_weights: HashMap::new(),
             frees,
@@ -449,7 +550,7 @@ impl OnnxModel {
             input_names,
             output_names,
         };
-        model.upload_constants()?;
+        model.upload_constants().await?;
         if model.pipelines.conv_i8.is_some() {
             model.quantize_i8_conv_weights()?;
         }
@@ -469,7 +570,7 @@ impl OnnxModel {
     /// Upload every constant a compute node reads as a data operand, plus the
     /// folded BatchNormalization affine. Shape/param consts (Resize sizes,
     /// Expand target) are consumed at plan time and never uploaded.
-    fn upload_constants(&mut self) -> Result<(), OnnxError> {
+    async fn upload_constants(&mut self) -> Result<(), OnnxError> {
         // Collect (node_idx) of compute steps.
         let compute: Vec<usize> = self
             .plan
@@ -521,10 +622,21 @@ impl OnnxModel {
         }
 
         let names: Vec<String> = to_upload.into_iter().collect();
+        // A queued write's staging copy lives until the queue submits: a large
+        // model's weights would sit on the device twice. Submit every
+        // STAGING_FLUSH bytes so the staging is released as it goes.
+        let mut staged = 0u64;
         for name in names {
             let data = self.plan.consts[&name].to_f32().into_owned();
             let buf = self.upload_f32(&name, &data)?;
             self.consts.insert(name, buf);
+            staged += (data.len() * 4) as u64;
+            if staged >= STAGING_FLUSH {
+                self.backend
+                    .submit(self.backend.create_command_encoder())
+                    .await?;
+                staged = 0;
+            }
         }
 
         // Fold BatchNorm to per-channel affine a = gamma/sqrt(var+eps),
@@ -941,6 +1053,8 @@ impl OnnxModel {
             &self.pipelines.conv2d_tiled_small_n
         } else if m_spatial >= 65536 && cout >= 64 {
             &self.pipelines.conv2d_tiled_wide
+        } else if cout >= 128 {
+            &self.pipelines.conv2d_tiled_tall
         } else {
             &self.pipelines.conv2d_tiled
         }
@@ -1391,7 +1505,7 @@ impl OnnxModel {
                         out.binding(3),
                         uni.binding(4),
                     ],
-                    crate::ops::linear_workgroups(m * n, 64),
+                    gemm_workgroups(m, n, 1)?,
                 )?;
                 acts.insert(out_name.clone(), out);
             }
@@ -1479,7 +1593,7 @@ impl OnnxModel {
                 acts.insert(out_name.clone(), out);
             }
             "Relu" | "Sigmoid" | "Tanh" | "LeakyRelu" | "Sqrt" | "Reciprocal" | "HardSigmoid"
-            | "Clip" => {
+            | "Exp" | "Erf" | "Sin" | "Clip" => {
                 let x = self.value_buf(acts, &node.inputs[0])?;
                 // kind, alpha, beta per UNARY kernel's switch.
                 let (kind, alpha, beta) = match op {
@@ -1489,6 +1603,9 @@ impl OnnxModel {
                     "LeakyRelu" => (3, node.attr_f("alpha", 0.01), 0.0),
                     "Sqrt" => (5, 0.0, 0.0),
                     "Reciprocal" => (8, 0.0, 0.0),
+                    "Exp" => (9, 0.0, 0.0),
+                    "Erf" => (10, 0.0, 0.0),
+                    "Sin" => (11, 0.0, 0.0),
                     "HardSigmoid" => (6, node.attr_f("alpha", 0.2), node.attr_f("beta", 0.5)),
                     // Clip: min/max come from optional scalar const inputs.
                     _ => {
@@ -1671,6 +1788,42 @@ impl OnnxModel {
                 )?;
                 acts.insert(out_name.clone(), out);
             }
+            "AveragePool" => {
+                let x = self.value_buf(acts, &node.inputs[0])?;
+                let xs = in_shape(0)?.to_vec();
+                let ksh = node.attr_ints("kernel_shape").unwrap_or(&[1, 1]);
+                let strides = node.attr_ints("strides").unwrap_or(&[1, 1]);
+                let pads = node.attr_ints("pads").unwrap_or(&[0, 0, 0, 0]);
+                if node.attr_i("ceil_mode", 0) != 0 {
+                    return Err(OnnxError::Unsupported("AveragePool ceil_mode".into()));
+                }
+                let u = Uni::default()
+                    .u32(total)
+                    .u32(xs[0] as u32)
+                    .u32(xs[1] as u32)
+                    .u32(xs[2] as u32)
+                    .u32(xs[3] as u32)
+                    .u32(out_shape[2] as u32)
+                    .u32(out_shape[3] as u32)
+                    .u32(ksh[0] as u32)
+                    .u32(ksh[1] as u32)
+                    .u32(strides[0] as u32)
+                    .u32(strides[1] as u32)
+                    .u32(pads[0] as u32)
+                    .u32(pads[1] as u32)
+                    .u32(node.attr_i("count_include_pad", 0) as u32)
+                    .u32(0)
+                    .finish();
+                let uni = self.write_uniform(u, keepalive)?;
+                let out = self.alloc_out(&out_shape, keepalive)?;
+                self.backend.dispatch(
+                    encoder,
+                    &self.pipelines.avgpool,
+                    &[x.binding(0), out.binding(1), uni.binding(2)],
+                    wg,
+                )?;
+                acts.insert(out_name.clone(), out);
+            }
             "MaxPool" => {
                 let x = self.value_buf(acts, &node.inputs[0])?;
                 let xs = in_shape(0)?.to_vec();
@@ -1774,7 +1927,20 @@ impl OnnxModel {
                 let b_sh = in_shape(1)?.to_vec();
                 let k = *a_sh.last().unwrap() as u32;
                 let n = *b_sh.last().unwrap() as u32;
-                let m = (numel(&a_sh) / k.max(1) as u64) as u32;
+                // A 2-D B is shared: A's leading dims fold into M. A batched B
+                // pairs batch for batch with A (same leading dims, no broadcast).
+                let (m, batch, b_bstride) = if b_sh.len() <= 2 {
+                    ((numel(&a_sh) / k.max(1) as u64) as u32, 1, 0)
+                } else {
+                    let (ab, bb) = (&a_sh[..a_sh.len() - 2], &b_sh[..b_sh.len() - 2]);
+                    if ab != bb {
+                        return Err(OnnxError::Unsupported(format!(
+                            "MatMul batch dims {ab:?} x {bb:?}"
+                        )));
+                    }
+                    let batch = ab.iter().product::<i64>() as u32;
+                    (a_sh[a_sh.len() - 2] as u32, batch, k * n)
+                };
                 let bias = self.zero_bias(n as usize, keepalive)?;
                 let u = Uni::default()
                     .u32(m)
@@ -1782,7 +1948,7 @@ impl OnnxModel {
                     .u32(k)
                     .u32(0)
                     .u32(0)
-                    .u32(0)
+                    .u32(b_bstride)
                     .u32(0)
                     .u32(0)
                     .finish();
@@ -1798,7 +1964,193 @@ impl OnnxModel {
                         out.binding(3),
                         uni.binding(4),
                     ],
-                    crate::ops::linear_workgroups(m * n, 64),
+                    gemm_workgroups(m, n, batch)?,
+                )?;
+                acts.insert(out_name.clone(), out);
+            }
+            "Softmax" => {
+                let x = self.value_buf(acts, &node.inputs[0])?;
+                let xs = in_shape(0)?.to_vec();
+                let axis = node.attr_i("axis", -1);
+                if axis != -1 && axis != xs.len() as i64 - 1 {
+                    return Err(OnnxError::Unsupported(format!(
+                        "Softmax axis {axis} of {xs:?}"
+                    )));
+                }
+                let n = *xs.last().unwrap() as u32;
+                let rows = (numel(&xs) / n.max(1) as u64) as u32;
+                let u = Uni::default().u32(rows).u32(n).finish();
+                let uni = self.write_uniform(u, keepalive)?;
+                let out = self.alloc_out(&out_shape, keepalive)?;
+                self.backend.dispatch(
+                    encoder,
+                    &self.pipelines.softmax,
+                    &[x.binding(0), out.binding(1), uni.binding(2)],
+                    [rows.min(65535), rows.div_ceil(65535), 1],
+                )?;
+                acts.insert(out_name.clone(), out);
+            }
+            // Last axis only; optional scale / bias `[n]` (scale optional
+            // here, unlike ONNX); no Mean / InvStdDev outputs.
+            "LayerNormalization" | "RMSNormalization" => {
+                let xs = in_shape(0)?.to_vec();
+                let axis = node.attr_i("axis", -1);
+                let extra = node.outputs.iter().skip(1).any(|o| !o.is_empty());
+                if (axis != -1 && axis != xs.len() as i64 - 1) || extra {
+                    return Err(OnnxError::Unsupported(format!(
+                        "{op} axis {axis} of {xs:?}"
+                    )));
+                }
+                let n = *xs.last().unwrap() as u32;
+                let rows = (numel(&xs) / n.max(1) as u64) as u32;
+                let x = self.value_buf(acts, &node.inputs[0])?;
+                let opt = |i: usize| node.inputs.get(i).filter(|s| !s.is_empty());
+                let (scale, bias) = (opt(1), opt(2));
+                let rms = op == "RMSNormalization";
+                let flags =
+                    scale.is_some() as u32 | (bias.is_some() as u32) << 1 | (rms as u32) << 2;
+                let scale = match scale {
+                    Some(s) => self.value_buf(acts, s)?,
+                    None => x.clone(),
+                };
+                let bias = match bias {
+                    Some(b) => self.value_buf(acts, b)?,
+                    None => x.clone(),
+                };
+                let eps = node.attr_f("epsilon", 1e-5);
+                // Threads per row: the row rounded up to a power of two, 32..256.
+                let tpr = n.next_power_of_two().clamp(32, 256);
+                let u = Uni::default()
+                    .u32(rows)
+                    .u32(n)
+                    .f32(eps)
+                    .u32(flags)
+                    .u32(tpr)
+                    .finish();
+                let uni = self.write_uniform(u, keepalive)?;
+                let out = self.alloc_out(&out_shape, keepalive)?;
+                let groups = rows.div_ceil(256 / tpr);
+                self.backend.dispatch(
+                    encoder,
+                    &self.pipelines.layer_norm,
+                    &[
+                        x.binding(0),
+                        scale.binding(1),
+                        bias.binding(2),
+                        out.binding(3),
+                        uni.binding(4),
+                    ],
+                    [groups.min(65535), groups.div_ceil(65535), 1],
+                )?;
+                acts.insert(out_name.clone(), out);
+            }
+            // Executor op (not ONNX's RotaryEmbedding, whose tables are shared
+            // across heads): x `[..., d]`, cos / sin `[..., rotary_dim / 2]`
+            // over the same leading dims.
+            "Rotary" => {
+                let xs = in_shape(0)?.to_vec();
+                let cs = in_shape(1)?.to_vec();
+                let d = *xs.last().unwrap() as u32;
+                let half = node.attr_i("rotary_dim", 0) as u32 / 2;
+                let lead = &xs[..xs.len() - 1];
+                if half == 0
+                    || 2 * half > d
+                    || cs[..cs.len() - 1] != *lead
+                    || *cs.last().unwrap() != half as i64
+                    || in_shape(2)? != cs.as_slice()
+                {
+                    return Err(OnnxError::Unsupported(format!(
+                        "Rotary x {xs:?} tables {cs:?} rotary_dim {}",
+                        2 * half
+                    )));
+                }
+                let [x, c, s] = [0, 1, 2].map(|i| self.value_buf(acts, &node.inputs[i]));
+                let (x, c, s) = (x?, c?, s?);
+                let u = Uni::default().u32(total).u32(d).u32(half).finish();
+                let uni = self.write_uniform(u, keepalive)?;
+                let out = self.alloc_out(&out_shape, keepalive)?;
+                self.backend.dispatch(
+                    encoder,
+                    &self.pipelines.rotary,
+                    &[
+                        x.binding(0),
+                        c.binding(1),
+                        s.binding(2),
+                        out.binding(3),
+                        uni.binding(4),
+                    ],
+                    wg,
+                )?;
+                acts.insert(out_name.clone(), out);
+            }
+            "Attention" => {
+                let d = attention_head_dim(node, &self.plan)?;
+                let (qs, ks) = (in_shape(0)?.to_vec(), in_shape(1)?.to_vec());
+                let heads = qs[2] as u32 / d;
+                let [q, k, v] = [0, 1, 2].map(|i| self.value_buf(acts, &node.inputs[i]));
+                let (q, k, v) = (q?, k?, v?);
+                let tq = qs[1] as u32;
+                let scale = node.attr_f("scale", 1.0 / (d as f32).sqrt());
+                let u = Uni::default()
+                    .u32(tq)
+                    .u32(ks[1] as u32)
+                    .u32(heads)
+                    .f32(scale)
+                    .finish();
+                let uni = self.write_uniform(u, keepalive)?;
+                let out = self.alloc_out(&out_shape, keepalive)?;
+                self.backend.dispatch(
+                    encoder,
+                    &self.attention[&d],
+                    &[
+                        q.binding(0),
+                        k.binding(1),
+                        v.binding(2),
+                        out.binding(3),
+                        uni.binding(4),
+                    ],
+                    [tq.div_ceil(64), heads, qs[0] as u32],
+                )?;
+                acts.insert(out_name.clone(), out);
+            }
+            "NeighborhoodAttention2D" => {
+                let s = in_shape(0)?.to_vec();
+                let ks = node.attr_i("kernel_size", 7) as u32;
+                let [h, w, heads, d] = s[..] else {
+                    return Err(OnnxError::Unsupported(format!(
+                        "NeighborhoodAttention2D input {s:?}, want [h, w, heads, d]"
+                    )));
+                };
+                let (h, w, heads, d) = (h as u32, w as u32, heads as u32, d as u32);
+                if ks * ks > 64 || d > 128 || ks > h || ks > w {
+                    return Err(OnnxError::Unsupported(format!(
+                        "NeighborhoodAttention2D kernel {ks} on {s:?}"
+                    )));
+                }
+                let [q, k, v] = [0, 1, 2].map(|i| self.value_buf(acts, &node.inputs[i]));
+                let (q, k, v) = (q?, k?, v?);
+                let rows = h * w * heads;
+                let u = Uni::default()
+                    .u32(h)
+                    .u32(w)
+                    .u32(heads)
+                    .u32(d)
+                    .u32(ks)
+                    .u32(rows)
+                    .finish();
+                let uni = self.write_uniform(u, keepalive)?;
+                let out = self.alloc_out(&out_shape, keepalive)?;
+                self.backend.dispatch(
+                    encoder,
+                    &self.pipelines.neighborhood_attention,
+                    &[
+                        q.binding(0),
+                        k.binding(1),
+                        v.binding(2),
+                        out.binding(3),
+                        uni.binding(4),
+                    ],
+                    [rows.min(65535), rows.div_ceil(65535), 1],
                 )?;
                 acts.insert(out_name.clone(), out);
             }
@@ -1991,11 +2343,12 @@ impl OnnxModel {
                 )?;
                 acts.insert(out_name.clone(), out);
             }
-            "ReduceSum" | "ReduceMean" | "ReduceL2" => {
+            "ReduceSum" | "ReduceMean" | "ReduceL2" | "ReduceMax" => {
                 let mode: u32 = match op {
                     "ReduceSum" => 0,
                     "ReduceMean" => 1,
-                    _ => 2,
+                    "ReduceL2" => 2,
+                    _ => 3,
                 };
                 let x = self.value_buf(acts, &node.inputs[0])?;
                 let xs = in_shape(0)?.to_vec();
@@ -2285,7 +2638,7 @@ fn data_operands<'a>(op: &str, inputs: &'a [String]) -> Vec<&'a str> {
         // axes/steps, Split sizes, ReduceSum axes, Clip min/max are const params
         // read at plan/dispatch time, never uploaded as buffers.)
         "Resize" | "Expand" | "Slice" | "Split" | "ReduceSum" | "ReduceMean" | "ReduceL2"
-        | "Clip" | "Pad" | "Tile" | "Gather" => take(1),
+        | "ReduceMax" | "Clip" | "Pad" | "Tile" | "Gather" => take(1),
         // Shape-only input (consumed at plan time); no data operand to upload.
         "ConstantOfShape" => take(0),
         // All inputs are data operands.

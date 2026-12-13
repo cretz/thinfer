@@ -1367,6 +1367,7 @@ fn block_forward_accel<'wsp>(
         lora_tail(lt, qkv, n, 3 * inner)?;
         ran(
             scope.accel_elementwise(&ElementwiseOp::QkNormRope {
+                norm: true,
                 headwise: false,
                 q_only: false,
                 qkv: addr(qkv),
@@ -1461,6 +1462,7 @@ fn block_forward_accel<'wsp>(
                     )?;
                     ran(
                         scope.accel_elementwise(&ElementwiseOp::QkNormRope {
+                            norm: true,
                             headwise: false,
                             q_only: true,
                             qkv: addr(qp),
@@ -2184,6 +2186,7 @@ fn block_forward_generic_accel<'wsp>(
         site_mm(&qkv_site, &qkv_ops, h1, qkv, n)?;
         ran(
             scope.accel_elementwise(&ElementwiseOp::QkNormRope {
+                norm: true,
                 headwise: false,
                 q_only: false,
                 qkv: addr(qkv),

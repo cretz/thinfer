@@ -47,7 +47,7 @@ impl Image {
     }
 
     /// Bilinear sample with border-replicate, returning `[r, g, b]`.
-    fn sample(&self, fx: f32, fy: f32) -> [f32; 3] {
+    pub fn sample(&self, fx: f32, fy: f32) -> [f32; 3] {
         let sx = fx.clamp(0.0, (self.w - 1) as f32);
         let sy = fy.clamp(0.0, (self.h - 1) as f32);
         let x0 = sx.floor() as usize;

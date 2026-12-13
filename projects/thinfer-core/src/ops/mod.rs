@@ -101,7 +101,7 @@ pub use dequant::{DequantBufs, DequantScheme, dispatch_dequant};
 pub(crate) use dupup3d::dispatch_dupup3d;
 pub use dupup3d::{DupUp3dBufs, DupUp3dF32, DupUp3dOp};
 pub use gated_head_mul::GatedHeadMulF32;
-pub use gelu::GeluF32;
+pub use gelu::{GeluErfF32, GeluF32};
 pub use gelu_mul::GeluMulF32;
 pub(crate) use group_norm::dispatch_group_norm;
 pub use group_norm::{GroupNormBufs, GroupNormF32, GroupNormOp};

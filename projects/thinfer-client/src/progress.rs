@@ -26,4 +26,6 @@ pub enum Stage {
     /// Audio generated so far (milliseconds; speech has no known length
     /// until it ends).
     Audio { ms: u32 },
+    /// Character: building the body, textures and the glTF asset.
+    Bake,
 }

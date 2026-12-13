@@ -128,8 +128,19 @@ pub fn tok_env(
     n_vocab: Option<usize>,
     stop: &[u32],
 ) -> Result<TokEnv, String> {
-    let mut bt = ByteTokenizer::from_file(tokenizer_json)
+    let bt = ByteTokenizer::from_file(tokenizer_json)
         .map_err(|e| format!("constraint tokenizer: {e}"))?;
+    byte_env(bt, n_vocab, stop)
+}
+
+/// [`tok_env`] from the `tokenizer.json` bytes.
+pub fn tok_env_bytes(json: &[u8], n_vocab: Option<usize>, stop: &[u32]) -> Result<TokEnv, String> {
+    let bt =
+        ByteTokenizer::from_json_bytes(json).map_err(|e| format!("constraint tokenizer: {e}"))?;
+    byte_env(bt, n_vocab, stop)
+}
+
+fn byte_env(mut bt: ByteTokenizer, n_vocab: Option<usize>, stop: &[u32]) -> Result<TokEnv, String> {
     if !stop.is_empty() {
         bt.set_eos_tokens(stop);
     }

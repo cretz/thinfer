@@ -573,6 +573,9 @@ pub struct AttnUniform {
 }
 
 pub const ATTN_GATE: u32 = 1;
+/// Every row attends to every key of the forward (`pos0 + rows - 1` is the
+/// last), not just keys `<= qpos`: a bidirectional encoder. Ignores `window`.
+pub const ATTN_FULL: u32 = 2;
 
 /// `q f32, kcache u32, vcache u32, gate f32, out f32 rw, uniform`. One
 /// workgroup per (row, head); dispatch `[heads, rows, 1]`.
@@ -640,15 +643,17 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let qpos = u.pos0 + t;
     var k0 = 0u;
     if (u.window > 0u && qpos + 1u > u.window) {{ k0 = qpos + 1u - u.window; }}
+    var last = qpos;
+    if ((u.flags & 2u) != 0u) {{ k0 = 0u; last = u.pos0 + u.rows - 1u; }}
     let kw = u.kv_heads * d;
     var m = -3.0e38;
     var lsum = 0.0;
     var acc: array<f32, DPT>;
     for (var i = 0u; i < DPT; i = i + 1u) {{ acc[i] = 0.0; }}
-    for (var kb = k0; kb <= qpos; kb = kb + 256u) {{
+    for (var kb = k0; kb <= last; kb = kb + 256u) {{
         let key = kb + lid;
         var s = -3.0e38;
-        if (key <= qpos) {{
+        if (key <= last) {{
             let kbase = slot(key) * kw + kvh * d;
             var dotv = 0.0;
             for (var i = 0u; i < d; i = i + 2u) {{
@@ -660,13 +665,13 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         let bm = reduce_max(s, lid);
         let nm = max(m, bm);
         var p = 0.0;
-        if (key <= qpos) {{ p = exp(s - nm); }}
+        if (key <= last) {{ p = exp(s - nm); }}
         pr[lid] = p;
         let bs = reduce_sum(p, lid);
         let corr = exp(m - nm);
         lsum = lsum * corr + bs;
         m = nm;
-        let nk = min(256u, qpos + 1u - kb);
+        let nk = min(256u, last + 1u - kb);
         for (var i = 0u; i < DPT; i = i + 1u) {{
             let dd = lid + i * 256u;
             var a = acc[i] * corr;

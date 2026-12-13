@@ -1,0 +1,104 @@
+[
+ {
+  "kind": "caption",
+  "input": "A warm acoustic pop song with intimate female vocals.",
+  "output": "A warm acoustic pop song with intimate female vocals."
+ },
+ {
+  "kind": "caption",
+  "input": "# Heading\n## Sub heading\n   ### Indented heading\n####### seven hashes\n#nospace",
+  "output": "Heading\nSub heading\nIndented heading\n####### seven hashes\n#nospace"
+ },
+ {
+  "kind": "caption",
+  "input": "- bullet one\n* bullet two\n+ bullet three\n  - nested\n-nospace\n*  star spaced",
+  "output": "bullet one\nbullet two\nbullet three\nnested\n-nospace\nstar spaced"
+ },
+ {
+  "kind": "caption",
+  "input": "**bold** and *italic* and ***both*** and **unclosed\n*a*b* and ** ** and *multi\nline*",
+  "output": "bold and italic and both and **unclosed\nab and   and multi\nline*"
+ },
+ {
+  "kind": "caption",
+  "input": "Line\n\n\n\nAfter blanks\n---\n***\n___\n - - -\n----- \n\n  ---  \nend",
+  "output": "Line\nAfter blanks\n- -\nend"
+ },
+ {
+  "kind": "caption",
+  "input": "<|bpm 92|> <|key E minor|> <|single|> <| spaced  inner |> <||> <|broken|x> a<b|c>",
+  "output": "bpm is 92 key is E minor single spaced is inner  <|broken|x> a<b|c>"
+ },
+ {
+  "kind": "caption",
+  "input": "• dot bullet\n    four spaces    in   text\ttab\r\nCRLF line\rCR line\u000bvt\fff ls psnel",
+  "output": "dot bullet\nfour spacesin   text\ttab\nCRLF line\nCR line\nvt\nff\nls\nps\nnel"
+ },
+ {
+  "kind": "caption",
+  "input": "Trailing spaces   \nmixed nbsp　ideographic \u001cfs\u001dgs\u001ers\u001fus",
+  "output": "Trailing spaces\nmixed nbsp　ideographic\nfs\ngs\nrs\u001fus"
+ },
+ {
+  "kind": "caption",
+  "input": "",
+  "output": ""
+ },
+ {
+  "kind": "caption",
+  "input": "\n\n\nonly newlines\n\n",
+  "output": "\nonly newlines\n"
+ },
+ {
+  "kind": "caption",
+  "input": "Genre: blues. **Vocals:** gravelly *baritone*\n\n### Arrangement\n- guitar\n- organ\n\n---\nend.",
+  "output": "Genre: blues. Vocals: gravelly baritone\nArrangement\nguitar\norgan\nend."
+ },
+ {
+  "kind": "lyrics",
+  "input": "[Verse]\nMorning light\n[Chorus]\nSoftly the world",
+  "output": "[start]\n[verse]\nMorning light\n[chorus]\nSoftly the world"
+ },
+ {
+  "kind": "lyrics",
+  "input": "[verse] text on the tag line is dropped\nplain line [Inline] tag\n  [Intro][Verse 1]  \n\t[Bridge]\tx",
+  "output": "[start]\n[verse]\nplain line\n[inline]\ntag\n[intro][verse 1]\n[bridge]"
+ },
+ {
+  "kind": "lyrics",
+  "input": "line one ^ line two ^ three\nA ] B [ C\n[]empty brackets\n[unclosed tag\n[ÄÖÜ CAPS]\n[MiXeD CaSe] end",
+  "output": "[start]\nline one\nline two\nthree\nA ]\nB\n[ c\n[]empty brackets\n[unclosed tag\n[äöü caps]\n[mixed case]"
+ },
+ {
+  "kind": "lyrics",
+  "input": "",
+  "output": "[start]\n"
+ },
+ {
+  "kind": "lyrics",
+  "input": "no tags at all\n\n\nwith blank lines\n",
+  "output": "[start]\nno tags at all\n\n\nwith blank lines\n"
+ },
+ {
+  "kind": "lyrics",
+  "input": "[Instrumental]",
+  "output": "[start]\n[instrumental]"
+ },
+ {
+  "kind": "lyrics",
+  "input": "  [a]  [b] [c]\n[x] [y] text\n]stray] [ok]",
+  "output": "[start]\n[a]\n\n[b]\n[c]\n[x]\n[y]\n]stray]\n[ok]"
+ },
+ {
+  "kind": "prompt",
+  "input": "A warm acoustic pop song with intimate female vocals.",
+  "lyrics": "[Verse]\nMorning light\n[Chorus]\nSoftly the world",
+  "output": "<|im_start|><|caption_start|>A warm acoustic pop song with intimate female vocals.<|caption_end|><|lyrics_start|>[start]\n[verse]\nMorning light\n[chorus]\nSoftly the world<|lyrics_end|><|im_end|><|audio_start|>"
+ },
+ {
+  "kind": "prompt",
+  "input": "Genre: blues. **Vocals:** gravelly *baritone*\n\n### Arrangement\n- guitar\n- organ\n\n---\nend.",
+  "lyrics": "[verse] text on the tag line is dropped\nplain line [Inline] tag\n  [Intro][Verse 1]  \n\t[Bridge]\tx",
+  "output": "<|im_start|><|caption_start|>Genre: blues. Vocals: gravelly baritone\nArrangement\nguitar\norgan\nend.<|caption_end|><|lyrics_start|>[start]\n[verse]\nplain line\n[inline]\ntag\n[intro][verse 1]\n[bridge]<|lyrics_end|><|im_end|><|audio_start|>"
+ }
+]

@@ -1,4 +1,4 @@
-//! Static web UI. By default the three assets are compiled into the binary
+//! Static web UI. By default the assets are compiled into the binary
 //! (self-contained deploy); set `web_dir` in the config to serve them from a
 //! directory instead (edit-reload dev loop, no rebuild). These routes are mounted
 //! outside the auth layer so the page can always load and prompt for a token.
@@ -14,6 +14,44 @@ use tower_http::services::ServeDir;
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const STYLE_CSS: &str = include_str!("../web/style.css");
 const APP_JS: &str = include_str!("../web/app.js");
+const VIEWER_JS: &str = include_str!("../web/viewer.js");
+
+/// Vendored three.js and the path tracer with its BVH (see
+/// `web/vendor/README.md`): versioned paths, so they are served immutable.
+const THREE: [(&str, &str); 8] = [
+    (
+        "/vendor/three-r170/three.module.min.js",
+        include_str!("../web/vendor/three-r170/three.module.min.js"),
+    ),
+    (
+        "/vendor/three-r170/GLTFLoader.js",
+        include_str!("../web/vendor/three-r170/GLTFLoader.js"),
+    ),
+    (
+        "/vendor/three-r170/OrbitControls.js",
+        include_str!("../web/vendor/three-r170/OrbitControls.js"),
+    ),
+    (
+        "/vendor/three-r170/RoomEnvironment.js",
+        include_str!("../web/vendor/three-r170/RoomEnvironment.js"),
+    ),
+    (
+        "/vendor/three-r170/BufferGeometryUtils.js",
+        include_str!("../web/vendor/three-r170/BufferGeometryUtils.js"),
+    ),
+    (
+        "/vendor/three-r170/Pass.js",
+        include_str!("../web/vendor/three-r170/Pass.js"),
+    ),
+    (
+        "/vendor/three-mesh-bvh-0.8.3/three-mesh-bvh.module.js",
+        include_str!("../web/vendor/three-mesh-bvh-0.8.3/three-mesh-bvh.module.js"),
+    ),
+    (
+        "/vendor/three-gpu-pathtracer-0.0.23/three-gpu-pathtracer.module.js",
+        include_str!("../web/vendor/three-gpu-pathtracer-0.0.23/three-gpu-pathtracer.module.js"),
+    ),
+];
 
 /// The UI router. With `web_dir`, files are served live from disk; otherwise the
 /// compiled-in assets are served.
@@ -29,19 +67,27 @@ pub fn router(web_dir: Option<&Path>) -> Router {
                 get(|| asset("text/html; charset=utf-8", INDEX_HTML)),
             )
             .route("/style.css", get(|| asset("text/css", STYLE_CSS)))
-            .route("/app.js", get(|| asset("text/javascript", APP_JS))),
+            .route("/app.js", get(|| asset("text/javascript", APP_JS)))
+            .route("/viewer.js", get(|| asset("text/javascript", VIEWER_JS))),
+    };
+    let ui = match web_dir {
+        Some(_) => ui,
+        None => THREE.iter().fold(ui, |ui, &(path, body)| {
+            ui.route(path, get(move || vendored(body)))
+        }),
     };
     ui.route("/favicon.ico", icon)
 }
 
-/// Content-Security-Policy for every response. The UI is one same-origin
-/// module script and stylesheet with no inline code; results and input
+/// Content-Security-Policy for every response. The UI is same-origin module
+/// scripts and a stylesheet with no inline code; results and input
 /// thumbnails display from `blob:` URLs the page decrypts into; every request
-/// (API, `EventSource`) is same-origin. Nothing else may load, connect, frame
+/// (API, `EventSource`) is same-origin, plus `fetch` of those `blob:` URLs
+/// (the GLB loader reads a character's embedded textures that way). Nothing else may load, connect, frame
 /// the page or be framed: injected markup cannot run script or ship plaintext
 /// (prompts, decrypted results) anywhere.
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
-    img-src 'self' blob:; media-src 'self' blob:; connect-src 'self'; \
+    img-src 'self' blob:; media-src 'self' blob:; connect-src 'self' blob:; \
     form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 /// Security headers on every response (UI and API), applied as the outermost
@@ -75,6 +121,17 @@ async fn asset(content_type: &'static str, body: &'static str) -> impl IntoRespo
         [
             (header::CONTENT_TYPE, content_type),
             (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+}
+
+/// A vendored library file: its path carries the version, so cache it for good.
+async fn vendored(body: &'static str) -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript"),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
         ],
         body,
     )

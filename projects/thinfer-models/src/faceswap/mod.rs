@@ -78,7 +78,7 @@ impl SwapperKind {
 /// the crop size). From `pipeline.ts`. Kept at the upstream digit count
 /// (faithful to FaceFusion) even though it exceeds f32 precision.
 #[allow(clippy::excessive_precision)]
-const TEMPLATE_ARCFACE_112_V2: [[f32; 2]; 5] = [
+pub(crate) const TEMPLATE_ARCFACE_112_V2: [[f32; 2]; 5] = [
     [0.34191607, 0.46157411],
     [0.65653393, 0.45983393],
     [0.500225, 0.64050536],
@@ -471,7 +471,7 @@ impl FaceSwapper {
 }
 
 /// Affine (landmarks -> template*size) and the warped crop.
-fn warp_to_template(
+pub(crate) fn warp_to_template(
     img: &Image,
     landmarks5: &[[f32; 2]; 5],
     template: &[[f32; 2]; 5],
@@ -487,7 +487,7 @@ fn warp_to_template(
 }
 
 /// HWC RGB `[0,255]` -> NCHW f32 with per-channel `a*p + b`; `bgr` swaps R/B.
-fn to_nchw(img: &Image, bgr: bool, a: f32, b: f32) -> Vec<f32> {
+pub(crate) fn to_nchw(img: &Image, bgr: bool, a: f32, b: f32) -> Vec<f32> {
     let hw = img.w * img.h;
     let mut out = vec![0.0f32; 3 * hw];
     for i in 0..hw {

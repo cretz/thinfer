@@ -75,6 +75,11 @@ pub struct GenerateText {
     /// Seconds one tool command may run.
     #[arg(long, default_value_t = 120, requires = "tools")]
     pub tool_timeout: u64,
+    /// Make a decision instead of a reply: the model picks one of these
+    /// options (repeat the flag, 2 to 26) for the prompt, in one prefill.
+    /// Prints `{choice, probs, mass}` as JSON (`mass` low = unreliable).
+    #[arg(long, conflicts_with_all = ["think", "tools", "schema", "grammar"])]
+    pub decision: Vec<String>,
     /// Also write the (final) reply to this file.
     #[arg(long)]
     pub output: Option<PathBuf>,
@@ -354,6 +359,7 @@ fn request(
         session,
         tools: defs.to_vec(),
         tool_choice: choice.clone(),
+        decision: args.decision.clone(),
     }
 }
 
@@ -393,6 +399,7 @@ async fn run_once(
                 session: from,
                 tools: defs.to_vec(),
                 tool_choice: (!defs.is_empty()).then(|| choice.clone()),
+                decision: args.decision.clone(),
             });
             let output = args.output.clone().unwrap_or_default();
             let (summary, node) = executor.run_in_session(&spec, &output, sink).await?;

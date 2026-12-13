@@ -117,19 +117,29 @@ pub enum JobSpec {
     Image(ImageSpec),
     Text(TextSpec),
     Audio(AudioSpec),
+    Music(MusicSpec),
     Video(VideoSpec),
     FaceSwap(FaceSwapSpec),
+    Character(CharacterSpec),
 }
 
 impl JobSpec {
     /// The `POST /uploads` ids this spec references (sent in the clear beside
     /// the sealed spec; see [`SealedJob::uploads`]).
     pub fn upload_ids(&self) -> Vec<String> {
-        let id = match self {
-            JobSpec::Image(_) | JobSpec::Text(_) | JobSpec::Audio(_) | JobSpec::Video(_) => None,
-            JobSpec::FaceSwap(s) => s.input_video_upload.as_ref(),
+        let ids = match self {
+            JobSpec::Image(_)
+            | JobSpec::Text(_)
+            | JobSpec::Audio(_)
+            | JobSpec::Video(_)
+            | JobSpec::Character(_) => vec![],
+            JobSpec::Music(s) => vec![
+                s.reference_audio_upload.as_ref(),
+                s.source_audio_upload.as_ref(),
+            ],
+            JobSpec::FaceSwap(s) => vec![s.input_video_upload.as_ref()],
         };
-        id.into_iter().cloned().collect()
+        ids.into_iter().flatten().cloned().collect()
     }
 
     /// Per-request opt-out of the cooperative-matrix (tensor-core) path. `None`
@@ -139,7 +149,9 @@ impl JobSpec {
     pub fn disable_coopmat(&self) -> Option<bool> {
         match self {
             JobSpec::Image(s) => s.disable_coopmat,
-            JobSpec::Text(_) | JobSpec::Audio(_) => None,
+            JobSpec::Text(_) | JobSpec::Audio(_) | JobSpec::Music(_) | JobSpec::Character(_) => {
+                None
+            }
             JobSpec::Video(s) => s.disable_coopmat,
             JobSpec::FaceSwap(s) => s.disable_coopmat,
         }
@@ -196,6 +208,231 @@ pub struct AudioSpec {
     /// Sound: classifier-free guidance (default 4).
     #[serde(default)]
     pub guidance: Option<f32>,
+}
+
+/// A song: `lyrics` sung to the style `description` describes (genre, mood,
+/// tempo, key, vocals, instruments, arrangement). Lyrics may carry section tags
+/// on their own lines (`[verse]`, `[chorus]`, `[bridge]`, `[instrumental]`).
+/// No `Debug`: the description and lyrics are never logged.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct MusicSpec {
+    pub model: Option<crate::model::MusicModelId>,
+    /// The music: style, mood, tempo, key, vocals, instruments, arrangement.
+    pub description: String,
+    /// What is sung, with optional section tags on their own lines. Empty
+    /// when `lyrics_prompt` asks for them to be written.
+    #[serde(default)]
+    pub lyrics: String,
+    /// Instead of `lyrics`: what the song should say ("comical, my daughter
+    /// is bad at 4th-grade math, three verses and a chorus"). A text model
+    /// writes tagged lyrics from it and the description; they stream back as
+    /// text before the song is made.
+    #[serde(default)]
+    pub lyrics_prompt: Option<String>,
+    /// The text model that writes them (default: the default text model).
+    #[serde(default)]
+    pub lyrics_model: Option<crate::model::TextModelId>,
+    /// The song's file (default WAV, lossless).
+    #[serde(default)]
+    pub format: Option<crate::model::SongFormat>,
+    /// The longest the song may run (default 60; the model may end sooner).
+    #[serde(default)]
+    pub seconds: Option<f32>,
+    pub seed: Option<u64>,
+    /// Flow-matching steps (default per model: MiniMax 30 per window,
+    /// ACE-Step 8).
+    #[serde(default)]
+    pub steps: Option<u32>,
+    /// Flow-matching guidance (MiniMax only; default 1.7).
+    #[serde(default)]
+    pub guidance: Option<f32>,
+    /// A recording (base64 WAV, FLAC, MP3, OGG or M4A) whose sound the song
+    /// takes after: timbre, mix and performance, not its notes (ACE-Step
+    /// only). Job data, wiped after use.
+    #[serde(default)]
+    pub reference_audio: Option<String>,
+    /// The same as an id from `POST /uploads` (sealed under the job key;
+    /// any size). Wins over `reference_audio`.
+    #[serde(default)]
+    pub reference_audio_upload: Option<String>,
+    /// ACE-Step: the planning LM writes the song's plan (metadata, a fuller
+    /// caption, 5 Hz audio codes) before the DiT runs (default on; off is
+    /// faster).
+    #[serde(default)]
+    pub plan: Option<bool>,
+    /// ACE-Step with a plan: the DiT keeps the description as written
+    /// instead of the planner's rewrite (the plan's metadata and codes still
+    /// apply). Default off, as the reference.
+    #[serde(default)]
+    pub keep_caption: Option<bool>,
+    /// ACE-Step: a song (wav, flac, mp3, m4a, ogg; base64) to cover or
+    /// repaint. Alone: a cover (its melody and structure, restyled by the
+    /// description and lyrics; the song's length is the source's). With
+    /// `repaint_start` / `repaint_end`: only that span is regenerated. Job
+    /// data, wiped after use.
+    #[serde(default)]
+    pub source_audio: Option<String>,
+    /// The same as an id from `POST /uploads`. Wins over `source_audio`.
+    #[serde(default)]
+    pub source_audio_upload: Option<String>,
+    /// Repaint from this second of the source (default 0).
+    #[serde(default)]
+    pub repaint_start: Option<f32>,
+    /// Repaint up to this second (default the source's end); past the end
+    /// extends the song.
+    #[serde(default)]
+    pub repaint_end: Option<f32>,
+}
+
+/// Seconds as one number (for every item) or one per item.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(untagged)]
+pub enum Seconds {
+    One(f32),
+    Each(Vec<f32>),
+}
+
+impl Seconds {
+    pub fn into_vec(self) -> Vec<f32> {
+        match self {
+            Self::One(s) => vec![s],
+            Self::Each(v) => v,
+        }
+    }
+}
+
+/// Motion: where the hips pass over the ground at a time of the clip. The
+/// clip starts at the origin facing +Z (x to the character's left);
+/// meters.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct Waypoint {
+    pub seconds: f32,
+    pub x: f32,
+    pub z: f32,
+}
+
+/// A file a character job writes instead of the character GLB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum CharacterExport {
+    /// One motion clip of `character` (`clipName`, default the last) as BVH
+    /// on the SOMA skeleton (Kimodo's export). No generation, no GPU.
+    Bvh,
+}
+
+/// A 3D character part (`GET /models`, kind `character`). The result is
+/// always the whole character as a GLB; send it back as `character` to
+/// build on it (add an outfit, a motion, reshape the body). No `Debug`:
+/// prompts and photos are never logged.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CharacterSpec {
+    /// A model id; without it, `part`'s default model.
+    pub model: Option<crate::model::CharacterModelId>,
+    /// `body` (default), `outfit` or `motion`.
+    #[serde(default)]
+    pub part: Option<crate::model::CharacterPart>,
+    /// The body, clothing or motion, in words.
+    #[serde(default)]
+    pub prompt: String,
+    /// Base64 character GLB (a previous result) to build on.
+    #[serde(default)]
+    pub character: Option<String>,
+    /// Base64 reference photos of the person (body part).
+    #[serde(default)]
+    pub ref_images: Option<Vec<String>>,
+    /// Body part with photos: views of the face the image-edit model makes
+    /// from the first photo before the likeness fit: 0 = the photos only,
+    /// 2 = both three-quarter views, 3 = also an evenly lit front (default).
+    #[serde(default)]
+    pub face_views: Option<u32>,
+    /// Body part with photos: the face's 3D shape from a face
+    /// reconstruction network (MICA) instead of from the landmarks alone
+    /// (default true).
+    #[serde(default)]
+    pub face_shape: Option<bool>,
+    /// Body part with photos: the multi-view head model draws the head from
+    /// the sides and profiles from the first photo, taken as more photos
+    /// (the hair's volume and outline, the profile; default true).
+    #[serde(default)]
+    pub head_views: Option<bool>,
+    /// Body part with photos: the face refined per vertex against the
+    /// photos' dense correspondences, past what the shape model reaches
+    /// (opt-in while it is measured; default false).
+    #[serde(default)]
+    pub face_refine: Option<bool>,
+    /// Body part: base64 groom (a strand model's strands and the head they
+    /// were grown on, `.safetensors`) cut into the hair in place of the
+    /// procedural hair.
+    #[serde(default)]
+    pub hair_strands: Option<String>,
+    /// Body part with photos: the model the hair's strands come from:
+    /// `safe-hair` (default), `procedural` or `difflocks`.
+    #[serde(default)]
+    pub hair_model: Option<String>,
+    /// Body part without photos, on a character with no face yet: the image
+    /// model paints a portrait from the description first and the face is
+    /// built from it like from a photo (default true).
+    #[serde(default)]
+    pub portrait: Option<bool>,
+    /// Explicit body controls by name (`gender`, `age`, `muscle`, `weight`,
+    /// `height`, `proportions`, ... in 0..1; local changes in -1..1).
+    #[serde(default)]
+    pub controls: Option<std::collections::BTreeMap<String, f64>>,
+    /// Outfit: replace the current clothing instead of adding to it.
+    #[serde(default)]
+    pub replace: Option<bool>,
+    /// Motion: seconds per sentence (Kimodo: each sentence is a segment),
+    /// one number for every sentence or one each (default 5, each 0.5..=10,
+    /// 60 in all).
+    #[serde(default)]
+    pub seconds: Option<Seconds>,
+    /// Motion: denoising steps (default 100).
+    #[serde(default)]
+    pub steps: Option<u32>,
+    /// Motion: text guidance (default 2).
+    #[serde(default)]
+    pub guidance: Option<f32>,
+    /// Motion: points the hips must pass over (a path).
+    #[serde(default)]
+    pub waypoints: Option<Vec<Waypoint>>,
+    /// Motion: the clip's name (default `motion N`). With `export`: the clip
+    /// to export (default the last).
+    #[serde(default)]
+    pub clip_name: Option<String>,
+    pub seed: Option<u64>,
+    /// Write this file from `character` instead of making a part.
+    #[serde(default)]
+    pub export: Option<CharacterExport>,
+    /// Asset part: vault assets (`mh-asset` entries) to add to the body.
+    #[serde(default)]
+    pub assets: Option<Vec<AssetSpec>>,
+    /// Asset part: assets to take off (by name or vault id).
+    #[serde(default)]
+    pub remove_assets: Option<Vec<String>>,
+    /// Vault password: required whenever the character uses vault assets
+    /// (every part re-fits them). Transient: decrypts this request's assets
+    /// only, never stored or logged.
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
+/// One vault asset in a character request: the entry id and, for an entry
+/// holding several assets (a pack), which one (its path in the pack).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AssetSpec {
+    pub id: String,
+    #[serde(default)]
+    pub item: Option<String>,
 }
 
 /// One chat turn of a [`TextSpec`]. No `Debug`: content is never logged.
@@ -304,6 +541,28 @@ pub struct TextSpec {
     /// Default `auto`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<crate::tools::ToolChoice>,
+    /// A decision instead of a reply: the model picks one of these options
+    /// (2 to 26) for the last user turn, in one prefill with no generation.
+    /// The reply is a [`Decision`] as JSON. A session is resumed but gets no
+    /// new node; not with `think`, `tools` or `format`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decision: Vec<String>,
+}
+
+/// A decision request's reply (`TextSpec.decision`), the job's text output
+/// as JSON.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Decision {
+    /// Index of the most likely option.
+    pub choice: usize,
+    /// Each option's probability, in request order (sums to 1).
+    pub probs: Vec<f32>,
+    /// How much of the model's next-token probability fell on the option
+    /// labels at all: low means the model wanted to answer otherwise, so the
+    /// decision is unreliable.
+    pub mass: f32,
 }
 
 impl TextSpec {
@@ -540,6 +799,12 @@ pub struct VideoSpec {
     /// MiniMax-H3 / FastH3: RelayVSR super-resolution of the finished video,
     /// `2x` or `4x`. Absent = native resolution.
     pub super_res: Option<SuperRes>,
+    /// MiniMax-H3 / FastH3: also return the video's last frame losslessly, a
+    /// PNG at the generation resolution (before any `superRes`), sealed in
+    /// `JobResult.lastFrame`. For chaining clips: the next job's `inputImage`
+    /// without a lossy decode of the MP4. Defaults to `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_frame: Option<bool>,
     /// LTX joint-AV: opt in to a finer denoise schedule for better audio
     /// (subdivides the coarse distilled sigma jumps into more Euler substeps).
     /// Honored on every LTX path: the single-stage schedule (ltx2-rapid always,
@@ -687,6 +952,10 @@ pub struct FaceSwapSpec {
 pub struct Capabilities {
     /// GPU supports the coopmat (tensor-core) matmul path.
     pub coopmat: bool,
+    /// The native accelerator (CUDA) is present: the MiniMax-H3 family's
+    /// longer row limits (`VideoInfo::max_rows`) apply.
+    #[serde(default)]
+    pub accelerator: bool,
 }
 
 /// The `POST /jobs` response.
@@ -754,6 +1023,7 @@ pub enum ProgressStage {
     Audio {
         ms: u32,
     },
+    Bake,
 }
 
 impl From<Stage> for ProgressStage {
@@ -776,6 +1046,7 @@ impl From<Stage> for ProgressStage {
             Stage::VaeDecode => ProgressStage::VaeDecode,
             Stage::FrameSwapped { done, total } => ProgressStage::FrameSwapped { done, total },
             Stage::Audio { ms } => ProgressStage::Audio { ms },
+            Stage::Bake => ProgressStage::Bake,
         }
     }
 }
@@ -800,6 +1071,7 @@ impl From<ProgressStage> for Stage {
             ProgressStage::VaeDecode => Stage::VaeDecode,
             ProgressStage::FrameSwapped { done, total } => Stage::FrameSwapped { done, total },
             ProgressStage::Audio { ms } => Stage::Audio { ms },
+            ProgressStage::Bake => Stage::Bake,
         }
     }
 }
@@ -822,6 +1094,10 @@ pub struct JobResult {
     /// Audio jobs: the clip's length and rate (the WAV is the artifact).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioResult>,
+    /// With `VideoSpec.lastFrame`: the last frame as a PNG, sealed under the
+    /// job key (`crate::jobkey` blob, base64).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_frame: Option<String>,
 }
 
 /// A finished audio clip.
@@ -1005,6 +1281,44 @@ pub struct ModelInfo {
     /// Audio models.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioInfo>,
+    /// 3D character models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character: Option<CharacterInfo>,
+    /// Music models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub music: Option<MusicInfo>,
+}
+
+/// What a music model makes besides its inputs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct MusicInfo {
+    /// Output sample rate (Hz); the artifact is a stereo 16-bit WAV.
+    pub sample_rate: u32,
+    /// Longest song (seconds; the model may end sooner).
+    pub max_seconds: f32,
+    /// How to use it well (description, lyrics tags).
+    pub notes: String,
+}
+
+/// What a character model makes and takes besides its inputs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CharacterInfo {
+    pub part: crate::model::CharacterPart,
+    /// Motion: longest sentence (seconds; each sentence is a segment).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seconds: Option<f32>,
+    /// Motion: longest clip (seconds, all sentences).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_seconds: Option<f32>,
+    /// Body: the named controls `controls` takes, each `[name, min, max]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controls: Vec<(String, f32, f32)>,
+    /// How to use it well.
+    pub notes: String,
 }
 
 /// What an audio model takes and makes besides its media inputs.
@@ -1044,6 +1358,8 @@ pub enum ModelKind {
     Audio,
     Video,
     FaceSwap,
+    Character,
+    Music,
 }
 
 /// One kind of image input a model takes.
@@ -1079,6 +1395,8 @@ pub enum Media {
     Image,
     Video,
     Audio,
+    /// A 3D asset: a GLB (glTF 2.0 binary).
+    Model,
 }
 
 /// What a model does with an input.
@@ -1097,10 +1415,13 @@ pub enum InputUse {
     Reference,
     /// The face to swap in.
     Face,
-    /// The video a face swap edits.
+    /// The media a job edits: a face swap's video, the song a cover or
+    /// repaint works from.
     Target,
     /// The voice speech is spoken in.
     Voice,
+    /// The character a part builds on (a previous character GLB).
+    Character,
 }
 
 /// What decides the output size, and the sizes allowed.
@@ -1139,4 +1460,9 @@ pub struct VideoInfo {
     /// Several prompts render as chained clips (each starts on the previous
     /// one's last frame).
     pub chained_clips: bool,
+    /// MiniMax-H3 / FastH3: the most packed rows one clip may have on this
+    /// server (its accelerator decides). Count a clip's rows with
+    /// `thinfer_client::h3::packed_rows`; a longer clip is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rows: Option<u32>,
 }

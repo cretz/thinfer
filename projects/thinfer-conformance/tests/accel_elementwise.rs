@@ -182,6 +182,7 @@ fn block_elementwise_ops_match_cpu_reference() {
                 seg: segs(&gab, None),
             },
             ElementwiseOp::QkNormRope {
+                norm: true,
                 headwise: false,
                 q_only: false,
                 qkv: addr(&qkvb),
@@ -198,6 +199,7 @@ fn block_elementwise_ops_match_cpu_reference() {
                 eps: EPS,
             },
             ElementwiseOp::QkNormRope {
+                norm: true,
                 headwise: false,
                 q_only: true,
                 qkv: addr(&q_partb),

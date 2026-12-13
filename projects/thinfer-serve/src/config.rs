@@ -80,6 +80,11 @@ pub struct ServeConfig {
     /// defaults as the CLI's `generate text`.
     pub text_ram_budget: String,
     pub text_vram_budget: String,
+    /// Music job budgets: the 8B planner runs the layers that neither fit
+    /// the VRAM budget nor stream in time on the CPU, from RAM, so it wants
+    /// more RAM than the default. Same defaults as the CLI's `generate music`.
+    pub music_ram_budget: String,
+    pub music_vram_budget: String,
     /// Native CUDA hot-op interop on NVIDIA (see `BackendConfig::cuda`).
     /// Falls back to the wgpu path when unavailable. Default true.
     pub cuda: bool,
@@ -137,6 +142,8 @@ impl Default for ServeConfig {
             vram_budget: "5G".into(),
             text_ram_budget: thinfer_app::model::TEXT_DEFAULT_RAM.into(),
             text_vram_budget: thinfer_app::model::TEXT_DEFAULT_VRAM.into(),
+            music_ram_budget: thinfer_app::model::MUSIC_DEFAULT_RAM.into(),
+            music_vram_budget: thinfer_app::model::MUSIC_DEFAULT_VRAM.into(),
             cuda: true,
             queue_aging_secs: 300,
             session_ram_budget: "4G".into(),
@@ -184,6 +191,17 @@ impl ServeConfig {
         Ok(ResidencyBudget {
             ram_bytes: thinfer_app::parse_budget("ram_budget", Some(&self.ram_budget))?,
             vram_bytes: thinfer_app::parse_budget("vram_budget", Some(&self.vram_budget))?,
+        })
+    }
+
+    /// Budget of a music job.
+    pub fn music_budget(&self) -> Result<ResidencyBudget, String> {
+        Ok(ResidencyBudget {
+            ram_bytes: thinfer_app::parse_budget("music_ram_budget", Some(&self.music_ram_budget))?,
+            vram_bytes: thinfer_app::parse_budget(
+                "music_vram_budget",
+                Some(&self.music_vram_budget),
+            )?,
         })
     }
 

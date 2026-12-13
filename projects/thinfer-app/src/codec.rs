@@ -81,7 +81,7 @@ impl H264Stream {
         mux_mp4(
             self.width,
             self.height,
-            self.fps,
+            &FrameClock::constant(self.fps, self.samples.len()),
             &self.sps,
             &self.pps,
             &self.samples,
@@ -281,8 +281,13 @@ impl H264Encoder {
 /// vocoder emits exactly this layout (left then right). One AAC packet = 1024
 /// samples/channel; the audio track timescale is the sample rate, so each
 /// packet spans 1024 ticks. A trailing zero frame flushes the encoder's
-/// lookahead so the tail is not truncated.
-pub fn encode_aac_stereo(wav_planar: &[f32], sample_rate: u32) -> Result<AudioPassthrough, String> {
+/// lookahead so the tail is not truncated. `bitrate` in bits/s (constant):
+/// [`SOUNDTRACK_BITRATE`] for a video's track, [`SONG_BITRATE`] for music.
+pub fn encode_aac_stereo(
+    wav_planar: &[f32],
+    sample_rate: u32,
+    bitrate: u32,
+) -> Result<AudioPassthrough, String> {
     use fdk_aac::enc::{
         AudioObjectType, BitRate, ChannelMode, Encoder as AacEncoder, EncoderParams, Transport,
     };
@@ -292,8 +297,6 @@ pub fn encode_aac_stereo(wav_planar: &[f32], sample_rate: u32) -> Result<AudioPa
     if per_ch == 0 {
         return Err("empty audio".into());
     }
-    // ~128 kbps stereo: transparent for speech/foley at 48kHz.
-    let bitrate = 128_000;
     let enc = AacEncoder::new(EncoderParams {
         bit_rate: BitRate::Cbr(bitrate),
         sample_rate,
@@ -348,6 +351,47 @@ pub fn encode_aac_stereo(wav_planar: &[f32], sample_rate: u32) -> Result<AudioPa
         timescale: sample_rate,
         samples,
     })
+}
+
+/// A video's AAC track: transparent for speech and foley.
+pub const SOUNDTRACK_BITRATE: u32 = 128_000;
+
+/// A song's AAC: near-transparent for full-band music.
+pub const SONG_BITRATE: u32 = 256_000;
+
+/// Planar stereo f32 PCM `[2, n]` as an M4A (AAC-LC at [`SONG_BITRATE`] in an
+/// MP4 audio-only container, moov first).
+pub fn encode_m4a(wav_planar: &[f32], sample_rate: u32) -> Result<Vec<u8>, String> {
+    use mp4::{FourCC, MediaConfig, Mp4Config, Mp4Writer, TrackConfig, TrackType};
+
+    let audio = encode_aac_stereo(wav_planar, sample_rate, SONG_BITRATE)?;
+    let config = Mp4Config {
+        major_brand: FourCC::from(*b"M4A "),
+        minor_version: 0,
+        compatible_brands: vec![
+            FourCC::from(*b"M4A "),
+            FourCC::from(*b"mp42"),
+            FourCC::from(*b"isom"),
+        ],
+        timescale: 1000,
+    };
+    let mut writer = Mp4Writer::write_start(std::io::Cursor::new(Vec::<u8>::new()), &config)
+        .map_err(|e| format!("m4a start: {e}"))?;
+    writer
+        .add_track(&TrackConfig {
+            track_type: TrackType::Audio,
+            timescale: audio.timescale,
+            language: "und".to_string(),
+            media_conf: MediaConfig::AacConfig(audio.config.clone()),
+        })
+        .map_err(|e| format!("m4a add track: {e}"))?;
+    for (i, s) in audio.samples.iter().enumerate() {
+        writer
+            .write_sample(1, s)
+            .map_err(|e| format!("m4a write sample {i}: {e}"))?;
+    }
+    writer.write_end().map_err(|e| format!("m4a end: {e}"))?;
+    Ok(fix_esds(faststart(writer.into_writer().into_inner())))
 }
 
 /// Map a sample rate to the MP4/AAC `SampleFreqIndex`. Covers every rate the
@@ -426,12 +470,6 @@ impl RgbFrames for thinfer_models::wan::relayvsr::UpscaledVideo {
     }
 }
 
-pub fn frame_rgb8(video: &WanVideo, t: usize) -> Vec<u8> {
-    let mut out = vec![0u8; video.width * video.height * 3];
-    frame_to_rgb(video, t, &mut out);
-    out
-}
-
 /// Fill `out` (RGB8, `w*h*3`) from frame `t` of the CTHW `[-1, 1]` tensor.
 pub(crate) fn frame_to_rgb(video: &WanVideo, t: usize, out: &mut [u8]) {
     let (w, h, n) = (video.width, video.height, video.num_frames);
@@ -450,6 +488,28 @@ fn to_u8(v: f32) -> u8 {
     ((v.clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0).round() as u8
 }
 
+/// Frame `t` of the CTHW `[-1, 1]` tensor as interleaved RGB at 16 bits per
+/// channel: the decoder's output kept far below 8-bit rounding (a chained
+/// clip's first frame, a returned last frame). Job data, written straight
+/// into a locked buffer.
+pub fn frame_rgb16(video: &WanVideo, t: usize) -> thinfer_core::secmem::Locked<u16> {
+    let (w, h, n) = (video.width, video.height, video.num_frames);
+    let plane = n * h * w;
+    let base = t * h * w;
+    let mut out = thinfer_core::secmem::Locked::<u16>::zeroed(w * h * 3);
+    for px in 0..(w * h) {
+        let idx = base + px;
+        for c in 0..3 {
+            out[px * 3 + c] = to_u16(video.frames[c * plane + idx]);
+        }
+    }
+    out
+}
+
+fn to_u16(v: f32) -> u16 {
+    ((v.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0).round() as u16
+}
+
 // --- MP4 mux (shared by t2v + face-swap) -------------------------------------
 
 /// An audio track copied verbatim from an input container, remuxed without
@@ -461,12 +521,40 @@ pub struct AudioPassthrough {
     pub samples: Vec<mp4::Mp4Sample>,
 }
 
+/// When each video frame shows: per-frame durations in `timescale` ticks. A
+/// generated clip runs on a constant clock; a face swap keeps its source's
+/// (fractional or variable rate), so the passthrough audio stays in sync.
+pub struct FrameClock {
+    pub timescale: u32,
+    pub durations: Vec<u32>,
+}
+
+impl FrameClock {
+    /// `frames` frames at a constant `fps`: one tick each.
+    pub fn constant(fps: u32, frames: usize) -> Self {
+        Self {
+            timescale: fps.max(1),
+            durations: vec![1; frames],
+        }
+    }
+
+    /// Frame `i`'s duration (the last one's past the end: an encoder that
+    /// produced more samples than the clock covers keeps the cadence).
+    fn duration(&self, i: usize) -> u32 {
+        self.durations
+            .get(i)
+            .or(self.durations.last())
+            .copied()
+            .unwrap_or(1)
+    }
+}
+
 /// Mux length-prefixed (AVCC) H.264 video samples into MP4 bytes (in memory),
 /// optionally adding a verbatim audio track.
 pub fn mux_mp4(
     w: usize,
     h: usize,
-    fps: u32,
+    clock: &FrameClock,
     sps: &[u8],
     pps: &[u8],
     samples: &[(bool, Vec<u8>)],
@@ -489,11 +577,11 @@ pub fn mux_mp4(
     };
     let mut writer = Mp4Writer::write_start(std::io::Cursor::new(Vec::<u8>::new()), &config)
         .map_err(|e| format!("mp4 start: {e}"))?;
-    // Track timescale = fps so each frame is exactly one tick (no rounding).
+    // The clock's own timescale: durations are exact ticks (no rounding).
     writer
         .add_track(&TrackConfig {
             track_type: TrackType::Video,
-            timescale: fps,
+            timescale: clock.timescale,
             language: "und".to_string(),
             media_conf: MediaConfig::AvcConfig(AvcConfig {
                 width: w as u16,
@@ -515,13 +603,17 @@ pub fn mux_mp4(
             .map_err(|e| format!("mp4 add audio track: {e}"))?;
     }
 
+    let mut t = 0u64;
     for (i, (is_key, bytes)) in samples.iter().enumerate() {
+        let duration = clock.duration(i);
+        let start_time = t;
+        t += u64::from(duration);
         writer
             .write_sample(
                 1,
                 &Mp4Sample {
-                    start_time: i as u64,
-                    duration: 1,
+                    start_time,
+                    duration,
                     rendering_offset: 0,
                     is_sync: *is_key,
                     bytes: mp4::Bytes::copy_from_slice(bytes),
@@ -537,7 +629,25 @@ pub fn mux_mp4(
         }
     }
     writer.write_end().map_err(|e| format!("mp4 end: {e}"))?;
-    Ok(faststart(writer.into_writer().into_inner()))
+    Ok(fix_esds(faststart(writer.into_writer().into_inner())))
+}
+
+/// The `mp4` crate ends each `esds` with an SL config descriptor of declared
+/// length 0, then a stray `predefined = 0` byte (`06 00 00`). ISO 14496-14
+/// asks for length 1 and `predefined = 2` (`06 01 02`), and strict demuxers
+/// (symphonia) reject anything else. Same byte count: no box sizes change.
+fn fix_esds(mut data: Vec<u8>) -> Vec<u8> {
+    let mut at = 4;
+    while let Some(off) = data[at..].windows(4).position(|w| w == b"esds") {
+        let kind = at + off;
+        let size = u32::from_be_bytes(data[kind - 4..kind].try_into().expect("4 bytes")) as usize;
+        let end = kind - 4 + size;
+        if size >= 11 && end <= data.len() && data[end - 3..end] == [0x06, 0x00, 0x00] {
+            data[end - 2..end].copy_from_slice(&[0x01, 0x02]);
+        }
+        at = kind + 4;
+    }
+    data
 }
 
 /// Relocate the `moov` box ahead of `mdat` ("faststart") so the file plays
@@ -1234,7 +1344,7 @@ pub fn decode_mp4_frames(input: &[u8]) -> Result<(Vec<Image>, u32), String> {
         )
     })?;
 
-    let (track_id, sps, pps, fps) = {
+    let (track_id, sps, pps, timeline) = {
         let track = mp4
             .tracks()
             .iter()
@@ -1254,13 +1364,10 @@ pub fn decode_mp4_frames(input: &[u8]) -> Result<(Vec<Image>, u32), String> {
             .picture_parameter_set()
             .map_err(|e| format!("missing PPS: {e}"))?
             .to_vec();
-        let fr = track.frame_rate();
-        let fps = if fr.is_finite() && fr > 0.0 {
-            fr.round() as u32
-        } else {
-            24
-        };
-        (track.track_id(), sps, pps, fps.max(1))
+        // Not `frame_rate()`: it truncates (29.97 and even many 30 fps clips
+        // read as 29).
+        let timeline = VideoTimeline::read(&TrackTiming::of(track, mp4.moov.mvhd.timescale));
+        (track.track_id(), sps, pps, timeline)
     };
     let count = mp4
         .tracks()
@@ -1294,7 +1401,7 @@ pub fn decode_mp4_frames(input: &[u8]) -> Result<(Vec<Image>, u32), String> {
     if frames.is_empty() {
         return Err("input video has no decodable frames".into());
     }
-    Ok((frames, fps))
+    Ok((frames, timeline.fps(0..timeline.times.len())))
 }
 
 // --- Face-swap streaming (mp4 demux -> per-frame swap -> mp4 mux) -------------
@@ -1373,7 +1480,7 @@ pub async fn swap_video_streaming(
         )
     })?;
 
-    let (track_id, sps, pps, fps) = {
+    let (track_id, sps, pps, timeline) = {
         let track = mp4
             .tracks()
             .iter()
@@ -1393,13 +1500,10 @@ pub async fn swap_video_streaming(
             .picture_parameter_set()
             .map_err(|e| format!("missing PPS: {e}"))?
             .to_vec();
-        let fr = track.frame_rate();
-        let fps = if fr.is_finite() && fr > 0.0 {
-            fr.round() as u32
-        } else {
-            24
-        };
-        (track.track_id(), sps, pps, fps.max(1))
+        // Not `frame_rate()`: it truncates (29.97 and even many 30 fps clips
+        // read as 29).
+        let timeline = VideoTimeline::read(&TrackTiming::of(track, mp4.moov.mvhd.timescale));
+        (track.track_id(), sps, pps, timeline)
     };
     let count = mp4
         .tracks()
@@ -1417,33 +1521,36 @@ pub async fn swap_video_streaming(
         (f64::from(src_bitrate) * f64::from(opts.bitrate_scale.max(0.1))).max(1_000_000.0) as u32
     });
 
-    // Trim window -> frame range [start_frame, end_frame). Bounds snap to whole
-    // frames at the source fps; the output is rebased to t=0.
+    // Trim window -> display-frame range [start_frame, end_frame), chosen by the
+    // frames' own timestamps (not `seconds * fps`, which drifts on fractional
+    // and variable rates); the output is rebased to t=0 and keeps the source's
+    // frame durations.
     let count_usize = count as usize;
-    let to_frame = |s: f32| (s.max(0.0) * fps as f32).round() as usize;
-    let start_frame = opts.start_secs.map(to_frame).unwrap_or(0).min(count_usize);
-    let end_frame = opts
-        .end_secs
-        .map(to_frame)
-        .unwrap_or(count_usize)
-        .clamp(start_frame, count_usize);
-    let out_count = end_frame - start_frame;
+    let window = timeline.window(opts.start_secs, opts.end_secs);
+    let (start_frame, end_frame) = (window.start, window.end.min(count_usize));
+    let out_count = end_frame.saturating_sub(start_frame);
     if out_count == 0 {
         return Err(format!(
-            "trim window selects no frames (start={:?}s end={:?}s, clip is {} frames @ {fps}fps)",
-            opts.start_secs, opts.end_secs, count
+            "trim window selects no frames (start={:?}s end={:?}s, clip is {} frames over {:.2}s)",
+            opts.start_secs,
+            opts.end_secs,
+            count,
+            timeline.secs(timeline.end)
         ));
     }
-    // Trim the passthrough audio to the same window (rebased) so it stays in sync.
-    let audio = if opts.start_secs.is_some() || opts.end_secs.is_some() {
-        trim_audio(
-            audio,
-            start_frame as f32 / fps as f32,
-            end_frame as f32 / fps as f32,
-        )
-    } else {
-        audio
+    let clock = FrameClock {
+        timescale: timeline.timescale,
+        durations: timeline.durations(start_frame..end_frame),
     };
+    let fps = timeline.fps(start_frame..end_frame);
+    // Cut the passthrough audio at the first and past-the-last kept frames' own
+    // times (rebased), so it stays in sync. Always, not only for a trim: the
+    // edit list (priming, composition delay) is applied the same way.
+    let audio = trim_audio(
+        audio,
+        timeline.secs(timeline.times[start_frame]),
+        timeline.times.get(end_frame).map(|&t| timeline.secs(t)),
+    );
 
     match &audio {
         Some(a) => sink.note(&format!(
@@ -1680,7 +1787,7 @@ pub async fn swap_video_streaming(
         "Encoding MP4 (H.264){}",
         if audio.is_some() { " + audio" } else { "" }
     ));
-    let mp4 = mux_mp4(out_w, out_h, fps, &enc_sps, &enc_pps, &samples, audio)?;
+    let mp4 = mux_mp4(out_w, out_h, &clock, &enc_sps, &enc_pps, &samples, audio)?;
     crate::progress::write_artifact(sink, output, mp4)?;
     Ok((out_w, out_h, fps, n))
 }
@@ -1701,7 +1808,7 @@ fn extract_audio<R: std::io::Read + std::io::Seek>(
         return Ok(None);
     };
 
-    let (config, timescale, count) = {
+    let (config, timescale, count, shift) = {
         let t = mp4.tracks().get(&id).ok_or("audio track vanished")?;
         if !matches!(t.media_type(), Ok(MediaType::AAC)) {
             eprintln!(
@@ -1735,15 +1842,24 @@ fn extract_audio<R: std::io::Read + std::io::Seek>(
                 .channel_config()
                 .map_err(|e| format!("audio channels: {e}"))?,
         };
-        (config, t.timescale(), t.sample_count())
+        let shift = TrackTiming::of(t, mp4.moov.mvhd.timescale).edit_shift();
+        (config, t.timescale(), t.sample_count(), shift)
     };
 
+    // On the movie timeline: an edit list's priming skip drops the encoder's
+    // lead-in packets (those mostly before 0; written out without an edit list
+    // they would play and put the audio late), a leading empty edit delays.
     let mut samples = Vec::with_capacity(count as usize);
     for sid in 1..=count {
-        if let Some(s) = mp4
+        if let Some(mut s) = mp4
             .read_sample(id, sid)
             .map_err(|e| format!("read audio sample {sid}: {e}"))?
         {
+            let t = s.start_time as i64 + shift;
+            if t + i64::from(s.duration) / 2 < 0 {
+                continue;
+            }
+            s.start_time = t.max(0) as u64;
             samples.push(s);
         }
     }
@@ -1766,27 +1882,184 @@ fn extract_audio_from_bytes(bytes: &[u8]) -> Option<AudioPassthrough> {
     extract_audio(&mut mp4).ok().flatten()
 }
 
-/// Trim a passthrough audio track to the window `[start_sec, end_sec)` of the
-/// SOURCE timeline and rebase it to t=0, so it stays in sync with a trimmed
-/// video. Samples are kept by their `start_time` (in the track timescale).
+/// Trim a passthrough audio track (samples on the movie timeline, see
+/// [`extract_audio`]) to `[start_sec, end_sec)` and rebase it to t=0, so it
+/// stays in sync with a video cut at the same times. A sample is kept when its
+/// midpoint falls in the window, which lands the cut within half a sample
+/// (~11 ms of AAC). `end_sec: None` keeps everything after the start.
 /// Returns `None` if nothing remains in the window.
 fn trim_audio(
     audio: Option<AudioPassthrough>,
-    start_sec: f32,
-    end_sec: f32,
+    start_sec: f64,
+    end_sec: Option<f64>,
 ) -> Option<AudioPassthrough> {
     let mut a = audio?;
     let ts = f64::from(a.timescale);
-    let start_tick = (f64::from(start_sec) * ts) as u64;
-    let end_tick = (f64::from(end_sec) * ts) as u64;
+    let start_tick = (start_sec * ts).round() as u64;
+    let end_tick = end_sec.map_or(u64::MAX, |e| (e * ts).round() as u64);
     a.samples.retain_mut(|s| {
-        let keep = s.start_time >= start_tick && s.start_time < end_tick;
+        let mid = s.start_time + u64::from(s.duration) / 2;
+        let keep = mid >= start_tick && mid < end_tick;
         if keep {
-            s.start_time -= start_tick;
+            s.start_time = s.start_time.saturating_sub(start_tick);
         }
         keep
     });
     (!a.samples.is_empty()).then_some(a)
+}
+
+/// A track's timing tables (the `mp4` crate's box types are private, so they
+/// are copied out as plain data): run-length decode deltas (`stts`),
+/// composition offsets (`ctts`), and the edit list (`elst`).
+#[derive(Clone)]
+struct TrackTiming {
+    timescale: u32,
+    /// Movie (`mvhd`) timescale, which edit-list segment durations use.
+    movie_timescale: u32,
+    samples: usize,
+    /// `(sample_count, sample_delta)`.
+    deltas: Vec<(u32, u32)>,
+    /// `(sample_count, sample_offset)`.
+    offsets: Vec<(u32, i32)>,
+    /// `(segment_duration, media_time)`.
+    edits: Vec<(u64, u64)>,
+}
+
+impl TrackTiming {
+    fn of(track: &mp4::Mp4Track, movie_timescale: u32) -> Self {
+        let trak = &track.trak;
+        let stbl = &trak.mdia.minf.stbl;
+        Self {
+            timescale: trak.mdia.mdhd.timescale.max(1),
+            movie_timescale: movie_timescale.max(1),
+            samples: stbl.stsz.sample_count as usize,
+            deltas: stbl
+                .stts
+                .entries
+                .iter()
+                .map(|e| (e.sample_count, e.sample_delta))
+                .collect(),
+            offsets: stbl.ctts.as_ref().map_or_else(Vec::new, |c| {
+                c.entries
+                    .iter()
+                    .map(|e| (e.sample_count, e.sample_offset))
+                    .collect()
+            }),
+            edits: trak
+                .edts
+                .as_ref()
+                .and_then(|e| e.elst.as_ref())
+                .map_or_else(Vec::new, |l| {
+                    l.entries
+                        .iter()
+                        .map(|e| (e.segment_duration, e.media_time))
+                        .collect()
+                }),
+        }
+    }
+
+    /// Ticks that map media time onto the movie timeline, from the edit list:
+    /// leading empty edits delay the track, the first real edit's `media_time`
+    /// skips media (a B-frame composition delay, an AAC encoder's priming).
+    /// Players apply it; ignoring it shifts the track. Only the first real edit
+    /// is honored (later ones, splices, are rare in camera and export files).
+    fn edit_shift(&self) -> i64 {
+        let mut delay = 0u128; // movie ticks of leading empty edits
+        for &(segment, media_time) in &self.edits {
+            // An empty edit stores media_time -1 (32 or 64 bit).
+            if media_time == u64::from(u32::MAX) || media_time == u64::MAX {
+                delay += u128::from(segment);
+                continue;
+            }
+            let delay =
+                (delay * u128::from(self.timescale) / u128::from(self.movie_timescale)) as i64;
+            return delay - media_time as i64;
+        }
+        0
+    }
+}
+
+/// A video track's frames on the movie timeline (when a player shows each),
+/// in display order: decode time plus composition offset, shifted by the edit
+/// list, in the track's timescale. The true clock of the clip: variable frame
+/// rates and fractional rates (29.97) included.
+struct VideoTimeline {
+    timescale: u32,
+    /// Display time of each frame, ascending.
+    times: Vec<i64>,
+    /// When the last frame stops showing.
+    end: i64,
+}
+
+impl VideoTimeline {
+    fn read(timing: &TrackTiming) -> Self {
+        let n = timing.samples;
+        let shift = timing.edit_shift();
+        let mut offsets = timing
+            .offsets
+            .iter()
+            .flat_map(|&(c, o)| std::iter::repeat_n(i64::from(o), c as usize));
+        let mut times = Vec::with_capacity(n);
+        let mut end = 0i64;
+        let mut dts = 0i64;
+        for delta in timing
+            .deltas
+            .iter()
+            .flat_map(|&(c, d)| std::iter::repeat_n(i64::from(d), c as usize))
+            .take(n)
+        {
+            let t = dts + offsets.next().unwrap_or(0) + shift;
+            times.push(t);
+            end = end.max(t + delta);
+            dts += delta;
+        }
+        times.sort_unstable();
+        Self {
+            timescale: timing.timescale,
+            times,
+            end,
+        }
+    }
+
+    fn secs(&self, t: i64) -> f64 {
+        t as f64 / f64::from(self.timescale)
+    }
+
+    /// The display frames of `[start_secs, end_secs)`: those showing at or after
+    /// the start (the movie starts at 0, so frames an edit list hides before it
+    /// never count) and before the end.
+    fn window(&self, start_secs: Option<f32>, end_secs: Option<f32>) -> std::ops::Range<usize> {
+        let tick = |s: f32| (f64::from(s.max(0.0)) * f64::from(self.timescale)).round() as i64;
+        let start = start_secs.map_or(0, tick);
+        let a = self.times.partition_point(|&t| t < start);
+        let b = end_secs.map_or(self.times.len(), |e| {
+            self.times.partition_point(|&t| t < tick(e))
+        });
+        a..b.max(a)
+    }
+
+    /// How long each frame of `frames` shows (ticks, at least 1).
+    fn durations(&self, frames: std::ops::Range<usize>) -> Vec<u32> {
+        frames
+            .map(|k| {
+                let next = self.times.get(k + 1).copied().unwrap_or(self.end);
+                (next - self.times[k]).clamp(1, i64::from(u32::MAX)) as u32
+            })
+            .collect()
+    }
+
+    /// The nominal whole-number rate of `frames` (rate control, keyframe
+    /// cadence; the output's timing is the exact [`Self::durations`]).
+    fn fps(&self, frames: std::ops::Range<usize>) -> u32 {
+        let n = frames.len();
+        let span: u64 = self.durations(frames).iter().map(|&d| u64::from(d)).sum();
+        if span == 0 {
+            return 24;
+        }
+        (n as f64 * f64::from(self.timescale) / span as f64)
+            .round()
+            .max(1.0) as u32
+    }
 }
 
 /// Streaming H.264 encoder sink: each swapped frame is encoded immediately (one
@@ -1893,6 +2166,32 @@ fn fit_encode_dims(w: usize, h: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m4a_round_trips_a_stereo_tone() {
+        let rate = 44_100;
+        let n = rate as usize;
+        let tone = |hz: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| 0.5 * (std::f32::consts::TAU * hz * i as f32 / rate as f32).sin())
+                .collect()
+        };
+        let planar = [tone(440.0), tone(660.0)].concat();
+        let m4a = encode_m4a(&planar, rate).unwrap();
+        assert_eq!(&m4a[4..12], b"ftypM4A ");
+        let back = crate::audio_in::decode(&m4a).unwrap();
+        assert_eq!(back.rate, rate);
+        assert_eq!(back.channels.len(), 2);
+        // AAC pads the start (priming) and the end: about the same length.
+        let len = back.channels[0].len();
+        assert!((n..n + 3 * 1024).contains(&len), "{len}");
+        let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
+        let (l, r) = (rms(&back.channels[0]), rms(&back.channels[1]));
+        assert!(
+            (l - 0.354).abs() < 0.05 && (r - 0.354).abs() < 0.05,
+            "{l} {r}"
+        );
+    }
 
     fn bx(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
         let mut v = ((8 + payload.len()) as u32).to_be_bytes().to_vec();
@@ -2004,7 +2303,16 @@ mod tests {
         }
         let (ow, oh, cnt, sps, pps, samples) = sink.finish().expect("finish encode");
         assert_eq!(cnt, n);
-        let bytes = mux_mp4(ow, oh, fps, &sps, &pps, &samples, None).expect("mux");
+        let bytes = mux_mp4(
+            ow,
+            oh,
+            &FrameClock::constant(fps, samples.len()),
+            &sps,
+            &pps,
+            &samples,
+            None,
+        )
+        .expect("mux");
         let (frames, got_fps) = decode_mp4_frames(&bytes).expect("decode");
         assert_eq!(got_fps, fps);
         assert_eq!(frames.len(), n, "all encoded frames decode back (no drops)");
@@ -2124,8 +2432,80 @@ mod tests {
                 .expect("encode frame");
         }
         let (ow, oh, _, sps, pps, samples) = sink.finish().expect("finish encode");
-        let bytes = mux_mp4(ow, oh, fps, &sps, &pps, &samples, None).expect("mux");
+        let bytes = mux_mp4(
+            ow,
+            oh,
+            &FrameClock::constant(fps, samples.len()),
+            &sps,
+            &pps,
+            &samples,
+            None,
+        )
+        .expect("mux");
         check(&bytes, 100, fps);
+    }
+
+    /// A 29.97 fps clip (1001 ticks of 30000): `frame_rate()` reads it as 29,
+    /// which put a 5 s trim ~0.17 s off its audio. The timeline cuts by the
+    /// frames' own times, keeps their exact durations, and applies composition
+    /// offsets and edit lists the way a player does.
+    #[test]
+    fn video_timeline_follows_the_source_clock() {
+        let sps = vec![0x67, 0x42, 0x00, 0x0a, 0xf8, 0x41, 0xa2];
+        let pps = vec![0x68, 0xce, 0x3c, 0x80];
+        let samples: Vec<(bool, Vec<u8>)> =
+            (0..300).map(|i| (i % 60 == 0, vec![i as u8; 16])).collect();
+        let clock = FrameClock {
+            timescale: 30_000,
+            durations: vec![1001; 300],
+        };
+        let bytes = mux_mp4(64, 48, &clock, &sps, &pps, &samples, None).expect("mux");
+        let mp4 = mp4::Mp4Reader::read_header(std::io::Cursor::new(&bytes), bytes.len() as u64)
+            .expect("read");
+        let track = mp4.tracks().values().next().expect("track");
+        assert!(
+            track.frame_rate() < 29.5,
+            "the truncating rate this replaces"
+        );
+        let timing = TrackTiming::of(track, mp4.moov.mvhd.timescale);
+        // The written clip runs on the clock it was given.
+        assert_eq!(timing.timescale, 30_000);
+
+        let tl = VideoTimeline::read(&timing);
+        assert_eq!(tl.times.len(), 300);
+        assert_eq!(tl.fps(0..300), 30);
+        // 5 s = tick 150000: the first frame at or after is 150 (150150).
+        let w = tl.window(Some(5.0), None);
+        assert_eq!(w, 150..300);
+        assert!((tl.secs(tl.times[w.start]) - 5.005).abs() < 1e-9);
+        assert_eq!(tl.window(Some(1.0), Some(2.0)), 30..60);
+        assert!(tl.durations(w).iter().all(|&d| d == 1001));
+
+        // B-frame style (what libx264 + the ffmpeg muxer write): every frame
+        // composed 2 frames late, the edit list skipping that delay -> the same
+        // display times.
+        let mut bframes = timing.clone();
+        bframes.offsets = vec![(300, 2002)];
+        bframes.edits = vec![(10_000, 2002)];
+        assert_eq!(VideoTimeline::read(&bframes).times, tl.times);
+
+        // A leading empty edit of 1 s (movie ticks) delays every frame.
+        let mut delayed = timing.clone();
+        delayed.edits = vec![
+            (u64::from(timing.movie_timescale), u64::from(u32::MAX)),
+            (10_000, 0),
+        ];
+        let delayed = VideoTimeline::read(&delayed);
+        assert_eq!(delayed.times[0], 30_000);
+        assert_eq!(delayed.window(Some(1.0), None).start, 0);
+
+        // AAC priming: 1024 samples skipped at 48 kHz.
+        let audio = TrackTiming {
+            timescale: 48_000,
+            edits: vec![(20_000, 1024)],
+            ..timing
+        };
+        assert_eq!(audio.edit_shift(), -1024);
     }
 
     // ftyp|mdat|moov (moov last) -> ftyp|moov|mdat, with the single stco chunk
@@ -2415,7 +2795,16 @@ mod tests {
                 .collect(),
         };
 
-        let data = mux_mp4(16, 16, 24, &sps, &pps, &samples, Some(audio)).unwrap();
+        let data = mux_mp4(
+            16,
+            16,
+            &FrameClock::constant(24, samples.len()),
+            &sps,
+            &pps,
+            &samples,
+            Some(audio),
+        )
+        .unwrap();
 
         let moov = box_offset(&data, b"moov");
         let mdat = box_offset(&data, b"mdat");
@@ -2429,7 +2818,8 @@ mod tests {
     fn trim_audio_keeps_window_and_rebases() {
         use mp4::{AacConfig, AudioObjectType, ChannelConfig, Mp4Sample, SampleFreqIndex};
         // 10 samples of 1024 ticks each at 44100 Hz (~0.0232s apart). Window
-        // [0.05s, 0.15s) -> ticks [2205, 6615) -> keeps samples 3,4,5,6.
+        // [0.05s, 0.15s) -> ticks [2205, 6615); midpoints 512 + 1024 i -> keeps
+        // samples 2,3,4,5 (the cut lands within half a sample).
         let mk = |i: u64| Mp4Sample {
             start_time: i * 1024,
             duration: 1024,
@@ -2447,17 +2837,20 @@ mod tests {
             timescale: 44100,
             samples: (0..10).map(mk).collect(),
         };
-        let out = trim_audio(Some(audio), 0.05, 0.15).expect("window is non-empty");
-        assert_eq!(out.samples.len(), 4, "samples 3..=6 fall in the window");
-        // First kept sample (index 3, start 3072) rebases to 3072-2205=867.
-        assert_eq!(out.samples[0].start_time, 3072 - 2205);
-        assert_eq!(out.samples[0].bytes.as_ref(), &[3u8; 4]);
-        // A window past the end yields no audio (None, not an empty track).
-        let audio2 = AudioPassthrough {
-            config: out.config.clone(),
+        let fresh = || AudioPassthrough {
+            config: audio.config.clone(),
             timescale: 44100,
             samples: (0..10).map(mk).collect(),
         };
-        assert!(trim_audio(Some(audio2), 100.0, 200.0).is_none());
+        let out = trim_audio(Some(fresh()), 0.05, Some(0.15)).expect("window is non-empty");
+        assert_eq!(out.samples.len(), 4, "samples 2..=5 fall in the window");
+        // First kept sample (index 2, start 2048) starts the output.
+        assert_eq!(out.samples[0].start_time, 0);
+        assert_eq!(out.samples[0].bytes.as_ref(), &[2u8; 4]);
+        // No end: everything from the start on.
+        let out = trim_audio(Some(fresh()), 0.05, None).expect("non-empty");
+        assert_eq!(out.samples.len(), 8);
+        // A window past the end yields no audio (None, not an empty track).
+        assert!(trim_audio(Some(audio), 100.0, Some(200.0)).is_none());
     }
 }

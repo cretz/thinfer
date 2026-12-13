@@ -12,7 +12,7 @@ use thinfer_app::model::{
 };
 use thinfer_app::request::{AudioBytes, ImageBytes, VideoFormat, VideoRequest};
 use thinfer_app::wire::{JobSpec, VideoSpec};
-use thinfer_app::{JobRequest, parse_budget, resolve_output_format};
+use thinfer_app::{JobRequest, JobSummary, parse_budget, resolve_output_format};
 
 /// FastWan is CFG-free (no `--guidance-scale`/`--negative-prompt`). The denoise
 /// sampler is selectable: `--sampler unipc` (default, `--steps` configurable,
@@ -30,8 +30,9 @@ pub struct GenerateVideo {
     #[arg(long)]
     pub prompt: Vec<String>,
     /// fasth3-omni only: a reference image (PNG/JPEG) the prompt can name as
-    /// `<Picture N>` (N = its position among the --ref-image flags, from 1).
-    /// Repeat for several, up to 9.
+    /// `<Picture N>` (N = its position among the --ref-image flags, from 1;
+    /// from 2 with an --input-image, which is <Picture 1>). Repeat for
+    /// several, up to 9 pictures in all.
     #[arg(long = "ref-image")]
     pub ref_images: Vec<PathBuf>,
     /// Reference-to-video models only: a reference audio clip (WAV, FLAC,
@@ -105,7 +106,10 @@ pub struct GenerateVideo {
     /// stretched to the canvas): with it the run animates the image (I2V);
     /// without it the model generates from the prompt alone. FL2VA models also
     /// chain clips past ~15s (or one per `--prompt`), each from the previous
-    /// clip's last frame.
+    /// clip's last frame. The reference models (fasth3-omni and the -ref
+    /// models) take it as a pinned first frame named <Picture 1>, the
+    /// --ref-image pictures after it. A 16-bit PNG (see --last-frame) keeps
+    /// full precision.
     #[arg(long)]
     pub input_image: Option<PathBuf>,
     /// LTX native-I2V frame-0 conditioning strength (0.0..=1.0, default 1.0):
@@ -160,6 +164,11 @@ pub struct GenerateVideo {
     /// before encoding; default off (native resolution).
     #[arg(long, value_enum)]
     pub super_res: Option<SuperRes>,
+    /// MiniMax-H3 / FastH3: also write the video's last frame here as a
+    /// lossless 16-bit PNG at the generation resolution (before any
+    /// --super-res). Chain clips with it as the next --input-image.
+    #[arg(long)]
+    pub last_frame: Option<PathBuf>,
     /// LTX joint-AV: refine the denoise schedule for better audio. The distilled
     /// 8-step table under-resolves the delicate audio residual (speech drifts to
     /// gibberish); this subdivides the coarse sigma jumps into more Euler
@@ -276,6 +285,7 @@ pub async fn run_video(args: GenerateVideo) -> Result<(), String> {
             audio: Some(!args.no_audio),
             upscale: Some(args.upscale || args.model.two_stage_default()),
             super_res: args.super_res,
+            last_frame: Some(args.last_frame.is_some()),
             audio_hq: Some(args.audio_hq),
             vae_encode_f32: Some(args.vae_encode_f32),
             bf16_gemm: Some(args.bf16_gemm),
@@ -288,7 +298,8 @@ pub async fn run_video(args: GenerateVideo) -> Result<(), String> {
             lora: Vec::new(),
             password: None,
         });
-        return super::run_remote(&args.remote, spec, args.output).await;
+        let summary = super::run_remote(&args.remote, spec, args.output).await?;
+        return write_last_frame(args.last_frame.as_deref(), &summary);
     }
     let ram = parse_budget("--ram-budget", args.ram_budget.as_deref())?;
     let vram = parse_budget("--vram-budget", args.vram_budget.as_deref())?;
@@ -352,6 +363,7 @@ pub async fn run_video(args: GenerateVideo) -> Result<(), String> {
         // with the model default. Wan ignores upscale.
         upscale: args.upscale || args.model.two_stage_default(),
         super_res: args.super_res,
+        last_frame: args.last_frame.is_some(),
         audio_hq: args.audio_hq,
         vae_encode_f32: args.vae_encode_f32,
         bf16_gemm: args.bf16_gemm,
@@ -370,12 +382,27 @@ pub async fn run_video(args: GenerateVideo) -> Result<(), String> {
     // Fail fast on dims / shot-plan errors before any download or GPU work.
     req.resolve()?;
     let files = req.required_files()?;
-    super::run_job(
+    let summary = super::run_job(
         JobRequest::Video(Box::new(req)),
         &files,
         args.download_as_needed,
         ram,
         vram,
     )
-    .await
+    .await?;
+    write_last_frame(args.last_frame.as_deref(), &summary)
+}
+
+/// Write the job's last frame (`--last-frame`) to `path`.
+fn write_last_frame(path: Option<&std::path::Path>, summary: &JobSummary) -> Result<(), String> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    let png = summary
+        .last_frame
+        .as_ref()
+        .ok_or("the job returned no last frame")?;
+    std::fs::write(path, &*png.0).map_err(|e| format!("write {}: {e}", path.display()))?;
+    eprintln!("last frame: {}", path.display());
+    Ok(())
 }

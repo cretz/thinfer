@@ -996,7 +996,11 @@ pub async fn run(
             let audio = match &wav {
                 Some(wav) => {
                     sink.note("Encoding MP4 (H.264 + AAC)");
-                    Some(crate::codec::encode_aac_stereo(wav, audio_sr)?)
+                    Some(crate::codec::encode_aac_stereo(
+                        wav,
+                        audio_sr,
+                        crate::codec::SOUNDTRACK_BITRATE,
+                    )?)
                 }
                 None => {
                     sink.note("Encoding MP4 (H.264, no audio)");
@@ -1022,6 +1026,7 @@ pub async fn run(
         audio: None,
         session: None,
         tool_calls: Vec::new(),
+        last_frame: None,
         output: req.output.clone(),
         width: w_px as u32,
         height: h_px as u32,

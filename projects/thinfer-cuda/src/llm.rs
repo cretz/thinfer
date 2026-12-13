@@ -242,40 +242,59 @@ __device__ void gemv_experts(const unsigned long long* table, const u32* ids, co
     if (l == 0) y[(size_t)p * u.y_stride + u.y_off + n] = v;
 }
 
-// Q8_0 one-row matmul (decode): each lane owns whole 32-element blocks (one
-// scale read, 16 two-byte quant loads, 8 float4 activation loads), so a warp
-// streams 32 consecutive blocks (~1 KB) per step. Needs 16-byte aligned x
-// rows; weight rows are 2-byte aligned (34-byte blocks, even row stride).
-extern "C" __global__ void __launch_bounds__(256) gemv_q8_0_blocks(const u8* w, const float* x, float* y, GemvU u,
-                                                                 const float* res) {
+// Q8_0 decode matmul over R activation rows: each lane owns whole 32-element
+// blocks (one scale read, 16 two-byte quant loads, 8 float4 activation loads
+// per row), so a warp streams 32 consecutive blocks (~1 KB) per step and
+// converts each weight once for all R rows. Needs 16-byte aligned x rows;
+// weight rows are 2-byte aligned (34-byte blocks, even row stride).
+template <int R>
+__device__ void q8_0_blocks(const u8* w, const float* x, float* y, GemvU u, const float* res) {
     u32 l = threadIdx.x & 31;
     u32 n = blockIdx.x * 8 + (threadIdx.x >> 5);
-    u32 p = blockIdx.y;
+    u32 p0 = blockIdx.y * R;
     if (n >= u.n) return;
     u32 nb = u.k / 32;
     const u8* row = w + (size_t)n * nb * 34;
-    const float* xr = x + (size_t)p * u.x_stride + u.x_off;
-    float acc = 0.f;
+    const float* xr[R];
+#pragma unroll
+    for (int r = 0; r < R; r++) xr[r] = x + (size_t)(p0 + r) * u.x_stride + u.x_off;
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; r++) acc[r] = 0.f;
     for (u32 b = l; b < nb; b += 32) {
         const u8* blk = row + b * 34;
         const unsigned short* q = (const unsigned short*)(blk + 2);
-        const float4* xp = (const float4*)(xr + b * 32);
-        float s = 0.f;
+        float s[R];
+#pragma unroll
+        for (int r = 0; r < R; r++) s[r] = 0.f;
 #pragma unroll
         for (int i = 0; i < 8; i++) {
             unsigned short a = q[2 * i], c = q[2 * i + 1];
-            float4 xv = xp[i];
-            s += (float)(signed char)(a & 0xFF) * xv.x + (float)(signed char)(a >> 8) * xv.y
-               + (float)(signed char)(c & 0xFF) * xv.z + (float)(signed char)(c >> 8) * xv.w;
+            float w0 = (float)(signed char)(a & 0xFF), w1 = (float)(signed char)(a >> 8);
+            float w2 = (float)(signed char)(c & 0xFF), w3 = (float)(signed char)(c >> 8);
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                float4 xv = ((const float4*)(xr[r] + b * 32))[i];
+                s[r] += w0 * xv.x + w1 * xv.y + w2 * xv.z + w3 * xv.w;
+            }
         }
-        acc += ldh(blk) * s;
+        float d = ldh(blk);
+#pragma unroll
+        for (int r = 0; r < R; r++) acc[r] += d * s[r];
     }
-    acc = warp_sum(acc);
-    if (l == 0) {
-        size_t o = (size_t)p * u.y_stride + u.y_off + n;
-        if (u.flags & 2) acc += res[o];
-        y[o] = acc;
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+        float v = warp_sum(acc[r]);
+        if (l == 0) {
+            size_t o = (size_t)(p0 + r) * u.y_stride + u.y_off + n;
+            if (u.flags & 2) v += res[o];
+            y[o] = v;
+        }
     }
+}
+extern "C" __global__ void __launch_bounds__(256) gemv_q8_0_blocks(const u8* w, const float* x, float* y, GemvU u,
+                                                                 const float* res) {
+    q8_0_blocks<1>(w, x, y, u, res);
 }
 
 #define GEMV(NAME, F) \
@@ -365,14 +384,17 @@ extern "C" __global__ void __launch_bounds__(256) attention(const float* q, cons
     for (u32 i = lid; i < d; i += 256) qs[i] = qb[i] * u.scale;
     __syncthreads();
     u32 qpos = u.pos0 + t;
-    u32 k0 = (u.window > 0 && qpos + 1 > u.window) ? qpos + 1 - u.window : 0;
+    // ATTN_FULL (bit 1): every row sees the whole forward (bidirectional encoder).
+    bool full = (u.flags & 2u) != 0;
+    u32 k0 = (!full && u.window > 0 && qpos + 1 > u.window) ? qpos + 1 - u.window : 0;
+    u32 last = full ? u.pos0 + u.rows - 1 : qpos;
     size_t kw = (size_t)u.kv_heads * d;
     float m = -3.0e38f, lsum = 0.f;
     float acc0 = 0.f, acc1 = 0.f;
-    for (u32 kb = k0; kb <= qpos; kb += 256) {
+    for (u32 kb = k0; kb <= last; kb += 256) {
         u32 key = kb + lid;
         float s = -3.0e38f;
-        if (key <= qpos) {
+        if (key <= last) {
             const __half2* kr = (const __half2*)(kc + kv_row(key, u.ring) * kw + kvh * d);
             float dv = 0.f;
             for (u32 i = 0; i < d / 2; i++) {
@@ -382,13 +404,13 @@ extern "C" __global__ void __launch_bounds__(256) attention(const float* q, cons
             s = dv;
         }
         float nm = fmaxf(m, block_max(s, red));
-        float p = key <= qpos ? __expf(s - nm) : 0.f;
+        float p = key <= last ? __expf(s - nm) : 0.f;
         pr[lid] = p;
         float bs = block_sum(p, red);
         float corr = __expf(m - nm);
         lsum = lsum * corr + bs;
         m = nm;
-        u32 nk = min(256u, qpos + 1 - kb);
+        u32 nk = min(256u, last + 1 - kb);
         acc0 *= corr;
         acc1 *= corr;
         for (u32 j = 0; j < nk; j++) {

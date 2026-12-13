@@ -68,6 +68,42 @@ pub fn write_artifact(
     std::fs::write(path, &*bytes).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
+/// A sub-job's sink: progress goes to the outer job's sink, the artifact is
+/// kept in memory (never written) for the outer job to use.
+pub struct Capture<'a> {
+    pub inner: &'a dyn ProgressSink,
+    pub bytes: std::sync::Mutex<Option<Vec<u8>>>,
+}
+
+impl<'a> Capture<'a> {
+    pub fn new(inner: &'a dyn ProgressSink) -> Self {
+        Self {
+            inner,
+            bytes: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn take(&self) -> Option<Vec<u8>> {
+        self.bytes.lock().unwrap().take()
+    }
+}
+
+impl ProgressSink for Capture<'_> {
+    fn stage(&self, stage: Stage) {
+        self.inner.stage(stage);
+    }
+    fn note(&self, msg: &str) {
+        self.inner.note(msg);
+    }
+    fn cancelled(&self) -> bool {
+        self.inner.cancelled()
+    }
+    fn artifact(&self, _path: &std::path::Path, bytes: &[u8]) -> Result<bool, String> {
+        *self.bytes.lock().unwrap() = Some(bytes.to_vec());
+        Ok(true)
+    }
+}
+
 /// A sink that drops everything. Useful for non-interactive callers and tests.
 pub struct NullSink;
 
