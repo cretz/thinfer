@@ -603,6 +603,12 @@ const GROOM_MAX_POINTS: usize = 96;
 const GROOM_TAPER: f64 = 0.3;
 
 fn shell_stack(style: &Style) -> (f64, usize) {
+    // Under a groom's strands only a coat over the bare scalp: one layer
+    // (a stack of combed shells under strands that run their own way showed
+    // as a blocky patch wherever the strands thin out).
+    if style.groom.is_some() {
+        return (0.001, 1);
+    }
     if style.length >= CARD_MIN {
         return (0.003, 4);
     }
@@ -691,6 +697,9 @@ fn shells(
 
 /// Strand-texture texel size against the head sheet's.
 pub const SHELL_TEXEL: u32 = 2;
+/// The coat's luminance under a groom (a root's: a little under the
+/// streaks' mean).
+const ROOT_COAT: f64 = 0.8;
 
 /// The shell texture (luminance, alpha) at 1/[`SHELL_TEXEL`] of the head
 /// sheet: line-integral streaks of 3D noise along the comb, a fine strand
@@ -723,7 +732,18 @@ pub fn shell_texture(
     );
     let mut out = vec![[0u8; 2]; (w * h) as usize];
     let mut set = vec![false; (w * h) as usize];
+    // Under a groom: the roots' smooth color, no streaks of its own.
+    let streaks = style.groom.is_none();
     for (o, v, cov) in ranks {
+        if !streaks {
+            let edge = (cov * cov * (3.0 - 2.0 * cov)).powi(3);
+            out[o] = [
+                (ROOT_COAT * 255.0) as u8,
+                (edge * 255.0).round().max(1.0) as u8,
+            ];
+            set[o] = true;
+            continue;
+        }
         // Across the hairline the coat fades in smoothly, strands still
         // varying: thinning to only the longest strands read as dark specks
         // (full-height strands at the edge render as solid dark blobs).
@@ -1202,22 +1222,75 @@ pub fn build(
         let target: Vec<V3> = head_verts.iter().map(|&v| body.vertices[v]).collect();
         let sim = g.fit(&target, eye_z);
         let n = g.strands.len().min(GROOM_CARDS);
-        let lines: Vec<Vec<V3>> = (0..n)
+        let placed: Vec<Vec<V3>> = (0..n)
             .map(|k| {
                 let src = &g.strands[k * g.strands.len() / n];
                 let moved: Vec<V3> = src.iter().map(|&p| sim.apply(p)).collect();
                 let shift = sub(surface(moved[0]).0, moved[0]);
-                let line: Vec<V3> = moved
+                moved
                     .iter()
                     .map(|&q| rest_on(add(q, shift), GROOM_CLEAR, false))
-                    .collect();
-                let length: f64 = line.windows(2).map(|w| norm(sub(w[1], w[0]))).sum();
-                let points = ((length / GROOM_SEGMENT) as usize).clamp(2, GROOM_MAX_POINTS);
-                super::groom::resample(&line, points)
+                    .collect()
             })
             .collect();
-        let roots: Vec<V3> = lines.iter().map(|l| l[0]).collect();
-        let width = GROOM_OVERLAP * super::groom::median_spacing(&roots);
+        let roots: Vec<V3> = placed.iter().map(|l| l[0]).collect();
+        let spacing = super::groom::median_spacing(&roots);
+        // Settled as real hair hangs: from the follicle, by its weight, on
+        // the whole body standing at ease (arms down beside the torso: long
+        // hair ended inside the torso and out at the armpits against the
+        // head-and-shoulders surface), strands keeping their spacing (the
+        // hair's volume).
+        let skin_tris: Vec<[u32; 3]> = data
+            .tris
+            .iter()
+            .zip(&data.tri_group)
+            .filter(|(_, g)| **g == 0)
+            .map(|(t, _)| *t)
+            .collect();
+        let at_ease = crate::anny::model::arms_down(data, body);
+        let ease_normals = vertex_normals(&at_ease, &data.tris);
+        let skin = TriBvh::new(&at_ease, &skin_tris);
+        // Out of the body and the face; resting on it within twice the
+        // clearance (or held off the face).
+        let collide = |q: V3| -> (V3, Option<V3>) {
+            let hit = skin.nearest(q);
+            let t = skin_tris[hit.tri as usize];
+            let (mut p, mut nrm) = ([0.0; 3], [0.0; 3]);
+            for k in 0..3 {
+                p = add(p, scale(at_ease[t[k] as usize], hit.bary[k]));
+                nrm = add(nrm, scale(ease_normals[t[k] as usize], hit.bary[k]));
+            }
+            let nrm = normalize(nrm);
+            let above = dot(sub(q, p), nrm);
+            let q = if above < GROOM_CLEAR {
+                add(p, scale(nrm, GROOM_CLEAR))
+            } else {
+                q
+            };
+            let out = off_face(q);
+            // Held off the face: against an upright plane facing front.
+            let support = if out != q {
+                Some([0.0, -1.0, 0.0])
+            } else {
+                (above < 2.0 * GROOM_CLEAR).then_some(nrm)
+            };
+            (out, support)
+        };
+        let settled = super::drape::settle(
+            &placed,
+            style.curl,
+            super::drape::guide_spacing(placed.len()),
+            &collide,
+        );
+        let lines: Vec<Vec<V3>> = settled
+            .iter()
+            .map(|line| {
+                let length: f64 = line.windows(2).map(|w| norm(sub(w[1], w[0]))).sum();
+                let points = ((length / GROOM_SEGMENT) as usize).clamp(2, GROOM_MAX_POINTS);
+                super::groom::resample(line, points)
+            })
+            .collect();
+        let width = GROOM_OVERLAP * spacing;
         for (k, line) in lines.iter().enumerate() {
             let tilt = LOCK_TILT * (2.0 * rnd(seed ^ k as u64, 12) - 1.0);
             emit(&mut cards, line, line, width, GROOM_TAPER, 1 + k % 7, tilt);

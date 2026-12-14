@@ -178,7 +178,18 @@ pub struct FaceLayer {
     pub rgba: Vec<[u8; 4]>,
     /// Facial hair density (0..255) per texel, when the photos show a beard.
     pub beard: Option<Vec<u8>>,
+    /// How glossy the skin showed (0..255 per texel, [`GLOSS_FULL`]'s shine
+    /// share at 255): dewy makeup, an oily T-zone.
+    pub gloss: Vec<u8>,
 }
+
+/// Smoothing passes over the brow share (see [`brow_depth`]).
+const BROW_BLUR: usize = 3;
+
+/// The shine share read as fully glossy skin, and the smoothing passes over
+/// the shine estimates.
+pub const GLOSS_FULL: f64 = 0.25;
+const GLOSS_BLUR: usize = 10;
 
 /// How far the hair falls in a photo.
 #[derive(Clone, Copy, Debug)]
@@ -201,6 +212,8 @@ pub struct FaceColors {
     pub hair_palette: Vec<[u8; 3]>,
     /// The eyebrows' hairs (often far from the head hair's color).
     pub brows: Option<[u8; 3]>,
+    /// The upper lash line (lashes, often darker than the brows).
+    pub lashes: Option<[u8; 3]>,
     /// Hair reaching below the chin.
     pub long_hair: Option<bool>,
     /// How aligned the hair's strands are (structure-tensor coherence, 0..1:
@@ -346,6 +359,7 @@ pub fn project(
             samples.push(Sample {
                 k,
                 c: c.map(|v| to_linear(v as f64 / 255.0)),
+                shine: 0.0,
                 // A photo the fit trusts less (its landmarks noisier) blends
                 // in less: misregistered, its pixels smear.
                 wt: facing.powi(VIEW_SHARPNESS) * m * trust,
@@ -357,6 +371,7 @@ pub fn project(
                 n: n.map(|v| v / len),
                 clear: m > 0.5 && (class == class::SKIN || class == class::NOSE),
                 feature: NO_BEARD.contains(&class),
+                brow: class == class::L_BROW || class == class::R_BROW,
             });
         }
         chroma.push(skin_chroma(samples.iter().filter(|s| s.clear).map(|s| s.c)));
@@ -370,8 +385,19 @@ pub fn project(
         for s in &mut samples {
             // The fit is trusted as far as the view sees the surface: toward
             // grazing it extrapolates to normals it barely saw.
-            let g = 1.0 + (light.gain(s.n) - 1.0) * s.conf.clamp(0.0, 1.0);
+            let raw = light.raw_gain(s.n);
+            let g =
+                1.0 + (raw.clamp(DELIGHT_GAIN.0, DELIGHT_GAIN.1) - 1.0) * s.conf.clamp(0.0, 1.0);
             s.c = s.c.map(|c| c * g);
+            // A shadow deeper than the gain can take off (under the jaw, lit
+            // from above) stays in the color: trusted that much less, the
+            // body's tone fills in (it rendered as a dark band along the jaw).
+            if raw > DELIGHT_GAIN.1 {
+                let t = (DELIGHT_GAIN.1 / raw).powi(2);
+                s.wt *= t;
+                s.soft *= t;
+                s.conf *= t;
+            }
         }
         views.push(samples);
     }
@@ -435,8 +461,14 @@ pub fn project(
     let mut skin = vec![0.0f64; head.len()];
     let mut broad_acc = vec![[0.0f64; 3]; head.len()];
     let mut broad_w = vec![0.0f64; head.len()];
+    let mut shine = vec![0.0f64; head.len()];
+    let mut brow = vec![0.0f64; head.len()];
     for (v, b) in views.iter().zip(&bands) {
         for (s, band) in v.iter().zip(b) {
+            shine[s.k] += s.wt * s.shine;
+            if s.brow {
+                brow[s.k] += s.wt;
+            }
             for c in 0..3 {
                 acc[s.k][c] += s.wt * band.detail[c];
                 broad_acc[s.k][c] += s.soft * band.base[c];
@@ -487,30 +519,36 @@ pub fn project(
         .collect();
     // The skin's chroma back to what the photo shows: shine removal,
     // delighting and the view blend each shift it, by an amount that
-    // varies with the person and the light.
-    let photo = match reference.and_then(|r| chroma[r]) {
-        Some((target, _)) => {
-            let seen: Vec<[f64; 3]> = (0..head.len())
-                .filter(|&k| conf[k] > 0.9)
-                .map(|k| photo[k])
-                .collect();
-            let s = match_chroma(&seen, target);
-            tracing::info!(target: "thinfer::diag", saturation = s, "face skin chroma match");
-            // On the skin only: brows and lips keep the photo's colors (a
-            // dark brow saturated with the skin turned red-brown).
-            photo
-                .iter()
-                .enumerate()
-                .map(|(k, c)| {
-                    let l = lum(c);
-                    let share = (skin[k] / wsum[k].max(1e-9)).clamp(0.0, 1.0);
-                    let sk = 1.0 + (s - 1.0) * share;
-                    c.map(|v| (l + (v - l) * sk).max(0.0))
-                })
-                .collect()
-        }
-        _ => photo,
+    // varies with the person and the light. Again at the end: the cast
+    // repair, the seam's pull to the tone and the highlight compression
+    // shift it again (the finished face came out ~10% redder than the photo,
+    // green against red).
+    let target = reference.and_then(|r| chroma[r]).map(|(t, _)| t);
+    let match_skin = |photo: Vec<[f64; 3]>, stage: &str| -> Vec<[f64; 3]> {
+        let Some(target) = target else {
+            return photo;
+        };
+        let seen: Vec<[f64; 3]> = (0..head.len())
+            .filter(|&k| conf[k] > 0.9)
+            .map(|k| photo[k])
+            .collect();
+        let s = match_chroma(&seen, target);
+        tracing::info!(target: "thinfer::diag", saturation = s, stage, "face skin chroma match");
+        // On the skin only: brows and lips keep the photo's colors (a
+        // dark brow saturated with the skin turned red-brown).
+        photo
+            .iter()
+            .enumerate()
+            .map(|(k, c)| {
+                let l = lum(c);
+                let share = (skin[k] / wsum[k].max(1e-9)).clamp(0.0, 1.0);
+                let sk = 1.0 + (s - 1.0) * share;
+                c.map(|v| (l + (v - l) * sk).max(0.0))
+            })
+            .collect()
     };
+    let photo = match_skin(photo, "projected");
+    let photo = neutral_casts(&photo, &skin, &wsum, &conf, &smooth);
     let photo = symmetric_light(&photo, &conf, &smooth, &mirrors(texels, &head, mid));
     // Alpha: pull in from unreliable edges, then feather on the surface.
     let a0 = smooth.run(&conf, 6);
@@ -625,6 +663,16 @@ pub fn project(
             })
             .collect()
     };
+    let photo = match_skin(photo, "finished");
+    // The brow share smoothed on the surface: taken per texel it is as
+    // coarse as the views' sampling, and darkening by it drew stepped edges.
+    let brow_share: Vec<f64> = smooth.run(
+        &(0..head.len())
+            .map(|k| brow[k] / wsum[k].max(1e-9))
+            .collect::<Vec<_>>(),
+        BROW_BLUR,
+    );
+    let photo = brow_depth(photo, &brow_share, photos);
     let feature: Vec<f64> = feature
         .iter()
         .zip(&wsum)
@@ -635,6 +683,15 @@ pub fn project(
         .flatten();
     let mut rgba = vec![[0u8; 4]; (sw * sh) as usize];
     let mut beard_map = vec![0u8; (sw * sh) as usize];
+    // How glossy the skin showed: its shine's share, smoothed (a highlight
+    // falls where the light was; the skin's gloss is broader than that).
+    let gloss: Vec<f64> = smooth.run(
+        &(0..head.len())
+            .map(|k| shine[k] / wsum[k].max(1e-9))
+            .collect::<Vec<_>>(),
+        GLOSS_BLUR,
+    );
+    let mut gloss_map = vec![0u8; (sw * sh) as usize];
     for (k, &ti) in head.iter().enumerate() {
         // Beard the photos do not see (under the jaw) is painted with the
         // beard's color, the skin showing through it.
@@ -656,6 +713,7 @@ pub fn project(
         let o = (t.y * sw + t.x) as usize;
         rgba[o] = [c[0], c[1], c[2], (a.min(1.0) * 255.0).round() as u8];
         beard_map[o] = (d * 255.0).round() as u8;
+        gloss_map[o] = ((gloss[k] / GLOSS_FULL).clamp(0.0, 1.0) * 255.0).round() as u8;
     }
     let colors = FaceColors {
         skin: tone.map(|v| (to_gamma(v) * 255.0).round() as u8),
@@ -663,6 +721,7 @@ pub fn project(
         hair: hair(photos),
         hair_palette: hair_palette(photos),
         brows: brows(photos),
+        lashes: lashes(photos),
         long_hair: long_hair(photos),
         hair_coherence: hair_coherence(photos),
         hairline_z: front_hairline(texels, &head, &conf),
@@ -684,6 +743,7 @@ pub fn project(
             h: sh,
             rgba,
             beard,
+            gloss: gloss_map,
         },
         colors,
     )
@@ -1468,6 +1528,9 @@ struct Sample {
     /// Head texel index.
     k: usize,
     c: [f64; 3],
+    /// The share of its brightness that was the skin's shine (removed as
+    /// such; kept as how glossy the skin is there).
+    shine: f64,
     /// Blend weight (detail band).
     wt: f64,
     /// Blend weight of the broad band.
@@ -1480,6 +1543,8 @@ struct Sample {
     clear: bool,
     /// A feature no beard grows on (nose, lips, eyes, brows, ears).
     feature: bool,
+    /// An eyebrow.
+    brow: bool,
 }
 
 /// A sample split into its view's broad color (the skin's, low-passed) and
@@ -1622,10 +1687,10 @@ impl Lighting {
         }
     }
 
-    /// The factor that removes the light at normal `n`.
-    fn gain(&self, n: V3) -> f64 {
+    /// The factor that removes the light at normal `n` (unbounded).
+    fn raw_gain(&self, n: V3) -> f64 {
         let s: f64 = sh9(n).iter().zip(&self.coef).map(|(f, c)| f * c).sum();
-        (1.0 / s.max(1e-3)).clamp(DELIGHT_GAIN.0, DELIGHT_GAIN.1)
+        1.0 / s.max(1e-3)
     }
 }
 
@@ -1637,6 +1702,103 @@ impl Lighting {
 /// Skin chroma as green and blue against red (medians), from skin
 /// `colors` near and below the median brightness: lit skin, past the
 /// shadow, short of the shine.
+/// Smoothing passes for [`neutral_casts`] (diffusion: the radius grows with
+/// the square root, ~5 mm per edge on the face): the texel's own chroma
+/// (~7 mm, features kept) and the broad skin around it (~7 cm, wider than a
+/// cast, which would otherwise dilute itself into its own reference).
+const CAST_LOCAL: usize = 4;
+const CAST_FIELD: usize = 400;
+
+/// Local color casts toward grey or green, where delighting divided a
+/// photo's shadowed skin (the side of a nose) by a light it got wrong,
+/// back to the skin's chroma around them. Only casts toward neutral are
+/// undone (freckles, a flushed cheek, a nose's pink tip are redder than the
+/// skin, not greyer), and on skin only (`skin`/`wsum`: the skin share), so
+/// lips and brows keep their colors.
+fn neutral_casts(
+    photo: &[[f64; 3]],
+    skin: &[f64],
+    wsum: &[f64],
+    conf: &[f64],
+    smooth: &Smoother,
+) -> Vec<[f64; 3]> {
+    let n = photo.len();
+    let share: Vec<f64> = (0..n)
+        .map(|k| (skin[k] / wsum[k].max(1e-9)).clamp(0.0, 1.0))
+        .collect();
+    // Chromaticity (rgb over its sum): lighting-level free.
+    let chroma: Vec<[f64; 3]> = photo
+        .iter()
+        .map(|c| {
+            let t = (c[0] + c[1] + c[2]).max(1e-6);
+            c.map(|v| v / t)
+        })
+        .collect();
+    let field_of = |w: &[f64], it: usize| -> Vec<[f64; 3]> {
+        let den = smooth.run(w, it);
+        let ch: Vec<Vec<f64>> = (0..3)
+            .map(|a| smooth.run(&(0..n).map(|k| chroma[k][a] * w[k]).collect::<Vec<_>>(), it))
+            .collect();
+        (0..n)
+            .map(|k| [0, 1, 2].map(|a| ch[a][k] / den[k].max(1e-9)))
+            .collect()
+    };
+    let w: Vec<f64> = (0..n).map(|k| share[k] * conf[k].max(0.05)).collect();
+    let local = field_of(&w, CAST_LOCAL);
+    let field = field_of(&w, CAST_FIELD);
+    // Saturation of a chromaticity: its distance from neutral (1/3 each).
+    let sat = |c: &[f64; 3]| {
+        c.iter()
+            .map(|v| (v - 1.0 / 3.0).powi(2))
+            .sum::<f64>()
+            .sqrt()
+    };
+    // Luminance the same way: a shading residue the delighting left (the
+    // shadowed side of a nose) is darker than the skin around it at the
+    // same scale. Only deficits are lifted, and only partly: pores and
+    // freckles are finer than `CAST_LOCAL` and stay.
+    let lw: Vec<f64> = (0..n).map(|k| lum(&photo[k]) * w[k]).collect();
+    let l_local = smooth.run(&lw, CAST_LOCAL);
+    let l_field = smooth.run(&lw, CAST_FIELD);
+    let den_local = smooth.run(&w, CAST_LOCAL);
+    let den_field = smooth.run(&w, CAST_FIELD);
+    let mut fixed = 0usize;
+    let mut lifted = 0usize;
+    let out = (0..n)
+        .map(|k| {
+            let mut c = photo[k];
+            let (sl, sf) = (sat(&local[k]), sat(&field[k]));
+            if sf > 1e-6 && sl < sf {
+                let w = ((sf - sl) / sf * 3.0).clamp(0.0, 1.0) * share[k];
+                if w > 0.2 {
+                    fixed += 1;
+                }
+                c = [0, 1, 2].map(|a| c[a] * (field[k][a] / local[k][a].max(1e-6)).powf(w));
+            }
+            let ll = l_local[k] / den_local[k].max(1e-9);
+            let lf = l_field[k] / den_field[k].max(1e-9);
+            if ll > 1e-6 && ll < lf {
+                // On surely bare skin only: a brow, a lash line, a lip's edge
+                // (or makeup's definition) is dark on purpose, and a soft
+                // share there lifted brows to half again the photo's.
+                let bare = ((share[k] - 0.8) / 0.18).clamp(0.0, 1.0);
+                let gain = (lf / ll).powf(SHADE_LIFT * bare);
+                if gain > 1.05 {
+                    lifted += 1;
+                }
+                c = c.map(|v| v * gain);
+            }
+            c
+        })
+        .collect();
+    tracing::info!(target: "thinfer::diag", chroma = fixed, luminance = lifted, "face neutral casts");
+    out
+}
+
+/// How much of a local shading deficit [`neutral_casts`] lifts (some of it
+/// is the skin's own: under-eye darkness, a cheek's freckle cluster).
+const SHADE_LIFT: f64 = 0.7;
+
 fn skin_chroma(colors: impl Iterator<Item = [f64; 3]>) -> Option<(f64, f64)> {
     let mut skin: Vec<[f64; 3]> = colors.filter(|c| c[0] > 1e-3).collect();
     if skin.len() < 200 {
@@ -1719,6 +1881,7 @@ fn remove_shine(samples: &mut [Sample], smooth: &Smoother, n: usize) {
             0.0
         };
         let shine = (e * t + around * (1.0 - t)).min(SHINE_MAX * s.c[2]);
+        s.shine = shine / lum(&s.c).max(1e-6);
         s.c = s.c.map(|v| (v - shine).max(0.0));
     }
 }
@@ -2037,6 +2200,67 @@ fn median_rgb(mut px: Vec<[f32; 3]>) -> Option<[u8; 3]> {
     Some(out)
 }
 
+/// The brows as dark against the skin as the photos show them. The texture's
+/// brows came out half again lighter against its skin than the photos'
+/// (sD: 0.42 against 0.23, green): the blends, delighting and repairs all
+/// pull a small dark feature toward its surroundings. Texels darken by
+/// their brow share until the brows' dark band (as [`brows`] reads it) sits
+/// at the photos' ratio to the clear skin; never lightened.
+fn brow_depth(photo: Vec<[f64; 3]>, share: &[f64], photos: &[Photo]) -> Vec<[f64; 3]> {
+    let band = |classes: &[u8], lo: usize, hi: usize| -> Option<f64> {
+        let mut l: Vec<f64> = Vec::new();
+        for ph in photos {
+            for (i, &k) in ph.classes.iter().enumerate() {
+                if classes.contains(&k) {
+                    let p = pixel(ph, i % ph.img.w, i / ph.img.w);
+                    l.push(lum(&p.map(|v| to_linear(v as f64 / 255.0))));
+                }
+            }
+        }
+        if l.len() <= 50 {
+            return None;
+        }
+        l.sort_by(f64::total_cmp);
+        let n = l.len();
+        let part = &l[n * lo / 100..n * hi / 100];
+        Some(part[part.len() / 2])
+    };
+    let (Some(brow_l), Some(skin_l)) = (
+        band(&[class::L_BROW, class::R_BROW], 10, 50),
+        band(&[class::SKIN], 25, 75),
+    ) else {
+        return photo;
+    };
+    let mut brows: Vec<f64> = (0..photo.len())
+        .filter(|&k| share[k] > 0.5)
+        .map(|k| lum(&photo[k]))
+        .collect();
+    let mut skins: Vec<f64> = (0..photo.len())
+        .filter(|&k| share[k] < 0.01)
+        .map(|k| lum(&photo[k]))
+        .collect();
+    if brows.len() < 50 || skins.len() < 50 {
+        return photo;
+    }
+    brows.sort_by(f64::total_cmp);
+    skins.sort_by(f64::total_cmp);
+    let mid = |v: &[f64], lo: usize, hi: usize| {
+        let part = &v[v.len() * lo / 100..v.len() * hi / 100];
+        part[part.len() / 2]
+    };
+    let (have, skin) = (mid(&brows, 10, 50), mid(&skins, 25, 75));
+    let want = brow_l / skin_l.max(1e-6) * skin;
+    let gain = (want / have.max(1e-6)).min(1.0);
+    tracing::info!(target: "thinfer::diag", photo_ratio = format!("{:.3}", brow_l / skin_l), texture_ratio = format!("{:.3}", have / skin), gain = format!("{gain:.3}"), "brow depth");
+    photo
+        .into_iter()
+        .zip(share)
+        // By the share squared: the share spreads past the hairs (blends of
+        // views), and darkening all of it drew heavy, hard-edged brows.
+        .map(|(c, &b)| c.map(|v| v * gain.powf(b * b)))
+        .collect()
+}
+
 fn pixel(ph: &Photo, x: usize, y: usize) -> [f32; 3] {
     let o = (y * ph.img.w + x) * 3;
     [ph.img.data[o], ph.img.data[o + 1], ph.img.data[o + 2]]
@@ -2167,6 +2391,36 @@ fn brows(photos: &[Photo]) -> Option<[u8; 3]> {
     px.sort_by(|a, b| l(a).total_cmp(&l(b)));
     let n = px.len();
     median_rgb(px[n / 10..n / 2].to_vec())
+}
+
+/// How far above the eye's top edge the lash line is read, in parse
+/// pixels (the parse's eye class ends at the lid margin, the lashes on it).
+const LASH_BAND: f64 = 2.0;
+
+/// Upper lash line color: just above each column's topmost eye pixel, the
+/// darker part (lashes; the lighter part is lid skin between them).
+fn lashes(photos: &[Photo]) -> Option<[u8; 3]> {
+    let mut px = Vec::new();
+    for ph in photos {
+        let (w, h) = (ph.img.w, ph.img.h);
+        let band = (LASH_BAND * ph.parse_px).round().max(1.0) as usize;
+        let eye = |x: usize, y: usize| matches!(ph.classes[y * w + x], class::L_EYE | class::R_EYE);
+        for x in 0..w {
+            let Some(top) = (0..h).find(|&y| eye(x, y)) else {
+                continue;
+            };
+            for y in top.saturating_sub(band)..top {
+                px.push(pixel(ph, x, y));
+            }
+        }
+    }
+    if px.len() <= 50 {
+        return None;
+    }
+    let l = |p: &[f32; 3]| 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
+    px.sort_by(|a, b| l(a).total_cmp(&l(b)));
+    let n = px.len();
+    median_rgb(px[..n * 3 / 10].to_vec())
 }
 
 /// Mean structure-tensor coherence over the hair (gradients smoothed over a

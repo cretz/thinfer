@@ -237,7 +237,7 @@ impl LocalExecutor {
     ) -> Result<JobSummary, String> {
         let portrait = req.portrait_request();
         let views = req.view_requests();
-        if portrait.is_none() && views.is_empty() {
+        if portrait.is_none() && views.is_empty() && req.views.is_empty() {
             return crate::character::run(Some(&self.backend), req, sink).await;
         }
         let mut req = req.clone();
@@ -256,6 +256,16 @@ impl LocalExecutor {
             self.run_image(v, &capture).await?;
             let png = capture.take().ok_or("the face view made no image")?;
             req.refs.push(crate::request::ImageBytes(png));
+        }
+        // Views made (and reviewed) beforehand: extra photos after the real
+        // ones. Moved only now: `view_requests` makes none while they are set.
+        if !req.views.is_empty() {
+            sink.note(&format!(
+                "using {} face view(s) given with the job",
+                req.views.len()
+            ));
+            let given = std::mem::take(&mut req.views);
+            req.refs.extend(given);
         }
         crate::character::run(Some(&self.backend), &req, sink).await
     }

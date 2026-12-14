@@ -1185,7 +1185,8 @@ const CURL_CLEAR: f64 = 0.2;
 /// the same landmarks on the head `lm3d` (template frame), reframed, then
 /// [`reconstruct`] from seeded noise; the follicles that grow hair, curled
 /// from `bank` to the network's curl, then refined to the photo's hair
-/// (`parse`: the photo's face-parse classes per pixel).
+/// (`parse`: the photo's face-parse classes per pixel). `curl_gain` scales
+/// the network's curl (0: the hair is known straight, no curls added).
 #[allow(clippy::too_many_arguments)]
 pub async fn from_photo<T: Tensors + ?Sized>(
     backend: &Arc<WgpuBackend>,
@@ -1197,7 +1198,8 @@ pub async fn from_photo<T: Tensors + ?Sized>(
     lm2d: &[[f64; 2]; 68],
     lm3d: &[V3; 68],
     seed: u64,
-) -> Result<Vec<Vec<V3>>, OnnxError> {
+    curl_gain: f32,
+) -> Result<super::safehair_refine::Refined, OnnxError> {
     let view = PhotoView::new(photo, lm2d, lm3d);
     let (img, cam) = reframe(&view.sq, &view.cam);
     tracing::info!(target: thinfer_core::trace::DIAG, r = ?cam.r, t = ?cam.t, k = ?cam.k, "safe-hair camera");
@@ -1211,7 +1213,7 @@ pub async fn from_photo<T: Tensors + ?Sized>(
         .zip(&d.occ)
         .zip(&d.desc)
         .filter(|((_, o), _)| **o > TAU_OCC)
-        .map(|((p, _), desc)| (p.to_vec(), desc[1]))
+        .map(|((p, _), desc)| (p.to_vec(), desc[1] * curl_gain))
         .unzip();
     let bvh = TriBvh::new(&t.head, &t.head_tris);
     let vn = vertex_normals(&t.head, &t.head_tris);
@@ -1247,7 +1249,7 @@ pub fn fit_to_photo(
     lm2d: &[[f64; 2]; 68],
     lm3d: &[V3; 68],
     seed: u64,
-) -> Vec<Vec<V3>> {
+) -> super::safehair_refine::Refined {
     let view = PhotoView::new(photo, lm2d, lm3d);
     let bvh = TriBvh::new(verts, tris);
     let vn = vertex_normals(verts, tris);
@@ -1317,13 +1319,13 @@ impl<'a> PhotoView<'a> {
         photo: &Image,
         parse: &[u8],
         seed: u64,
-    ) -> Vec<Vec<V3>> {
+    ) -> super::safehair_refine::Refined {
         let t0 = std::time::Instant::now();
         let out = refine_to_photo(
             strands, verts, head, photo, parse, &self.sq, self.k, self.off, &self.cam, self.lm3d,
             seed,
         );
-        tracing::info!(target: thinfer_core::trace::DIAG, strands = out.len(), secs = format!("{:.1}", t0.elapsed().as_secs_f64()), "safe-hair refine");
+        tracing::info!(target: thinfer_core::trace::DIAG, strands = out.strands.len(), secs = format!("{:.1}", t0.elapsed().as_secs_f64()), "safe-hair refine");
         out
     }
 }
@@ -1349,7 +1351,7 @@ fn refine_to_photo(
     cam: &Camera,
     lm3d: &[V3; 68],
     seed: u64,
-) -> Vec<Vec<V3>> {
+) -> super::safehair_refine::Refined {
     use super::face::class;
     use super::safehair_refine as rf;
     let side = SQUARE;

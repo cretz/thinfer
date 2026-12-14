@@ -318,6 +318,78 @@ pub fn pose(data: &AnnyData, body: &Body, deltas: &[Rigid]) -> (Vec<Rigid>, Vec<
     (world, transforms)
 }
 
+/// How far a relaxed upper arm hangs out from vertical (rad): standing at
+/// ease, the upper arm is abducted about 10 degrees, clear of the torso.
+const RELAXED_ABDUCTION: f64 = 0.17;
+
+/// The body standing at ease: each upper arm (and everything below it)
+/// turned about its shoulder joint to hang beside the torso. What hair rests
+/// against (it lies over the shoulders, not between arm and torso).
+pub fn arms_down(data: &AnnyData, body: &Body) -> Vec<V3> {
+    let nb = data.bone_count();
+    let bone = |n: &str| data.bone_labels.iter().position(|b| b == n);
+    let below = |mut b: usize, top: usize| loop {
+        if b == top {
+            return true;
+        }
+        if b == 0 {
+            return false;
+        }
+        b = data.bone_parents[b] as usize;
+    };
+    let mut t = vec![Rigid::IDENTITY; nb];
+    for (arm, fore) in [("LeftArm", "LeftForeArm"), ("RightArm", "RightForeArm")] {
+        let (Some(a), Some(f)) = (bone(arm), bone(fore)) else {
+            continue;
+        };
+        let h = body.heads[a];
+        let d = sub(body.heads[f], h);
+        let want = [
+            d[0].signum() * RELAXED_ABDUCTION.sin(),
+            0.0,
+            -RELAXED_ABDUCTION.cos(),
+        ];
+        let r = rotation_onto(scale(d, 1.0 / norm(d).max(1e-12)), want);
+        let turn = Rigid {
+            r,
+            t: sub(h, mat_vec(&r, h)),
+        };
+        for (b, tb) in t.iter_mut().enumerate() {
+            if below(b, a) {
+                *tb = turn;
+            }
+        }
+    }
+    skin(data, body, &t)
+}
+
+/// The rotation taking unit `a` onto unit `b` (Rodrigues).
+fn rotation_onto(a: V3, b: V3) -> M3 {
+    let v = cross(a, b);
+    let c = dot(a, b);
+    if norm(v) < 1e-12 {
+        return I3;
+    }
+    let k = 1.0 / (1.0 + c);
+    [
+        [
+            c + k * v[0] * v[0],
+            k * v[0] * v[1] - v[2],
+            k * v[0] * v[2] + v[1],
+        ],
+        [
+            k * v[1] * v[0] + v[2],
+            c + k * v[1] * v[1],
+            k * v[1] * v[2] - v[0],
+        ],
+        [
+            k * v[2] * v[0] - v[1],
+            k * v[2] * v[1] + v[0],
+            c + k * v[2] * v[2],
+        ],
+    ]
+}
+
 /// Linear blend skinning of the rest vertices.
 pub fn skin(data: &AnnyData, body: &Body, transforms: &[Rigid]) -> Vec<V3> {
     super::build::parallel_map(data.vertex_count(), |v| {

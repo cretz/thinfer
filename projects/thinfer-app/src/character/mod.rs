@@ -9,13 +9,14 @@
 //! Prompts are job data: never logged.
 
 pub mod asset;
+pub mod describe;
 #[cfg(feature = "vault")]
 pub mod library;
 pub mod likeness;
 pub mod look;
 pub mod motion;
 pub mod outfit;
-pub mod prompt;
+pub mod shapes;
 pub mod stock;
 pub mod strand_hair;
 pub mod views;
@@ -24,12 +25,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use thinfer_client::wire::{BodyReading, GarmentReading};
 use thinfer_core::backend::WgpuBackend;
 use thinfer_core::manifest::{FileRef, ModelManifest};
 use thinfer_core::policy::ResidencyBudget;
-use thinfer_models::anny::geom::{V3, quat, quat_mat};
+use thinfer_models::anny::geom::{V3, add, quat, quat_mat};
 use thinfer_models::anny::model::{Body, Shape, coefficients, rest};
 use thinfer_models::anny::{AnnyData, PHENOTYPES, build, manifest as anny_manifest};
+use thinfer_models::character::definition;
 use thinfer_models::character::face::dense;
 use thinfer_models::character::garment::Garment;
 use thinfer_models::character::gltf::Material;
@@ -142,6 +145,17 @@ pub struct CharacterRequest {
     pub refs: Vec<ImageBytes>,
     /// Face views to generate from the first photo (see [`views`]).
     pub face_views: u32,
+    /// Face views made beforehand (reviewed by the user), used instead of
+    /// generating `face_views`.
+    pub views: Vec<ImageBytes>,
+    /// Body: the description as already read (and edited by the user).
+    pub reading: Option<BodyReading>,
+    /// Outfit: the clothing as already read.
+    pub garments: Option<Vec<GarmentReading>>,
+    /// Only read the description (the result is the reading, as JSON).
+    pub describe_only: bool,
+    /// The text model that reads descriptions.
+    pub describe_model: crate::model::TextModelId,
     /// The face's 3D shape from MICA (else from the landmarks alone).
     pub face_shape: bool,
     /// The head from the sides, drawn from the first photo by the
@@ -197,6 +211,11 @@ impl std::fmt::Debug for CharacterRequest {
             .field("base", &self.base.as_ref().map(Vec::len))
             .field("refs", &self.refs.len())
             .field("face_views", &self.face_views)
+            .field("views", &self.views.len())
+            .field("reading", &self.reading.is_some())
+            .field("garments", &self.garments.as_ref().map(Vec::len))
+            .field("describe_only", &self.describe_only)
+            .field("describe_model", &self.describe_model)
             .field("face_shape", &self.face_shape)
             .field("head_views", &self.head_views)
             .field("face_refine", &self.face_refine)
@@ -285,9 +304,15 @@ impl CharacterRequest {
     pub fn needs_device(&self) -> bool {
         self.export.is_none()
             && match self.model.part() {
-                CharacterPart::Body => !self.refs.is_empty() || self.portrait_request().is_some(),
+                // The text model reads a description not given as a reading.
+                CharacterPart::Body => {
+                    !self.refs.is_empty()
+                        || self.portrait_request().is_some()
+                        || (self.reading.is_none() && !self.prompt.trim().is_empty())
+                }
+                CharacterPart::Outfit => self.garments.is_none(),
                 CharacterPart::Motion => true,
-                CharacterPart::Outfit | CharacterPart::Asset => false,
+                CharacterPart::Asset => false,
             }
     }
 
@@ -467,12 +492,18 @@ impl Doc {
         Ok(s)
     }
 
-    /// The shaped rest body, with the photos' face shape.
+    /// The shaped rest body, with its anatomical definition and the
+    /// photos' face shape.
     fn body(&self, data: &AnnyData) -> Result<Body, String> {
+        let shape = self.shape()?;
         let mut body = rest(
             data,
-            &coefficients(data, &self.shape()?).map_err(|e| e.to_string())?,
+            &coefficients(data, &shape).map_err(|e| e.to_string())?,
         );
+        for (v, d) in definition::offsets(data, &shape, DEFINITION)? {
+            let p = &mut body.vertices[v as usize];
+            *p = add(*p, d);
+        }
         if let Some(s) = &self.face_shape {
             dense::apply(data, &mut body, &likeness::decode_offsets(s)?);
         }
@@ -634,17 +665,69 @@ pub async fn run(
         .await
         .map_err(|e| format!("{}: {e}", wheel_path.display()))?;
     let data = build::build(&wheel).map_err(|e| e.to_string())?;
+    if req.describe_only {
+        // Only the reading, as JSON, for the user to see and edit.
+        let json = match req.model.part() {
+            CharacterPart::Body => {
+                serde_json::to_vec(&body_reading(backend, req, &data, seed, sink).await?)
+            }
+            CharacterPart::Outfit => {
+                let backend = backend.ok_or(NO_DEVICE)?;
+                let g = describe::outfit(
+                    backend,
+                    req.describe_model,
+                    &req.prompt,
+                    seed,
+                    req.budget,
+                    sink,
+                )
+                .await?;
+                serde_json::to_vec(&serde_json::json!({ "garments": g }))
+            }
+            p => return Err(format!("the {p} part has no description to read")),
+        }
+        .map_err(|e| e.to_string())?;
+        crate::progress::write_artifact(sink, &req.output, json)?;
+        return Ok(JobSummary {
+            output: req.output.clone(),
+            ..Default::default()
+        });
+    }
     match req.model.part() {
         CharacterPart::Body => {
-            let r = prompt::read(&req.prompt);
-            for (k, v) in &r.phenotypes {
-                doc.phenotypes.insert(k.to_string(), *v);
+            // The description, read by the text model (or as given, after the
+            // user saw and edited it): never matched word by word.
+            let r = body_reading(backend, req, &data, seed, sink).await?;
+            let unit = [
+                ("gender", r.gender),
+                ("muscle", r.muscle),
+                ("weight", r.weight),
+                ("proportions", r.proportions),
+                ("cupsize", r.cupsize),
+                ("firmness", r.firmness),
+                ("african", r.african),
+                ("asian", r.asian),
+                ("caucasian", r.caucasian),
+            ];
+            for (k, v) in unit {
+                if let Some(v) = v {
+                    doc.phenotypes.insert(k.into(), v as f64);
+                }
+            }
+            if let Some(y) = r.age_years {
+                doc.phenotypes
+                    .insert("age".into(), describe::age_from_years(y as f64));
+            }
+            // Body parts the description shapes (explicit controls, applied
+            // next, override them).
+            for c in &r.body_shape {
+                doc.local_changes.insert(c.name.clone(), c.amount as f64);
             }
             doc.apply_controls(&req.controls);
             if !doc.phenotypes.contains_key("age") {
                 // Anny's default age (0.5) is about 13: a person is an adult unless told.
                 doc.phenotypes
-                    .insert("age".into(), prompt::age_from_years(DEFAULT_YEARS));
+                    .insert("age".into(), describe::age_from_years(DEFAULT_YEARS));
             }
             let mut long_hair = None;
             let mut coherence = None;
@@ -695,6 +778,7 @@ pub async fn run(
                 }
                 doc.look.hair_palette = l.colors.hair_palette;
                 doc.look.brow_color = l.colors.brows;
+                doc.look.lash_color = l.colors.lashes;
                 long_hair = l.colors.long_hair;
                 coherence = l.colors.hair_coherence;
                 hairline = l.hairline;
@@ -738,41 +822,40 @@ pub async fn run(
                 ));
             }
             let explicit = req.controls.iter().any(|(k, _)| k == "height");
-            if !explicit && (req.base.is_none() || r.height_m.is_some() || r.stature.is_some()) {
-                solve_height(&data, &mut doc, r.height_m, r.stature)?;
+            let height = r.height_cm.map(|cm| cm as f64 / 100.0);
+            if !explicit && (req.base.is_none() || height.is_some()) {
+                solve_height(&data, &mut doc, height, None)?;
             }
-            // A named color wins over the photos; a guess (from ancestry)
-            // only stands in for photos the character never had.
-            let photo_face = doc.face.is_some();
-            let takes = |t: &prompt::Tone| t.said || !photo_face;
-            if let Some(t) = r.skin.as_ref().filter(|t| takes(t)) {
-                doc.look.skin = t.rgb;
+            // A described color wins over the photos.
+            if let Some(c) = r.skin_color {
+                doc.look.skin = c;
             }
             // A named hair color the photos already show ("blonde" over blonde
             // photos) keeps the photos' exact shade; one far from it is a change
             // (dyed hair) and wins.
-            let change = |t: &prompt::Tone| {
+            let change = |rgb: &[u8; 3]| {
                 let d2: f32 = (0..3)
-                    .map(|c| (t.rgb[c] as f32 - doc.look.hair[c] as f32).powi(2))
+                    .map(|c| (rgb[c] as f32 - doc.look.hair[c] as f32).powi(2))
                     .sum();
                 !photo_hair || d2.sqrt() > NAMED_HAIR_CHANGE
             };
-            if let Some(t) = r.hair.as_ref().filter(|t| takes(t) && change(t)) {
-                // The photos' spread of strand colors, moved onto the named color.
+            if let Some(rgb) = r.hair_color.filter(|c| change(c)) {
+                // The photos' spread of strand colors, moved onto the described color.
                 let gain: [f32; 3] =
-                    std::array::from_fn(|c| t.rgb[c] as f32 / doc.look.hair[c].max(1) as f32);
+                    std::array::from_fn(|c| rgb[c] as f32 / doc.look.hair[c].max(1) as f32);
                 for p in &mut doc.look.hair_palette {
                     *p = std::array::from_fn(|c| (p[c] as f32 * gain[c]).min(255.0) as u8);
                 }
-                doc.look.hair = t.rgb;
+                doc.look.hair = rgb;
             }
-            if let Some(c) = r.iris {
+            if let Some(c) = r.eye_color {
                 doc.look.iris = c;
             }
-            if r.hair_style.is_some() || req.base.is_none() || long_hair.is_some() {
+            let style = r.hair_style.as_deref();
+            if style.is_some() || req.base.is_none() || long_hair.is_some() {
                 let female = doc.phenotypes.get("gender").copied().unwrap_or(0.5) > 0.5;
                 let seen = long_hair.map(|l| if l { "long" } else { "short" });
-                doc.hair = hair_for(r.hair_style.or(seen), female);
+                doc.hair = hair_for(style.or(seen), female);
                 // The hair takes the photos' curl (short curls too: without
                 // it, their volume stands up as straight spikes), unless the
                 // named style brings its own ("curly"): a named cut ("short")
@@ -789,7 +872,7 @@ pub async fn run(
                 }
                 // Said beats measured: "wavy" hair waves.
                 if let (Some(c), Some(h)) = (r.hair_curl, doc.hair.as_mut()) {
-                    h.curl = c;
+                    h.curl = c as f64;
                 }
                 // Hair hanging past the chin is cut where theirs ends (every
                 // strand, wherever its root), whatever the style is called;
@@ -875,8 +958,12 @@ pub async fn run(
                     .get_or_insert_with(|| hair_for(None, female).expect("a default style"))
                     .groom = Some(Arc::new(groom));
             }
+            // A strand model draws the photo's hair: none for a bald head (the
+            // style says so), and its groom only where it fits the photo's
+            // hair (else the style's own hair stands).
             if let (model, Some(f)) = (req.hair_model, front.as_ref())
                 && model != strand_hair::HairModel::Procedural
+                && doc.hair.is_some()
             {
                 let backend = backend.ok_or(NO_DEVICE)?;
                 let groom = match model {
@@ -885,10 +972,9 @@ pub async fn run(
                     }
                     _ => strand_hair::safe_hair(backend, &data, &doc, f, seed).await?,
                 };
-                let female = doc.phenotypes.get("gender").copied().unwrap_or(0.5) > 0.5;
-                doc.hair
-                    .get_or_insert_with(|| hair_for(None, female).expect("a default style"))
-                    .groom = Some(Arc::new(groom));
+                if let (Some(groom), Some(h)) = (groom, doc.hair.as_mut()) {
+                    h.groom = Some(Arc::new(groom));
+                }
             }
             let female = doc.phenotypes.get("gender").copied().unwrap_or(0.5) > 0.5;
             doc.stock = [
@@ -902,9 +988,27 @@ pub async fn run(
             .collect();
         }
         CharacterPart::Outfit => {
-            let worn = outfit::read(&req.prompt);
+            let garments = match &req.garments {
+                Some(g) => g.clone(),
+                None => {
+                    let backend = backend.ok_or(NO_DEVICE)?;
+                    describe::outfit(
+                        backend,
+                        req.describe_model,
+                        &req.prompt,
+                        seed,
+                        req.budget,
+                        sink,
+                    )
+                    .await?
+                }
+            };
+            let worn = garments
+                .iter()
+                .map(describe::worn)
+                .collect::<Result<Vec<_>, _>>()?;
             if worn.is_empty() {
-                return Err("no clothing recognized in the description (try \"a red t-shirt, blue jeans and white sneakers\")".into());
+                return Err("the description named no clothing".into());
             }
             if req.replace {
                 doc.outfit.clear();
@@ -1068,6 +1172,34 @@ fn stature_of(data: &AnnyData, doc: &Doc) -> Result<f64, String> {
     Ok(hi - lo)
 }
 
+/// The body description's reading: as given (edited by the user), else the
+/// text model's (none for an empty description).
+async fn body_reading(
+    backend: Option<&Arc<WgpuBackend>>,
+    req: &CharacterRequest,
+    data: &AnnyData,
+    seed: u64,
+    sink: &dyn ProgressSink,
+) -> Result<BodyReading, String> {
+    if let Some(r) = &req.reading {
+        return Ok(describe::tidy_body(r.clone(), &data.local_change_labels));
+    }
+    if req.prompt.trim().is_empty() {
+        return Ok(BodyReading::default());
+    }
+    let backend = backend.ok_or(NO_DEVICE)?;
+    describe::body(
+        backend,
+        req.describe_model,
+        &req.prompt,
+        &data.local_change_labels,
+        seed,
+        req.budget,
+        sink,
+    )
+    .await
+}
+
 /// Set Anny's height control so the body stands `target` meters tall: an
 /// explicit height, else for adults a realistic height for the sex (shifted
 /// by `stature`), else (children) a relative nudge. Height is linear in the
@@ -1082,8 +1214,8 @@ fn solve_height(
     let gender = doc.phenotypes.get("gender").copied().unwrap_or(0.5);
     let target = match target {
         Some(t) => t,
-        None if age >= prompt::age_from_years(18.0) => {
-            prompt::adult_height(gender, stature.unwrap_or(0.0))
+        None if age >= describe::age_from_years(18.0) => {
+            describe::adult_height(gender, stature.unwrap_or(0.0))
         }
         None => {
             if let Some(s) = stature {
@@ -1330,16 +1462,31 @@ fn fiber_albedo(seen: [u8; 3]) -> [u8; 3] {
     c.map(|v| (v * fit * 255.0).round().clamp(0.0, 255.0) as u8)
 }
 
-/// Calibrated on renders against their photos (the parser's hair, its lit
-/// band, 17 subjects): at lift 1.3 and saturation 0.7 the cards rendered
-/// 0.29x the photos' linear luminance (skin under the same lights: 0.63x)
-/// and 0.85x their saturation, one gain for dark and light hair alike (a
-/// power-law fit's exponent came out 1.0). Both are scaled by those ratios:
-/// lift by (0.63 / 0.29)^(1 / 2.2) in sRGB value, saturation by 1 / 0.85.
-const HAIR_SATURATION: f32 = 0.82;
-const HAIR_LIFT: f32 = 1.86;
+/// Calibrated on renders against their photos. Cards (17 subjects): lift
+/// 1.86, saturation 0.82. Settled fiber hair in thinfer-render (sD, hair
+/// beside the face, studio at exposure 1.31 where the cheek renders at the
+/// photo's luminance): at 1.86 / 0.82 the hair rendered 2.4x the photo's
+/// linear luminance and 0.70x its saturation (fewer layers shadow each
+/// other once settled), so lift by 0.42^(1 / 2.2) and saturation by 1.43;
+/// re-measured at that (1.25 / 1.17): 2.2x and 0.84x, so lift by
+/// 0.46^(1 / 2.2) and saturation by 1.2 again. The fiber renderer's
+/// scattering returns more than a lambert albedo would: the fiber is darker
+/// than the hair it makes. That overshot to dark blonde (the measured
+/// boxes take in the photo's shadowed strands): between the two. Then the
+/// renderer let light fibers pass light on through the volume (blond locks
+/// against a shoulder had gone black) and the portrait studio got a small
+/// key: by the face parse's hair (median of the middle half) the render
+/// was 1.35x the photo's linear luminance at 1.05, so 1.05 * 1.35^(-1 /
+/// 2.2), a little less (the volume's scattering grows faster than the
+/// fiber's albedo).
+const HAIR_SATURATION: f32 = 1.30;
+const HAIR_LIFT: f32 = 0.93;
 /// No fiber reflects more than this (white hair stays a little grey).
 const HAIR_CEILING: f32 = 0.92;
+
+/// The share of the lean extreme's relief a body gets as its anatomical
+/// definition ([`definition::offsets`]).
+const DEFINITION: f64 = 0.5;
 
 /// How much light hair passes on (diffuse transmission).
 const HAIR_TRANSMISSION: f32 = 0.4;
@@ -1372,6 +1519,12 @@ pub fn bake(
         .map(likeness::FaceImage::eye_map)
         .transpose()?
         .flatten();
+    let gloss_map = doc
+        .face
+        .as_ref()
+        .map(likeness::FaceImage::gloss_map)
+        .transpose()?
+        .flatten();
     let face = doc
         .face
         .as_ref()
@@ -1382,6 +1535,7 @@ pub fn bake(
             color: c,
             alpha: a,
             eyes: eye_map.as_ref(),
+            gloss: gloss_map.as_ref(),
         });
     let zips: Zips = opened
         .iter()
@@ -1448,6 +1602,12 @@ pub fn bake(
     if wears("eyebrows") {
         painted.brows = 0.0;
     }
+    // A skin without its own normal map gets the body relief map (its
+    // credit then goes with the character).
+    let relief = match skin.as_ref().and_then(|s| s.normal.as_ref()) {
+        Some(_) => None,
+        None => Some(stock::relief(&doc.phenotypes)?),
+    };
     let tex = look::paint(
         wheel,
         &painted,
@@ -1458,6 +1618,7 @@ pub fn bake(
         face,
         scalp.as_deref(),
         skin.as_ref(),
+        relief.as_ref().map(|(img, _)| img),
         &thinfer_models::anny::geom::TriBvh::new(&body.vertices, &data.tris),
     )?;
     let mut layers = vec![thinfer_models::character::surface::eyeballs(
@@ -1670,7 +1831,16 @@ pub fn bake(
         normal: None,
         roughness: None,
     };
-    let lashes = look::eyelashes(doc.look.hair, 1024)?;
+    // Lashes as dark as the photos' lash line (else the brows': both facial
+    // hair, darker than the scalp's: blond hair made near-invisible lashes;
+    // the brows' left them light brown under a dark photo lash line).
+    let lashes = look::eyelashes(
+        doc.look
+            .lash_color
+            .or(doc.look.brow_color)
+            .unwrap_or(doc.look.hair),
+        1024,
+    )?;
     // Skin: roughness from the maps, a skin-level specular (F0 ~0.028) and
     // a subsurface hint (red light travels furthest).
     let skin_mat = |name: &str| Material {
@@ -1749,7 +1919,8 @@ pub fn bake(
             .collect();
         c.bake(data, &r.body, &z)
     });
-    let extras = serde_json::json!({ DOC_KEY: doc });
+    let credits: Vec<&str> = relief.iter().map(|(_, c)| *c).collect();
+    let extras = serde_json::json!({ DOC_KEY: doc, "credits": credits });
     Ok(export_glb(
         &r,
         &looks,
@@ -1783,6 +1954,18 @@ pub fn request_from_spec(
         .iter()
         .map(|b| decode("refImages", b).map(ImageBytes))
         .collect::<Result<Vec<_>, _>>()?;
+    let views = s
+        .view_images
+        .unwrap_or_default()
+        .iter()
+        .map(|b| decode("viewImages", b).map(ImageBytes))
+        .collect::<Result<Vec<_>, _>>()?;
+    if views.len() > views::MAX as usize {
+        return Err(format!("at most {} viewImages", views::MAX));
+    }
+    if !views.is_empty() && (refs.is_empty() || model.part() != CharacterPart::Body) {
+        return Err("viewImages need the body part and at least one photo (refImages)".into());
+    }
     let base = s
         .character
         .as_deref()
@@ -1794,6 +1977,7 @@ pub fn request_from_spec(
         base,
         refs,
         face_views: s.face_views.unwrap_or(views::DEFAULT).min(views::MAX),
+        views,
         face_shape: s.face_shape.unwrap_or(true),
         head_views: s.head_views.unwrap_or(true),
         face_refine: s.face_refine.unwrap_or(false),
@@ -1829,6 +2013,10 @@ pub fn request_from_spec(
             })
             .collect(),
         remove_assets: s.remove_assets.unwrap_or_default(),
+        reading: s.reading.map(|r| *r),
+        garments: s.garments,
+        describe_only: s.describe_only.unwrap_or(false),
+        describe_model: s.describe_model.unwrap_or(describe::MODEL),
         vault_password: s.password.filter(|p| !p.is_empty()).map(Secret::new),
         vault_dir,
         seed: s.seed,

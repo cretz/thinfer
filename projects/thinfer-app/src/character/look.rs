@@ -27,6 +27,9 @@ pub struct Look {
     /// Eyebrow color (from photos); `None` derives it from the hair.
     #[serde(default)]
     pub brow_color: Option<[u8; 3]>,
+    /// Eyelash color (from photos); `None` takes the brows'.
+    #[serde(default)]
+    pub lash_color: Option<[u8; 3]>,
     /// The hair's spread of strand colors (from photos, dark to light):
     /// strands take colors from it (grey mixes, highlights). Empty: every
     /// strand is `hair`.
@@ -55,6 +58,7 @@ impl Default for Look {
             hair: [60, 42, 30],
             brows: default_brows(),
             brow_color: None,
+            lash_color: None,
             hair_palette: Vec::new(),
         }
     }
@@ -178,6 +182,8 @@ pub struct Face<'a> {
     pub alpha: &'a GrayImage,
     /// The eyeballs as the photo shows them (see [`paint_eyes`]).
     pub eyes: Option<&'a image::RgbaImage>,
+    /// How glossy the photos showed the skin (same crop as `alpha`).
+    pub gloss: Option<&'a GrayImage>,
 }
 
 impl Face<'_> {
@@ -187,6 +193,16 @@ impl Face<'_> {
             return 0.0;
         }
         self.alpha.get_pixel(x - self.x, y - self.y).0[0] as f32 / 255.0
+    }
+
+    /// Measured gloss (0..1) at a head texel, where the photo covers it.
+    fn gloss_at(&self, x: u32, y: u32) -> f32 {
+        let Some(g) = self.gloss else { return 0.0 };
+        let (w, h) = g.dimensions();
+        if x < self.x || y < self.y || x >= self.x + w || y >= self.y + h {
+            return 0.0;
+        }
+        g.get_pixel(x - self.x, y - self.y).0[0] as f32 / 255.0 * self.alpha_at(x, y)
     }
 }
 
@@ -205,8 +221,13 @@ pub fn paint(
     face: Option<Face>,
     scalp: Option<&[f64]>,
     worn: Option<&Skin>,
+    relief: Option<&RgbImage>,
     occluder: &TriBvh,
 ) -> Result<Textures, String> {
+    // The skin's own normal map, or the body relief map: the latter not on
+    // the face (generic folds over a fitted face would not be the person's).
+    let own_normal = worn.and_then(|w| w.normal.as_ref());
+    let normal_src = own_normal.or(relief);
     let tone = rgb(look.skin);
     let lips = look
         .lips
@@ -290,8 +311,8 @@ pub fn paint(
     let (hw, hh) = atlas.size(Sheet::Head);
     let mut head = RgbImage::new(hw, hh);
     let mut painted = vec![false; (hw * hh) as usize];
-    // The worn skin's normal map on both sheets (the head's resampled from
-    // the MakeHuman layout).
+    // The normal map on both sheets (the head's resampled from the
+    // MakeHuman layout).
     let mut head_normal = RgbImage::from_pixel(hw, hh, Rgb([128, 128, 255]));
     let mut pore = vec![0.0f32; (hw * hh) as usize];
     // Hair coverage of each head texel (the scalp under the hair).
@@ -299,11 +320,27 @@ pub fn paint(
     for t in texels.iter().filter(|t| t.sheet == Sheet::Head) {
         let uv = texel_uv(data, t);
         head.put_pixel(t.x, t.y, px(base(uv)));
-        if let Some(w) = worn.and_then(|w| w.normal.as_ref()) {
-            head_normal.put_pixel(t.x, t.y, px(sample_rgb(w, uv)));
+        if let Some(n) = normal_src {
+            let keep = if own_normal.is_some() {
+                1.0
+            } else {
+                1.0 - face_weight(t.p, t.n, eyes)
+            };
+            let flat = [0.5, 0.5, 1.0];
+            head_normal.put_pixel(t.x, t.y, px(mix(flat, sample_rgb(n, uv), keep)));
         }
         pore[(t.y * hw + t.x) as usize] = pores(t.p, eyes);
         painted[(t.y * hw + t.x) as usize] = true;
+    }
+    if let Some(f) = &face {
+        for (x, y, g) in seam_gains(&head, f, texels) {
+            let c = head.get_pixel(x, y).0;
+            head.put_pixel(
+                x,
+                y,
+                Rgb([0, 1, 2].map(|k| (c[k] as f32 * g[k]).round().clamp(0.0, 255.0) as u8)),
+            );
+        }
     }
     // Per-texel features (hairline, brows) on whichever sheet holds them.
     let hair = rgb(look.hair);
@@ -343,7 +380,11 @@ pub fn paint(
                 // (painting only from mid coverage left a hard edge).
                 let s = cov * cov * (3.0 - 2.0 * cov);
                 let a = if streak < s { 0.85 } else { 0.1 * s };
-                c = mix(c, hair.map(|v| v * (0.7 + 0.3 * streak)), a);
+                // Streaks vary only toward the hairline: under full cover the
+                // scalp is one root color (the streaks' blocks showed
+                // between the strands as a checkered patch).
+                let shade = 0.7 + 0.3 * (streak + (0.5 - streak) * s);
+                c = mix(c, hair.map(|v| v * shade), a);
             }
         }
         let b = brow(t.p, t.n, eyes, look.brows) * (1.0 - covered);
@@ -386,7 +427,12 @@ pub fn paint(
     let mut rough = [GrayImage::new(bw, bh), GrayImage::new(hw, hh)];
     for t in texels {
         let lip = masks[0].0.at(texel_uv(data, t));
-        let r = roughness(t.p, t.n, eyes, lip);
+        let mut r = roughness(t.p, t.n, eyes, lip);
+        // Where the photos showed the skin glossy (dewy makeup, an oily
+        // T-zone), smoother: the highlight the photo had comes back in light.
+        if let (Some(f), Sheet::Head) = (&face, t.sheet) {
+            r -= GLOSS_SMOOTHER * f.gloss_at(t.x, t.y);
+        }
         let i = (t.sheet == Sheet::Head) as usize;
         rough[i].put_pixel(t.x, t.y, image::Luma([(r * 255.0).round() as u8]));
     }
@@ -400,8 +446,7 @@ pub fn paint(
         ]
     };
     bleed(&mut head, &mut painted, 12);
-    let skin_normal = worn
-        .and_then(|w| w.normal.as_ref())
+    let skin_normal = normal_src
         .map(|n| {
             jpeg(&image::imageops::resize(
                 n,
@@ -425,6 +470,114 @@ pub fn paint(
         head_roughness: head_roughness?,
     })
 }
+
+/// The photo face's broad color carried onto the skin around it: per head
+/// texel, a gain for the painted skin. Under the face it is the face over
+/// the skin (a smooth ratio, its detail left out); outside, the nearest
+/// face's, fading to none over [`SEAM_REACH`]. The worn skin is matched to
+/// the face on average, but its own neck is paler than its face: the face
+/// ended in a line at the jaw and the hairline. With this the face's broad
+/// color runs on into the neck and fades there, where the eye follows no
+/// edge.
+fn seam_gains(head: &RgbImage, face: &Face, texels: &[Texel]) -> Vec<(u32, u32, [f32; 3])> {
+    use std::collections::HashMap;
+    let cell = |p: V3| p.map(|x| (x / SEAM_CELL).floor() as i64);
+    let ratio = |t: &Texel| -> Option<[f64; 3]> {
+        if face.alpha_at(t.x, t.y) < 0.9 {
+            return None;
+        }
+        let b = head.get_pixel(t.x, t.y).0;
+        let f = face.color.get_pixel(t.x - face.x, t.y - face.y).0;
+        Some([0, 1, 2].map(|c| ((f[c] as f64 + 1.0) / (b[c] as f64 + 1.0)).ln()))
+    };
+    // Per cell under the face: the mean log ratio and the mean position.
+    let mut inside: HashMap<[i64; 3], ([f64; 3], V3, f64)> = HashMap::new();
+    let on_head: Vec<&Texel> = texels.iter().filter(|t| t.sheet == Sheet::Head).collect();
+    for t in &on_head {
+        if let Some(r) = ratio(t) {
+            let e = inside.entry(cell(t.p)).or_insert(([0.0; 3], [0.0; 3], 0.0));
+            e.0 = [0, 1, 2].map(|c| e.0[c] + r[c]);
+            e.1 = [0, 1, 2].map(|c| e.1[c] + t.p[c]);
+            e.2 += 1.0;
+        }
+    }
+    let inside: Vec<([f64; 3], V3)> = inside
+        .into_values()
+        .filter(|e| e.2 >= 4.0)
+        .map(|(r, p, n)| (r.map(|v| v / n), p.map(|v| v / n)))
+        .collect();
+    if inside.is_empty() {
+        return Vec::new();
+    }
+    // Per cell of the head: the nearest face cell's ratio, faded by its
+    // distance (cells, then a 3x3x3 smoothing so no cell edge shows).
+    let mut cells: HashMap<[i64; 3], [f64; 3]> = HashMap::new();
+    for t in &on_head {
+        cells.entry(cell(t.p)).or_insert([0.0; 3]);
+    }
+    let keys: Vec<[i64; 3]> = cells.keys().copied().collect();
+    for k in &keys {
+        let c = k.map(|v| (v as f64 + 0.5) * SEAM_CELL);
+        let (d, r) = inside
+            .iter()
+            .map(|(r, p)| (thinfer_models::anny::geom::norm(sub(*p, c)), r))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .expect("non-empty");
+        let w = (1.0 - d / SEAM_REACH).clamp(0.0, 1.0);
+        cells.insert(*k, r.map(|v| v * w * w * (3.0 - 2.0 * w)));
+    }
+    let smooth: HashMap<[i64; 3], [f64; 3]> = keys
+        .iter()
+        .map(|k| {
+            let (mut s, mut n) = ([0.0; 3], 0.0);
+            for d in [-1i64, 0, 1] {
+                for e in [-1i64, 0, 1] {
+                    for f in [-1i64, 0, 1] {
+                        if let Some(v) = cells.get(&[k[0] + d, k[1] + e, k[2] + f]) {
+                            for c in 0..3 {
+                                s[c] += v[c];
+                            }
+                            n += 1.0;
+                        }
+                    }
+                }
+            }
+            (*k, s.map(|v| v / n))
+        })
+        .collect();
+    // Trilinear between cell centers.
+    let at = |p: V3| -> [f64; 3] {
+        let q = p.map(|x| x / SEAM_CELL - 0.5);
+        let b = q.map(|x| x.floor() as i64);
+        let f = [q[0] - b[0] as f64, q[1] - b[1] as f64, q[2] - b[2] as f64];
+        let (mut s, mut wsum) = ([0.0; 3], 0.0);
+        for i in 0..8usize {
+            let o = [(i & 1) as i64, ((i >> 1) & 1) as i64, ((i >> 2) & 1) as i64];
+            let w = (0..3)
+                .map(|a| if o[a] == 1 { f[a] } else { 1.0 - f[a] })
+                .product::<f64>();
+            if let Some(v) = smooth.get(&[b[0] + o[0], b[1] + o[1], b[2] + o[2]]) {
+                for c in 0..3 {
+                    s[c] += w * v[c];
+                }
+                wsum += w;
+            }
+        }
+        if wsum > 0.0 {
+            s.map(|v| v / wsum)
+        } else {
+            [0.0; 3]
+        }
+    };
+    on_head
+        .iter()
+        .map(|t| (t.x, t.y, at(t.p).map(|v| v.exp() as f32)))
+        .collect()
+}
+
+/// [`seam_gains`]' grid (m) and how far past the face its color carries.
+const SEAM_CELL: f64 = 0.01;
+const SEAM_REACH: f64 = 0.06;
 
 /// Ambient occlusion of the skin sheets (body, head) at a quarter of their
 /// size: the share of a texel's hemisphere the body leaves open within
@@ -495,6 +648,10 @@ fn occlusion(texels: &[Texel], occluder: &TriBvh, sizes: [(u32, u32); 2]) -> [Gr
     out
 }
 
+/// How much smoother fully glossy skin is (roughness): dry skin about 0.55,
+/// dewy or oily skin about 0.3.
+const GLOSS_SMOOTHER: f32 = 0.25;
+
 /// Roughness where no region applies (the body).
 const SKIN_ROUGHNESS: f32 = 0.58;
 /// Pore relief strength in the head normal map.
@@ -524,12 +681,18 @@ fn face_coords(p: V3, n: V3, eyes: &[Eye]) -> Option<(f64, f64, f64)> {
 
 /// Skin roughness: oilier forehead, nose and chin (T-zone), glossy lips,
 /// the rest of the face a little smoother than the body.
+/// How much `p` is face (0..1): the head's front, from chin to hairline.
+fn face_weight(p: V3, n: V3, eyes: &[Eye]) -> f32 {
+    face_coords(p, n, eyes).map_or(0.0, |(_, z, front)| {
+        (smooth(-2.1, -1.5, z) * (1.0 - smooth(1.4, 2.0, z)) * smooth(0.1, 0.5, front)) as f32
+    })
+}
+
 fn roughness(p: V3, n: V3, eyes: &[Eye], lips: f32) -> f32 {
     let Some((x, z, front)) = face_coords(p, n, eyes) else {
         return SKIN_ROUGHNESS;
     };
-    // Face: within the head's front, from chin to hairline.
-    let face = smooth(-2.1, -1.5, z) * (1.0 - smooth(1.4, 2.0, z)) * smooth(0.1, 0.5, front);
+    let face = face_weight(p, n, eyes) as f64;
     let forehead = smooth(0.35, 0.7, z) * (1.0 - smooth(0.6, 1.0, x.abs()));
     let nose =
         (1.0 - smooth(0.0, 0.25, z)) * smooth(-1.05, -0.8, z) * (1.0 - smooth(0.12, 0.3, x.abs()));

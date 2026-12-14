@@ -454,6 +454,13 @@ fn character(m: CharacterModelId) -> Entry {
                 max_total_seconds: (part == CharacterPart::Motion)
                     .then_some(crate::character::motion::MAX_TOTAL_SECONDS),
                 controls,
+                face_views: (part == CharacterPart::Body).then(|| {
+                    thinfer_client::wire::FaceViewsInfo {
+                        model: crate::character::views::MODEL.to_string(),
+                        size: crate::character::views::SIZE,
+                        prompts: crate::character::views::prompts(),
+                    }
+                }),
                 notes: notes.into(),
             }),
             music: None,

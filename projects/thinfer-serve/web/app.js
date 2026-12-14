@@ -903,9 +903,13 @@ $("ref-audios").addEventListener("change", () => {
 // picker.
 // --- character ------------------------------------------------------------------
 // The character on the page (GLB bytes): the next part builds on it when
-// "Build on the character shown" is ticked. Its viewer (three.js) loads on
+// "Build on the character shown" is ticked. Its viewer (viewer.js) loads on
 // the first character result only.
 let currentCharacterBytes = null;
+// Parts whose description a text model reads (see readDescription), and the
+// description last read: { part, prompt, data }.
+const READ_PARTS = ["body", "outfit"];
+let reading = null;
 let viewer = null;
 function applyCharacter(model) {
   const part = CHARACTER_PART[model];
@@ -915,9 +919,42 @@ function applyCharacter(model) {
   $("prompt-label").textContent = CHARACTER_PROMPT[part];
   const chained = currentCharacterBytes !== null;
   $("char-chain-row").hidden = !chained;
+  $("char-reading-row").hidden = !READ_PARTS.includes(part);
   $("char-base-row").hidden = chained && $("char-chain").checked;
 }
 $("char-chain").addEventListener("change", () => applyCharacter($("model").value));
+// Low quality by default on phones and touch-first devices (the full look
+// can bring a phone to a halt); anyone can toggle it.
+$("char-low").checked =
+  navigator.userAgentData?.mobile ?? (/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) || matchMedia("(pointer: coarse)").matches);
+// View a local GLB: straight into the viewer, no job (it also becomes the
+// character the next part builds on, as a result would).
+$("char-view").addEventListener("change", async () => {
+  const file = $("char-view").files[0];
+  $("char-view").value = "";
+  if (!file) return;
+  try {
+    await showCharacter(new Uint8Array(await file.arrayBuffer()));
+    setStatus(`Showing ${file.name}.`);
+  } catch (e) {
+    setStatus(`Failed: ${e.message ?? e}`);
+  }
+});
+// Before any job: whether the full-quality viewer can run here. Feature
+// checks only: WebGPU, an adapter, and a device with the limits the renderer
+// asks for (thinfer-render web.rs). Without them a character job asks first.
+const viewerReady = (async () => {
+  try {
+    const adapter = await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" });
+    if (!adapter) return false;
+    const device = await adapter.requestDevice({ requiredLimits: { maxTextureDimension2D: 8192 } });
+    device.destroy();
+    return true;
+  } catch {
+    return false;
+  }
+})();
+viewerReady.then((ok) => ($("char-viewer-note").hidden = ok));
 const MAX_CHARACTER_PHOTOS = 4;
 const charPhotos = [];
 function renderCharPhotos() {
@@ -925,6 +962,336 @@ function renderCharPhotos() {
     charPhotos.splice(i, 1);
     renderCharPhotos();
   });
+  // Face views belong to the first photo they were made from.
+  if (faceViews.length && charPhotos[0] !== faceViewsPhoto) clearFaceViews();
+}
+
+// --- Face views: character step 1 ---------------------------------------------
+// The server's recipe (catalog `character.faceViews`: model, size, prompts),
+// fetched once. Views are ordinary sealed image jobs; their PNGs stay in page
+// memory and go with every character job (`viewImages`) until the first
+// photo changes, so the prompt can be reworked without remaking them.
+let faceViewRecipe = null;
+let faceViews = []; // { prompt, bytes, url, use, busy }
+let faceViewsPhoto = null;
+async function faceViewInfo() {
+  if (faceViewRecipe) return faceViewRecipe;
+  const resp = await fetch("models", { headers: authHeaders(), cache: "no-store" });
+  if (!resp.ok) throw new Error(await errorText(resp));
+  const list = await resp.json();
+  const body = (list.models ?? list).find((m) => m.character?.faceViews);
+  if (!body) throw new Error("this server publishes no face-view recipe");
+  faceViewRecipe = body.character.faceViews;
+  return faceViewRecipe;
+}
+function clearFaceViews() {
+  for (const v of faceViews) if (v.url) URL.revokeObjectURL(v.url);
+  faceViews = [];
+  faceViewsPhoto = null;
+  renderFaceViews();
+}
+function renderFaceViews() {
+  const box = $("char-views");
+  box.replaceChildren();
+  $("char-views-clear").hidden = !faceViews.length;
+  faceViews.forEach((v, i) => {
+    const card = document.createElement("div");
+    card.className = "view-card";
+    const img = document.createElement("img");
+    img.alt = `Face view ${i + 1}`;
+    if (v.url) img.src = v.url;
+    const model = document.createElement("small");
+    model.textContent = v.busy ? "Making…" : `${faceViewRecipe.model}, ${faceViewRecipe.size} px`;
+    const prompt = document.createElement("textarea");
+    prompt.value = v.prompt;
+    prompt.setAttribute("aria-label", `Face view ${i + 1} prompt`);
+    prompt.addEventListener("input", () => (v.prompt = prompt.value));
+    const row = document.createElement("div");
+    row.className = "row";
+    const use = document.createElement("label");
+    const box2 = document.createElement("input");
+    box2.type = "checkbox";
+    box2.checked = v.use;
+    box2.disabled = !v.bytes;
+    box2.addEventListener("change", () => (v.use = box2.checked));
+    use.append(box2, " Use");
+    const redo = document.createElement("button");
+    redo.type = "button";
+    redo.className = "secondary";
+    redo.textContent = v.bytes ? "Redo" : "Make";
+    redo.disabled = faceViews.some((x) => x.busy);
+    redo.addEventListener("click", () => void makeFaceView(i));
+    row.append(use, redo);
+    card.append(img, model, prompt, row);
+    box.append(card);
+  });
+}
+// One sealed job (any kind): submit, follow, open its result (bytes).
+async function runSealedJob(spec, what) {
+  const jobKey = await newJobKey();
+  try {
+    const sealed = await seal(jobKey, new TextEncoder().encode(JSON.stringify(spec)));
+    const proof = await keyProof(jobKey);
+    const resp = await fetch("jobs", {
+      method: "POST",
+      headers: authHeaders({ "content-type": "application/json" }),
+      body: JSON.stringify({ sealed: bytesToBase64(sealed), uploads: [], priority: 0, keyProof: proof }),
+    });
+    if (!resp.ok) throw new Error(await errorText(resp));
+    const { id } = await resp.json();
+    log(`Submitted ${what} job ${id} (sealed)`);
+    const result = await streamEvents(id, jobKey);
+    const r = await fetch(result.resultUrl.replace(/^\//, ""), {
+      headers: authHeaders({ "x-job-key-sha256": proof }),
+      cache: "no-store",
+    });
+    if (!r.ok) throw new Error(await errorText(r));
+    return await openSealed(jobKey, new Uint8Array(await r.arrayBuffer()));
+  } finally {
+    jobKey.raw.fill(0);
+  }
+}
+async function makeFaceView(i) {
+  const v = faceViews[i];
+  const photo = charPhotos[0];
+  if (!photo) throw new Error("add a photo of the person first");
+  v.busy = true;
+  renderFaceViews();
+  try {
+    const recipe = await faceViewInfo();
+    setStatus(`Making face view ${i + 1}…`);
+    const png = await runSealedJob({
+      kind: "image",
+      model: recipe.model,
+      prompt: v.prompt,
+      width: recipe.size,
+      height: recipe.size,
+      inputImages: [await fileToBase64(photo)],
+      keepSize: true,
+    }, "face view");
+    if (v.url) URL.revokeObjectURL(v.url);
+    v.bytes = png;
+    v.url = URL.createObjectURL(new Blob([png], { type: "image/png" }));
+    v.use = true;
+    setStatus(`Face view ${i + 1} ready.`);
+  } catch (e) {
+    setStatus(`Failed: ${e.message ?? e}`);
+    log(`Face view ${i + 1} failed: ${e.message ?? e}`);
+  } finally {
+    v.busy = false;
+    renderFaceViews();
+  }
+}
+$("char-views-make").addEventListener("click", async () => {
+  if (!charPhotos.length) return setStatus("Add a photo of the person first.");
+  const btn = $("char-views-make");
+  btn.disabled = true;
+  try {
+    const recipe = await faceViewInfo();
+    const count = Number($("char-face-views").value) || recipe.prompts.length;
+    clearFaceViews();
+    faceViewsPhoto = charPhotos[0];
+    faceViews = recipe.prompts.slice(0, Math.max(count, 1)).map((prompt) => ({ prompt, bytes: null, url: null, use: true, busy: false }));
+    renderFaceViews();
+    for (let i = 0; i < faceViews.length; i++) await makeFaceView(i);
+  } catch (e) {
+    setStatus(`Failed: ${e.message ?? e}`);
+  } finally {
+    btn.disabled = false;
+  }
+});
+$("char-views-clear").addEventListener("click", clearFaceViews);
+// --- Descriptions: read by a text model, never parsed in code ------------------
+// A description-only character job returns the model's reading (JSON); it is
+// shown here as editable controls and sent with Generate while the
+// description is unchanged. Generate reads a description that has not been.
+function readingFresh(part) {
+  return !!reading && reading.part === part && reading.prompt === $("prompt").value.trim();
+}
+async function readDescription() {
+  const model = $("model").value;
+  const part = CHARACTER_PART[model];
+  const prompt = $("prompt").value.trim();
+  if (!READ_PARTS.includes(part) || !prompt) return;
+  setStatus("Reading the description…");
+  const bytes = await runSealedJob({ kind: "character", model, part, prompt, describeOnly: true }, "description");
+  reading = { part, prompt, data: JSON.parse(new TextDecoder().decode(bytes)) };
+  renderReading();
+  setStatus("Description read: check what the model understood below.");
+}
+const toHex = (c) => "#" + c.map((v) => v.toString(16).padStart(2, "0")).join("");
+const fromHex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+function readingItem(label, input) {
+  const row = document.createElement("label");
+  row.className = "item";
+  const span = document.createElement("span");
+  span.textContent = label;
+  row.append(span, input);
+  return row;
+}
+function numberInput(value, min, max, step, set) {
+  const el = document.createElement("input");
+  el.type = "number";
+  Object.assign(el, { min, max, step });
+  el.value = value ?? "";
+  el.placeholder = "not said";
+  el.addEventListener("change", () => set(el.value === "" ? null : Math.min(max, Math.max(min, Number(el.value)))));
+  return el;
+}
+function selectInput(options, value, set) {
+  const el = document.createElement("select");
+  for (const [v, text] of options) {
+    const o = document.createElement("option");
+    o.value = v;
+    o.textContent = text;
+    el.append(o);
+  }
+  el.value = value;
+  el.addEventListener("change", () => set(el.value));
+  return el;
+}
+function colorInput(value, set, optional) {
+  const wrap = document.createElement("span");
+  const el = document.createElement("input");
+  el.type = "color";
+  el.value = value ? toHex(value) : "#888888";
+  el.disabled = optional && !value;
+  el.addEventListener("input", () => set(fromHex(el.value)));
+  wrap.append(el);
+  if (optional) {
+    const on = document.createElement("input");
+    on.type = "checkbox";
+    on.checked = !!value;
+    on.title = "Set (else photos or defaults decide)";
+    on.addEventListener("change", () => {
+      el.disabled = !on.checked;
+      set(on.checked ? fromHex(el.value) : null);
+    });
+    wrap.prepend(on);
+  }
+  return wrap;
+}
+const BODY_FIELDS = [
+  ["gender", "Gender (0 male, 1 female)", 0, 1, 0.05],
+  ["ageYears", "Age (years)", 1, 100, 1],
+  ["heightCm", "Height (cm)", 50, 230, 1],
+  ["muscle", "Muscle (0 frail, 0.5 average, 1 bodybuilder)", 0, 1, 0.05],
+  ["weight", "Weight (0 very thin, 0.5 average, 1 heavy)", 0, 1, 0.05],
+  ["proportions", "Proportions (0.5 average, 1 idealized)", 0, 1, 0.05],
+  ["cupsize", "Bust size (0 small, 0.5 average, 1 large)", 0, 1, 0.05],
+  ["firmness", "Bust firmness (0 soft, 1 lifted)", 0, 1, 0.05],
+  ["african", "Ancestry: African", 0, 1, 0.05],
+  ["asian", "Ancestry: Asian", 0, 1, 0.05],
+  ["caucasian", "Ancestry: European", 0, 1, 0.05],
+  ["hairCurl", "Hair curl (0 straight)", 0, 1, 0.05],
+];
+const HAIR_STYLES = ["bald", "buzz", "short", "medium", "long", "curly", "ponytail", "bun"];
+const GARMENT_KINDS = ["top", "bottom", "skirt", "bodysuit", "socks", "shoes"];
+const PATTERNS = ["plain", "denim", "knit", "leather", "satin", "stripes", "plaid"];
+const GARMENT_NUMBERS = [
+  ["sleeve", "Sleeve", 0, 1],
+  ["length", "Length", 0, 1.4],
+  ["neck", "Neckline", 0, 1],
+  ["leg", "Leg length", 0, 1],
+  ["ease", "Fit (0 tight)", 0, 1.5],
+  ["flare", "Flare", 0, 1],
+  ["height", "Height", 0, 1],
+  ["thickness", "Thickness", 0, 1],
+];
+function renderReading() {
+  const box = $("char-reading");
+  box.replaceChildren();
+  if (!reading) return;
+  const d = reading.data;
+  const group = (text) => {
+    const g = document.createElement("div");
+    g.className = "group";
+    g.textContent = text;
+    box.append(g);
+  };
+  if (reading.prompt !== $("prompt").value.trim()) {
+    const s = document.createElement("div");
+    s.className = "stale";
+    s.textContent = "The description changed since it was read: Generate reads it again (or press Read description).";
+    box.append(s);
+  }
+  if (reading.part === "body") {
+    group("Body");
+    for (const [k, label, min, max, step] of BODY_FIELDS) {
+      box.append(readingItem(label, numberInput(d[k], min, max, step, (v) => (d[k] = v))));
+    }
+    box.append(readingItem("Hair style", selectInput([["", "not said"], ...HAIR_STYLES.map((h) => [h, h])], d.hairStyle ?? "", (v) => (d.hairStyle = v || null))));
+    box.append(
+      readingItem(
+        "Facial hair",
+        selectInput([["", "not said"], ["true", "yes"], ["false", "clean-shaven"]], d.facialHair == null ? "" : String(d.facialHair), (v) => (d.facialHair = v === "" ? null : v === "true")),
+      ),
+    );
+    for (const [k, label] of [["skinColor", "Skin color"], ["eyeColor", "Eye color"], ["hairColor", "Hair color"]]) {
+      box.append(readingItem(label, colorInput(d[k], (v) => (d[k] = v), true)));
+    }
+    group(d.bodyShape?.length ? "Body parts" : "Body parts: none named");
+    (d.bodyShape ?? []).forEach((c, i) => {
+      const amount = numberInput(c.amount, -1, 1, 0.05, (v) => (c.amount = v ?? 0));
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "secondary";
+      del.textContent = "✕";
+      del.title = "Remove";
+      del.addEventListener("click", () => {
+        d.bodyShape.splice(i, 1);
+        renderReading();
+      });
+      const row = readingItem(c.name, amount);
+      row.append(del);
+      box.append(row);
+    });
+  } else {
+    (d.garments ?? []).forEach((g, i) => {
+      group(g.name || `Garment ${i + 1}`);
+      const name = document.createElement("input");
+      name.value = g.name;
+      name.addEventListener("change", () => (g.name = name.value));
+      box.append(readingItem("Name", name));
+      box.append(readingItem("Kind", selectInput(GARMENT_KINDS.map((k) => [k, k]), g.kind, (v) => (g.kind = v))));
+      for (const [k, label, min, max] of GARMENT_NUMBERS) {
+        box.append(readingItem(label, numberInput(g[k], min, max, 0.05, (v) => (g[k] = v ?? 0))));
+      }
+      box.append(readingItem("Color", colorInput(g.color, (v) => (g.color = v), false)));
+      box.append(readingItem("Second color", colorInput(g.accent, (v) => (g.accent = v), false)));
+      box.append(readingItem("Pattern", selectInput(PATTERNS.map((p) => [p, p]), g.pattern, (v) => (g.pattern = v))));
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "secondary";
+      del.textContent = "Remove garment";
+      del.addEventListener("click", () => {
+        d.garments.splice(i, 1);
+        renderReading();
+      });
+      box.append(del);
+    });
+  }
+}
+$("char-read").addEventListener("click", async () => {
+  const btn = $("char-read");
+  btn.disabled = true;
+  try {
+    await readDescription();
+  } catch (e) {
+    setStatus(`Failed: ${e.message ?? e}`);
+  } finally {
+    btn.disabled = false;
+  }
+});
+$("prompt").addEventListener("input", () => {
+  if (reading) renderReading();
+});
+
+// The kept views for the current first photo (base64), or null.
+function keptFaceViews() {
+  if (!faceViews.length || charPhotos[0] !== faceViewsPhoto) return null;
+  const kept = faceViews.filter((v) => v.use && v.bytes);
+  return kept.length ? kept.map((v) => bytesToBase64(v.bytes)) : null;
 }
 $("char-photos").addEventListener("change", () => {
   const input = $("char-photos");
@@ -933,6 +1300,107 @@ $("char-photos").addEventListener("change", () => {
   renderCharPhotos();
 });
 // `name=value, name=value` -> { name: value } (null when empty).
+// --- Body parts: the body's local shapes, browsed by region -------------------
+// The catalog comes from the server (`character/shapes`: name, region, title,
+// the ends' words); chosen ones are sliders, sent as body controls.
+let shapeCatalog = null;
+const bodyParts = new Map(); // name -> value (-1..1)
+
+async function loadShapes() {
+  if (shapeCatalog) return shapeCatalog;
+  const resp = await fetch("character/shapes", { headers: authHeaders() });
+  if (!resp.ok) throw new Error(await errorText(resp));
+  shapeCatalog = await resp.json();
+  return shapeCatalog;
+}
+
+function renderPartsTree() {
+  const box = $("char-parts-tree");
+  box.replaceChildren();
+  if (!shapeCatalog) return;
+  const words = $("char-parts-filter").value.toLowerCase().split(/\s+/).filter(Boolean);
+  const shown = shapeCatalog.filter((s) => !bodyParts.has(s.name) && words.every((w) => `${s.title} ${s.region}`.toLowerCase().includes(w)));
+  const regions = [...new Set(shown.map((s) => s.region))];
+  for (const region of regions) {
+    const group = document.createElement("details");
+    group.open = words.length > 0;
+    const sum = document.createElement("summary");
+    const items = shown.filter((s) => s.region === region);
+    sum.textContent = `${region} (${items.length})`;
+    group.append(sum);
+    for (const s of items) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "secondary part-pick";
+      b.textContent = s.title;
+      b.title = `${s.less} .. ${s.more}`;
+      b.addEventListener("click", () => {
+        bodyParts.set(s.name, 0);
+        renderParts();
+        renderPartsTree();
+      });
+      group.append(b);
+    }
+    box.append(group);
+  }
+  if (!regions.length) box.textContent = "No shapes match.";
+}
+
+function renderParts() {
+  const box = $("char-parts");
+  box.replaceChildren();
+  for (const [name, value] of bodyParts) {
+    const s = shapeCatalog?.find((x) => x.name === name) ?? { title: name, less: "less", more: "more" };
+    const row = document.createElement("div");
+    row.className = "part-row";
+    const label = document.createElement("span");
+    label.className = "part-title";
+    label.textContent = s.title;
+    const lo = document.createElement("small");
+    lo.textContent = s.less;
+    const slider = document.createElement("input");
+    slider.type = "range";
+    slider.min = "-1";
+    slider.max = "1";
+    slider.step = "0.05";
+    slider.value = String(value);
+    slider.setAttribute("aria-label", s.title);
+    const hi = document.createElement("small");
+    hi.textContent = s.more;
+    slider.addEventListener("input", () => bodyParts.set(name, Number(slider.value)));
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "secondary";
+    del.textContent = "✕";
+    del.title = "Remove";
+    del.addEventListener("click", () => {
+      bodyParts.delete(name);
+      renderParts();
+      renderPartsTree();
+    });
+    row.append(label, lo, slider, hi, del);
+    box.append(row);
+  }
+}
+
+$("char-parts-browse").addEventListener("toggle", async () => {
+  if (!$("char-parts-browse").open) return;
+  try {
+    await loadShapes();
+    renderPartsTree();
+  } catch (e) {
+    $("char-parts-tree").textContent = `Could not load the body's shapes: ${e.message ?? e}`;
+  }
+});
+$("char-parts-filter").addEventListener("input", renderPartsTree);
+
+// The typed body controls with the chosen body parts (theirs win).
+function bodyControls() {
+  const typed = parseControls($("char-controls").value) ?? {};
+  for (const [k, v] of bodyParts) if (v !== 0) typed[k] = v;
+  return Object.keys(typed).length ? typed : null;
+}
+
 function parseControls(text) {
   const out = {};
   for (const item of text.split(/[,;\n]/).map((s) => s.trim()).filter(Boolean)) {
@@ -974,7 +1442,7 @@ async function showCharacter(bytes) {
   viewer?.dispose();
   viewer = null;
   const { show } = await import("./viewer.js");
-  viewer = await show(out, bytes, $("char-clips"), $("char-play"), $("char-still"));
+  viewer = await show(out, bytes, $("char-clips"), $("char-play"), $("char-still"), $("char-low"));
   $("char-bvh").hidden = $("char-clips").hidden;
   applyCharacter($("model").value);
 }
@@ -1469,27 +1937,79 @@ function renderLibrary(entries) {
   for (const u of libraryBlobs.splice(0)) URL.revokeObjectURL(u);
   const box = $("library-results");
   box.replaceChildren();
+  $("library-detail").replaceChildren();
+  $("library-detail").hidden = true;
   for (const e of entries) {
-    const card = document.createElement("div");
+    // The whole card opens its details; adding happens there, after seeing them.
+    const card = document.createElement("button");
+    card.type = "button";
     card.className = "library-card";
     const img = document.createElement("img");
     img.alt = "";
     const title = document.createElement("span");
     title.className = "title";
     title.textContent = e.title;
-    title.title = e.title;
     const meta = document.createElement("span");
     meta.className = "meta";
-    meta.textContent = `${e.category || e.kind} · ${e.license} · ${e.author}`;
-    const add = document.createElement("button");
-    add.type = "button";
-    add.className = "secondary";
-    add.textContent = "Add to vault";
-    add.addEventListener("click", () => void addFromLibrary(e, add));
-    card.append(img, title, meta, add);
+    meta.textContent = `${e.category || e.kind} · ${e.license}`;
+    card.append(img, title, meta);
+    card.addEventListener("click", () => {
+      for (const c of box.children) c.classList.toggle("selected", c === card);
+      showLibraryDetail(e);
+    });
     box.append(card);
     if (e.thumb) void loadThumb(img, e.thumb);
   }
+}
+
+// What each file role brings, in words (roles not listed show as named).
+const LIBRARY_PARTS = {
+  mhclo: "fitted mesh",
+  mhmat: "material",
+  diffuse: "color texture",
+  normals: "normal map",
+  bump: "bump map",
+  glossy: "gloss map",
+  field_optional_roughness_map_tex: "roughness map",
+};
+
+function showLibraryDetail(e) {
+  const box = $("library-detail");
+  box.replaceChildren();
+  box.hidden = false;
+  const img = document.createElement("img");
+  img.alt = "";
+  const title = document.createElement("h3");
+  title.textContent = e.title;
+  const facts = document.createElement("dl");
+  const fact = (label, value) => {
+    if (!value) return;
+    const dt = document.createElement("dt");
+    dt.textContent = label;
+    const dd = document.createElement("dd");
+    dd.textContent = value;
+    facts.append(dt, dd);
+  };
+  fact("Type", e.category ? `${e.category} (${e.kind})` : e.kind);
+  fact("By", e.author);
+  fact("License", e.license.toUpperCase() === "CC0" ? "CC0 (no credit needed)" : `${e.license} (credit: "${e.title}" by ${e.author})`);
+  fact("Updated", e.changed);
+  fact("Made for", e.compatibility && `MakeHuman ${e.compatibility}`);
+  const parts = (e.parts ?? []).filter((p) => !["thumb", "render", "obj"].includes(p)).map((p) => LIBRARY_PARTS[p] ?? p);
+  fact("Comes with", parts.join(", "));
+  const desc = document.createElement("p");
+  desc.className = "description";
+  desc.textContent = e.description ?? "";
+  desc.hidden = !e.description;
+  const add = document.createElement("button");
+  add.type = "button";
+  add.className = "secondary";
+  add.textContent = "Add to vault";
+  add.addEventListener("click", () => void addFromLibrary(e, add));
+  box.append(img, title, facts, desc, add);
+  const src = e.preview ?? e.thumb;
+  if (src) void loadThumb(img, src);
+  box.scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
 
 async function loadThumb(img, url) {
@@ -1812,7 +2332,9 @@ async function buildSpec(jobKey, exporting) {
     if (part === "asset" && !pickedAssets() && !splitNames($("char-remove").value)) {
       throw new Error("pick vault assets to add (List in the vault section) or name assets to take off");
     }
-    if (part === "asset" && pickedAssets() && !vaultPassword()) throw new Error("enter the vault password");
+    // Checked vault assets are worn by a new body too (not only the Asset part).
+    const wears = ["asset", "body"].includes(part) && pickedAssets();
+    if (wears && !vaultPassword()) throw new Error("enter the vault password");
     const file = $("char-base").files[0];
     const base =
       currentCharacterBytes && $("char-chain").checked
@@ -1829,13 +2351,18 @@ async function buildSpec(jobKey, exporting) {
       character: base,
       refImages: part === "body" && charPhotos.length ? await Promise.all(charPhotos.map(fileToBase64)) : null,
       faceViews: part === "body" ? Number($("char-face-views").value) : null,
+      // Views made and reviewed in step 1: used instead of generating them.
+      viewImages: part === "body" && charPhotos.length ? keptFaceViews() : null,
+      // The description as the text model read it (and you edited it).
+      reading: part === "body" && readingFresh("body") ? reading.data : null,
+      garments: part === "outfit" && readingFresh("outfit") ? reading.data.garments : null,
       faceShape: part === "body" ? $("char-face-shape").value === "true" : null,
       headViews: part === "body" ? $("char-head-views").value === "true" : null,
       faceRefine: part === "body" ? $("char-face-refine").value === "true" : null,
       hairStrands: part === "body" && $("char-hair-strands").files.length ? await fileToBase64($("char-hair-strands").files[0]) : null,
       hairModel: part === "body" ? $("char-hair-model").value : null,
       portrait: part === "body" && !charPhotos.length ? $("char-portrait").value === "true" : null,
-      controls: part === "body" ? parseControls($("char-controls").value) : null,
+      controls: part === "body" ? bodyControls() : null,
       replace: part === "outfit" && $("char-replace").checked ? true : null,
       seconds: part === "motion" ? parseSeconds($("char-seconds").value) : null,
       waypoints: part === "motion" ? parseWaypoints($("char-path").value) : null,
@@ -1843,7 +2370,7 @@ async function buildSpec(jobKey, exporting) {
       guidance: part === "motion" ? floatOrNull($("char-guidance").value) : null,
       clipName: part === "motion" ? $("char-clip").value.trim() || null : null,
       seed: intOrNull($("char-seed").value),
-      assets: part === "asset" ? pickedAssets() : null,
+      assets: wears || null,
       removeAssets: part === "asset" ? splitNames($("char-remove").value) : null,
       // Every part re-fits worn vault assets: send the password when given.
       password: vaultPassword() || null,
@@ -2113,16 +2640,49 @@ function progressText(stage) {
 // stream reconnects with `Last-Event-ID` (the server replays what was missed)
 // instead of failing; only a run of failed reconnects gives up.
 const RECONNECT_TRIES = 30;
+// The server sends a keep-alive comment every 15 s, so this much silence is a
+// dead connection the browser has not noticed (common after the tab sleeps).
+const STREAM_SILENCE_MS = 35_000;
+// The open stream's cursor: coming back to the tab (or the network coming
+// back) drops it and reconnects at once instead of waiting to notice.
+let liveStream = null;
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") liveStream?.kick();
+});
+window.addEventListener("online", () => liveStream?.kick());
 async function streamEvents(id, jobKey) {
-  const cursor = { lastId: null, fails: 0 };
-  for (;;) {
-    try {
-      return await streamOnce(id, jobKey, cursor);
-    } catch (e) {
-      if (!(e instanceof StreamDropped) || ++cursor.fails > RECONNECT_TRIES) throw e;
-      setStatus("Connection lost, reconnecting…");
-      await new Promise((r) => setTimeout(r, Math.min(500 * 2 ** cursor.fails, 8000)));
+  const cursor = { lastId: null, fails: 0, kicked: false, stop: null };
+  cursor.kick = () => {
+    cursor.kicked = true;
+    cursor.stop?.();
+  };
+  liveStream = cursor;
+  try {
+    for (;;) {
+      try {
+        return await streamOnce(id, jobKey, cursor);
+      } catch (e) {
+        if (!(e instanceof StreamDropped)) throw e;
+        if (cursor.kicked) {
+          cursor.kicked = false;
+          setStatus("Reconnecting…");
+          continue;
+        }
+        if (++cursor.fails > RECONNECT_TRIES) throw e;
+        setStatus("Connection lost, reconnecting…");
+        await new Promise((r) => {
+          const t = setTimeout(r, Math.min(500 * 2 ** cursor.fails, 8000));
+          cursor.stop = () => {
+            clearTimeout(t);
+            r();
+          };
+        });
+        cursor.stop = null;
+        cursor.kicked = false;
+      }
     }
+  } finally {
+    if (liveStream === cursor) liveStream = null;
   }
 }
 
@@ -2132,9 +2692,27 @@ class StreamDropped extends Error {}
 
 async function streamOnce(id, jobKey, cursor) {
   const headers = cursor.lastId == null ? authHeaders() : authHeaders({ "last-event-id": cursor.lastId });
+  // Aborted by the silence watchdog or a kick: either surfaces as a drop.
+  const ctl = new AbortController();
+  cursor.stop = () => ctl.abort();
+  let silence;
+  const watch = () => {
+    clearTimeout(silence);
+    silence = setTimeout(() => ctl.abort(), STREAM_SILENCE_MS);
+  };
+  watch();
+  try {
+    return await readStream(id, jobKey, cursor, headers, ctl.signal, watch);
+  } finally {
+    clearTimeout(silence);
+    cursor.stop = null;
+  }
+}
+
+async function readStream(id, jobKey, cursor, headers, signal, watch) {
   let resp;
   try {
-    resp = await fetch(`jobs/${id}/events`, { headers });
+    resp = await fetch(`jobs/${id}/events`, { headers, signal });
   } catch (e) {
     throw new StreamDropped(e.message ?? String(e));
   }
@@ -2150,6 +2728,7 @@ async function streamOnce(id, jobKey, cursor) {
       throw new StreamDropped(e.message ?? String(e));
     }
     if (chunk.done) break;
+    watch();
     buf += decoder.decode(chunk.value, { stream: true });
     let sep;
     while ((sep = firstSep(buf)) !== -1) {
@@ -2514,6 +3093,13 @@ async function generate() {
   const exporting = exportRequest;
   exportRequest = null;
   const kind = exporting ? "character" : $("kind").value;
+  if (
+    kind === "character" &&
+    !exporting &&
+    !(await viewerReady) &&
+    !confirm("This browser has no usable WebGPU, so the character will only show in the basic viewer (no skin, eye or hair rendering). Chrome or Edge show it in full. Generate anyway?")
+  )
+    return;
   $("fields").disabled = true;
   const t0 = performance.now();
   genStart = t0; // stamp every log line with elapsed-from-submit (see `stamp`)
@@ -2523,6 +3109,11 @@ async function generate() {
   try {
     if (!SECURE) throw new Error("insecure context: open this page over https (or localhost) so jobs can be encrypted");
     jobKey = await newJobKey();
+    // A description not read yet is read first (and shown), then built from.
+    if (kind === "character" && !exporting) {
+      const part = CHARACTER_PART[$("model").value];
+      if (READ_PARTS.includes(part) && $("prompt").value.trim() && !readingFresh(part)) await readDescription();
+    }
     if (kind === "text") {
       const msg = $("prompt").value.trim();
       if (!msg) throw new Error("type a message");

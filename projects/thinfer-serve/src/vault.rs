@@ -207,7 +207,39 @@ pub struct LibraryEntry {
     pub category: String,
     pub license: String,
     pub author: String,
+    pub description: String,
+    pub changed: String,
+    pub compatibility: Option<String>,
     pub thumb: Option<String>,
+    pub preview: Option<String>,
+    pub parts: Vec<String>,
+}
+
+/// `GET /character/shapes`: every local shape of the body (a body control,
+/// -1..1, by `name`), by region with a title and its ends' words, for
+/// pickers.
+#[utoipa::path(
+    get, path = "/character/shapes",
+    responses(
+        (status = 200, description = "The body's local shapes", body = [ShapeEntry]),
+        (status = 503, description = "The body model is not downloaded yet"),
+    ),
+)]
+pub async fn shapes() -> Result<Json<Vec<thinfer_app::character::shapes::Shape>>, ApiError> {
+    thinfer_app::character::shapes::catalog()
+        .map(Json)
+        .map_err(|e| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, e))
+}
+
+/// One `GET /character/shapes` entry (schema only).
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ShapeEntry {
+    pub name: String,
+    pub region: String,
+    pub title: String,
+    pub less: String,
+    pub more: String,
 }
 
 #[derive(Deserialize)]

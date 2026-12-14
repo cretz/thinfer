@@ -12,6 +12,7 @@ mod flame_corr;
 pub mod flame_fit;
 mod flame_uv;
 pub mod lids;
+pub mod lips;
 pub mod lm68;
 pub mod mica;
 pub mod pixel3dmm;

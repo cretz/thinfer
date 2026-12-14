@@ -151,6 +151,7 @@ pub fn router(state: AppState) -> Router {
         .route("/vault/adapters/remove", post(crate::vault::remove_adapter))
         .route("/character/library", get(crate::vault::library))
         .route("/character/library/thumb", get(crate::vault::library_thumb))
+        .route("/character/shapes", get(crate::vault::shapes))
         .route("/capabilities", get(capabilities))
         .route("/models", get(list_models))
         .route("/openapi.json", get(openapi))
@@ -814,9 +815,11 @@ Decisions: a text job with `decision` (2 to 26 options) picks one option for its
         crate::vault::add_adapter,
         crate::vault::remove_adapter,
         crate::vault::library,
+        crate::vault::shapes,
     ),
     components(schemas(
         crate::vault::LibraryEntry,
+        crate::vault::ShapeEntry,
         SealedJob,
         JobKeyDelivery,
         JobPatch,

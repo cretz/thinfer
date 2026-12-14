@@ -14,6 +14,7 @@ use thinfer_models::character::graph::Safetensors;
 use thinfer_models::character::groom::{Groom, Similarity};
 use thinfer_models::character::hair;
 use thinfer_models::character::safehair::{self, Template};
+use thinfer_models::character::safehair_refine;
 use thinfer_models::character::strand_curl::Bank;
 
 use crate::progress::ProgressSink;
@@ -76,7 +77,7 @@ pub async fn safe_hair(
     doc: &Doc,
     front: &Front,
     seed: u64,
-) -> Result<Groom, String> {
+) -> Result<Option<Groom>, String> {
     let t0 = std::time::Instant::now();
     let [ckpt, bank] = &crate::model::SAFE_HAIR;
     let read = |f| super::likeness::read_file(f);
@@ -95,11 +96,18 @@ pub async fn safe_hair(
         &front.lm,
         &on.lm3d,
         seed,
+        // Hair said or measured straight gets no curls (the network still
+        // adds a little wave to straight photos).
+        if doc.hair.as_ref().is_some_and(|h| h.curl == 0.0) {
+            0.0
+        } else {
+            1.0
+        },
     )
     .await
     .map_err(|e| format!("safe-hair: {e}"))?;
-    tracing::info!(target: thinfer_core::trace::DIAG, strands = strands.len(), secs = format!("{:.1}", t0.elapsed().as_secs_f64()), "safe-hair groom");
-    Ok(on.groom(&strands))
+    tracing::info!(target: thinfer_core::trace::DIAG, strands = strands.strands.len(), iou = format!("{:.3}", strands.iou), secs = format!("{:.1}", t0.elapsed().as_secs_f64()), "safe-hair groom");
+    Ok(fits(&strands).then(|| on.groom(&strands.strands)))
 }
 
 /// SAFE-Hair's template head fitted to this body's head, and the body's own
@@ -244,7 +252,7 @@ pub async fn diff_locks(
     front: &Front,
     seed: u64,
     sink: &dyn ProgressSink,
-) -> Result<Groom, String> {
+) -> Result<Option<Groom>, String> {
     use thinfer_models::character::{difflocks, dinov2};
     let t0 = std::time::Instant::now();
     let [diffusion, codec, dino, scalp_ply, body_ply] = &crate::model::DIFFLOCKS;
@@ -330,7 +338,23 @@ pub async fn diff_locks(
         seed,
     );
     tracing::info!(target: thinfer_core::trace::DIAG, secs = format!("{:.1}", t0.elapsed().as_secs_f64()), "difflocks fitted to the photo");
-    Ok(on.groom(&fitted))
+    Ok(fits(&fitted).then(|| on.groom(&fitted.strands)))
+}
+
+/// A strand model's groom stands for the photo's hair only as far as its
+/// silhouette covers the photo's (intersection over union, after the
+/// photo refinement): fitted hair reaches ~0.9 (sD 0.90, sB 0.88); hair the
+/// model cannot draw (natural hair pulled back: 0.07) or a bald head's few
+/// stray strands (0.02) fall far short, and the style's own hair (or none)
+/// stands instead.
+const MIN_GROOM_IOU: f64 = 0.5;
+
+fn fits(r: &safehair_refine::Refined) -> bool {
+    let ok = r.iou >= MIN_GROOM_IOU;
+    if !ok {
+        tracing::info!(target: thinfer_core::trace::DIAG, iou = format!("{:.3}", r.iou), "strand groom does not fit the photo's hair: not used");
+    }
+    ok
 }
 
 /// The SMPL-X head's height below its top (m): the shoulders start ~30 cm down.

@@ -270,13 +270,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bicubic_reproduces_linear_ramps_inside() {
-        // A ramp stays a ramp under cubic convolution away from the borders.
+    fn bicubic_weights_interpolate() {
+        // At scale 1 every output is its own input.
+        for (o, taps) in bicubic_weights(37, 37, 1.0).iter().enumerate() {
+            let v: f64 = taps.iter().map(|&(i, w)| w * i as f64).sum();
+            assert!((v - o as f64).abs() < 1e-12, "{o}: {v}");
+        }
+        // Resampled, the weights sum to one and a ramp stays close to a ramp
+        // away from the borders: with PyTorch's A = -0.75 (kept for parity)
+        // cubic convolution does not reproduce it exactly (only A = -0.5
+        // does), off by up to ~5% of a step ((A + 0.5) t (1 - t) (2t - 1) scaled).
         let w = bicubic_weights(37, 55, 55.1 / 37.0);
         for (o, taps) in w.iter().enumerate().skip(4).take(40) {
             let v: f64 = taps.iter().map(|&(i, w)| w * i as f64).sum();
             let src = (o as f64 + 0.5) * 37.0 / 55.1 - 0.5;
-            assert!((v - src).abs() < 1e-9, "{o}: {v} vs {src}");
+            assert!((v - src).abs() < 0.06, "{o}: {v} vs {src}");
             assert!((taps.iter().map(|t| t.1).sum::<f64>() - 1.0).abs() < 1e-12);
         }
     }

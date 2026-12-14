@@ -441,6 +441,14 @@ impl Gltf {
             "nodes": self.nodes,
         });
         if let Some(x) = self.extras {
+            // Attribution the parts' licenses ask for, where every glTF
+            // reader shows it (the standard copyright field).
+            if let Some(c) = x.get("credits").and_then(Value::as_array) {
+                let lines: Vec<&str> = c.iter().filter_map(Value::as_str).collect();
+                if !lines.is_empty() {
+                    doc["asset"]["copyright"] = json!(lines.join("; "));
+                }
+            }
             doc["asset"]["extras"] = x;
         }
         if !self.extensions.is_empty() {

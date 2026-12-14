@@ -9,7 +9,6 @@
 //! from the description (already evenly lit and frontal, so it gets the
 //! three-quarter views only).
 
-use crate::config::{DEFAULT_BUDGET_BYTES, ResidencyBudget};
 use crate::model::ImageModelId;
 use crate::request::{ImageBytes, ImageFormat, ImageRequest};
 
@@ -20,7 +19,9 @@ pub const DEFAULT: u32 = 3;
 /// Every view there is (both three-quarter views, then the front).
 pub const MAX: u32 = 3;
 /// View size (px, square).
-const SIZE: u32 = 1024;
+pub const SIZE: u32 = 1024;
+/// The image-edit model that makes the views.
+pub const MODEL: ImageModelId = ImageModelId::QwenImageEditRapid;
 
 /// The text-to-image model for portraits.
 const PORTRAIT_MODEL: ImageModelId = ImageModelId::ZImageTurboQ4;
@@ -28,16 +29,13 @@ const PORTRAIT_MODEL: ImageModelId = ImageModelId::ZImageTurboQ4;
 const LIGHT: &str = "neutral expression, mouth closed, soft even studio lighting with no shadows, \
 plain light grey background, sharp focus, head and shoulders portrait showing the whole head and hair";
 
-/// Image jobs run at the image models' default residency budget.
-fn budget() -> ResidencyBudget {
-    ResidencyBudget {
-        ram_bytes: DEFAULT_BUDGET_BYTES,
-        vram_bytes: DEFAULT_BUDGET_BYTES,
-    }
-}
-
 /// Views after a portrait: it is already the evenly lit front.
 pub const AFTER_PORTRAIT: u32 = 2;
+
+/// Every view's prompt, in order (the catalog publishes them).
+pub fn prompts() -> Vec<String> {
+    (0..MAX).map(prompt).collect()
+}
 
 /// The prompt of view `i`, in order: three-quarter left, three-quarter
 /// right, front.
@@ -61,6 +59,7 @@ impl CharacterRequest {
             .is_some_and(|d| d.face.is_some());
         if !self.portrait
             || self.export.is_some()
+            || self.describe_only
             || self.model.part() != crate::model::CharacterPart::Body
             || !self.refs.is_empty()
             || has_face
@@ -92,22 +91,24 @@ impl CharacterRequest {
             lora: Vec::new(),
             vault_password: None,
             vault_dir: self.vault_dir.clone(),
-            budget: budget(),
+            budget: self.budget,
             output: self.output.with_extension("portrait.png"),
             format: ImageFormat::Png,
         })
     }
 
     /// The image-edit jobs that make this request's face views (none unless
-    /// it is a body part with photos).
+    /// it is a body part with photos and no views were given).
     pub fn view_requests(&self) -> Vec<ImageRequest> {
         if self.export.is_some()
+            || self.describe_only
             || self.model.part() != crate::model::CharacterPart::Body
             || self.refs.is_empty()
+            || !self.views.is_empty()
         {
             return Vec::new();
         }
-        let model = ImageModelId::QwenImageEditRapid;
+        let model = MODEL;
         (0..self.face_views.min(MAX))
             .map(|i| ImageRequest {
                 model,
@@ -123,7 +124,9 @@ impl CharacterRequest {
                 lora: Vec::new(),
                 vault_password: None,
                 vault_dir: self.vault_dir.clone(),
-                budget: budget(),
+                // The job's own budget (serve config / CLI flags), like a
+                // plain image job: a smaller one streams the DiT every step.
+                budget: self.budget,
                 output: self.output.with_extension(format!("view{i}.png")),
                 format: ImageFormat::Png,
             })

@@ -11,8 +11,10 @@
 pub mod atlas;
 pub mod beard;
 pub mod correctives;
+pub mod definition;
 pub mod difflocks;
 pub mod dinov2;
+pub mod drape;
 pub mod face;
 pub mod garment;
 pub mod gltf;

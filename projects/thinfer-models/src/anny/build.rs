@@ -111,6 +111,63 @@ fn load_age(a: &str) -> &str {
 /// Blendshape specs, their phenotype masks and the local-change labels.
 type BlendshapeSpecs = (Vec<Spec>, Vec<[f64; 26]>, Vec<String>);
 
+/// One local change as MPFB lists it: its region (`target.json`'s key:
+/// neck, nose, measure, ...) and its two targets. `positive` is the label
+/// the model knows it by ([`super::AnnyData::local_change_labels`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalChange {
+    pub region: String,
+    pub negative: String,
+    pub positive: String,
+}
+
+/// Every local change the model has, in its order, from the wheel.
+pub fn local_changes(wheel: &[u8]) -> Result<Vec<LocalChange>, AnnyError> {
+    let w = Wheel {
+        zip: ZipArchive::new(wheel).map_err(|e| AnnyError::Asset(format!("wheel: {e:?}")))?,
+    };
+    let mut out = Vec::new();
+    for_each_local_change(&w, |region, neg, pos| {
+        out.push(LocalChange {
+            region: region.to_string(),
+            negative: neg.to_string(),
+            positive: pos.to_string(),
+        })
+    })?;
+    Ok(out)
+}
+
+/// `target.json`'s local changes (region, negative, positive) in order;
+/// the genitals' are left out.
+fn for_each_local_change(w: &Wheel, mut f: impl FnMut(&str, &str, &str)) -> Result<(), AnnyError> {
+    for (key, meta) in ordered_object(&w.text("mpfb2/targets/target.json")?)? {
+        if key == "genitals" {
+            continue;
+        }
+        let cats = meta
+            .get("categories")
+            .and_then(|c| c.as_array())
+            .ok_or_else(|| AnnyError::Asset(format!("target.json {key}: no categories")))?;
+        for cat in cats {
+            let Some(opp) = cat.get("opposites") else {
+                continue;
+            };
+            for side in ["left", "right", "unsided"] {
+                let get = |k: String| opp.get(&k).and_then(|v| v.as_str()).unwrap_or("");
+                let (neg, pos) = (
+                    get(format!("negative-{side}")),
+                    get(format!("positive-{side}")),
+                );
+                if neg.is_empty() || pos.is_empty() {
+                    continue;
+                }
+                f(&key, neg, pos);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn blendshape_specs(w: &Wheel) -> Result<BlendshapeSpecs, AnnyError> {
     let pv = PHENOTYPE_VARIATIONS;
     let names: Vec<&str> = pv.iter().flat_map(|(_, v)| v.iter().copied()).collect();
@@ -206,40 +263,18 @@ fn blendshape_specs(w: &Wheel) -> Result<BlendshapeSpecs, AnnyError> {
         });
     }
     let mut local_labels = Vec::new();
-    for (key, meta) in ordered_object(&w.text("mpfb2/targets/target.json")?)? {
-        if key == "genitals" {
-            continue;
+    for_each_local_change(w, |key, neg, pos| {
+        local_labels.push(pos.to_string());
+        for name in [pos, neg] {
+            specs.push(Spec {
+                label: format!("local_change:{name}"),
+                source: Source::Target {
+                    path: format!("mpfb2/targets/{key}/{name}.target.gz"),
+                    newborn: false,
+                },
+            });
         }
-        let cats = meta
-            .get("categories")
-            .and_then(|c| c.as_array())
-            .ok_or_else(|| AnnyError::Asset(format!("target.json {key}: no categories")))?;
-        for cat in cats {
-            let Some(opp) = cat.get("opposites") else {
-                continue;
-            };
-            for side in ["left", "right", "unsided"] {
-                let get = |k: String| opp.get(&k).and_then(|v| v.as_str()).unwrap_or("");
-                let (neg, pos) = (
-                    get(format!("negative-{side}")),
-                    get(format!("positive-{side}")),
-                );
-                if neg.is_empty() || pos.is_empty() {
-                    continue;
-                }
-                local_labels.push(pos.to_string());
-                for name in [pos, neg] {
-                    specs.push(Spec {
-                        label: format!("local_change:{name}"),
-                        source: Source::Target {
-                            path: format!("mpfb2/targets/{key}/{name}.target.gz"),
-                            newborn: false,
-                        },
-                    });
-                }
-            }
-        }
-    }
+    })?;
     Ok((specs, masks, local_labels))
 }
 

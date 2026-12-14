@@ -15,6 +15,10 @@ const INDEX_HTML: &str = include_str!("../web/index.html");
 const STYLE_CSS: &str = include_str!("../web/style.css");
 const APP_JS: &str = include_str!("../web/app.js");
 const VIEWER_JS: &str = include_str!("../web/viewer.js");
+const VIEWER_THREE_JS: &str = include_str!("../web/viewer-three.js");
+/// The character renderer's browser package (`thinfer-render/scripts/build-web.sh`).
+const RENDER_JS: &str = include_str!("../web/vendor/thinfer-render/thinfer_render.js");
+const RENDER_WASM: &[u8] = include_bytes!("../web/vendor/thinfer-render/thinfer_render_bg.wasm");
 
 /// Vendored three.js and the path tracer with its BVH (see
 /// `web/vendor/README.md`): versioned paths, so they are served immutable.
@@ -59,7 +63,18 @@ pub fn router(web_dir: Option<&Path>) -> Router {
     // No icon: answer the browser's automatic request instead of a 404.
     let icon = get(|| async { StatusCode::NO_CONTENT });
     let ui = match web_dir {
-        Some(dir) => Router::new().fallback_service(ServeDir::new(dir)),
+        // From disk (development): never cached, so an edited page or a
+        // rebuilt viewer shows on the next load (a cached old copy hid
+        // fixes).
+        Some(dir) => Router::new().fallback_service(ServeDir::new(dir)).layer(
+            axum::middleware::map_response(|mut r: axum::response::Response| async move {
+                r.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    header::HeaderValue::from_static("no-store"),
+                );
+                r
+            }),
+        ),
         None => Router::new()
             .route("/", get(|| asset("text/html; charset=utf-8", INDEX_HTML)))
             .route(
@@ -68,7 +83,27 @@ pub fn router(web_dir: Option<&Path>) -> Router {
             )
             .route("/style.css", get(|| asset("text/css", STYLE_CSS)))
             .route("/app.js", get(|| asset("text/javascript", APP_JS)))
-            .route("/viewer.js", get(|| asset("text/javascript", VIEWER_JS))),
+            .route("/viewer.js", get(|| asset("text/javascript", VIEWER_JS)))
+            .route(
+                "/viewer-three.js",
+                get(|| asset("text/javascript", VIEWER_THREE_JS)),
+            )
+            .route(
+                "/vendor/thinfer-render/thinfer_render.js",
+                get(|| asset("text/javascript", RENDER_JS)),
+            )
+            .route(
+                "/vendor/thinfer-render/thinfer_render_bg.wasm",
+                get(|| async {
+                    (
+                        [
+                            (header::CONTENT_TYPE, "application/wasm"),
+                            (header::CACHE_CONTROL, "no-store"),
+                        ],
+                        RENDER_WASM,
+                    )
+                }),
+            ),
     };
     let ui = match web_dir {
         Some(_) => ui,
@@ -80,13 +115,14 @@ pub fn router(web_dir: Option<&Path>) -> Router {
 }
 
 /// Content-Security-Policy for every response. The UI is same-origin module
-/// scripts and a stylesheet with no inline code; results and input
+/// scripts and a stylesheet with no inline code (`'wasm-unsafe-eval'` lets
+/// the character renderer's WebAssembly compile; it permits no script eval); results and input
 /// thumbnails display from `blob:` URLs the page decrypts into; every request
 /// (API, `EventSource`) is same-origin, plus `fetch` of those `blob:` URLs
 /// (the GLB loader reads a character's embedded textures that way). Nothing else may load, connect, frame
 /// the page or be framed: injected markup cannot run script or ship plaintext
 /// (prompts, decrypted results) anywhere.
-const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+const CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; \
     img-src 'self' blob:; media-src 'self' blob:; connect-src 'self' blob:; \
     form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 

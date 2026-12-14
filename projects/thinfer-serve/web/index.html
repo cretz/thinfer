@@ -8,7 +8,7 @@
          GLB's embedded textures (fetched by the loader). -->
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' blob:; img-src blob:; media-src blob:; base-uri 'none'; form-action 'none'"
+      content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' blob:; img-src blob:; media-src blob:; base-uri 'none'; form-action 'none'"
     />
     <title>thinfer</title>
     <link rel="stylesheet" href="./style.css" />
@@ -58,6 +58,11 @@
             <div class="field">
               <label for="prompt" id="prompt-label">Prompt</label>
               <textarea id="prompt" rows="6" required>a corgi wearing a tiny wizard hat, studio photo</textarea>
+              <div class="char-reading-row character-only" id="char-reading-row" hidden>
+                <button id="char-read" type="button" class="secondary">Read description</button>
+                <small id="char-reading-note">A text model reads your description onto the character's controls; you see and can edit what it understood before anything is built. Generate reads it first when you have not.</small>
+                <div id="char-reading" class="reading"></div>
+              </div>
             </div>
           </section>
 
@@ -301,81 +306,6 @@
             </div>
           </section>
 
-          <!-- Adapter (LoRA) vault. Adapters belong to a model and are encrypted
-               at rest; the password unlocks them, rides each request only, and is
-               kept in this tab's memory. -->
-          <details id="adapters-section" class="group panel" hidden>
-            <summary id="adapters-title">Adapters (LoRA)</summary>
-            <div class="grid">
-              <div class="field span-all">
-                <label for="vault-password">Password</label>
-                <input id="vault-password" form="vault-form" type="password" placeholder="unlocks your adapter vault" autocomplete="off" />
-              </div>
-              <div class="inline span-all">
-                <button id="adapters-refresh" form="vault-form" type="submit" class="secondary">List adapters</button>
-                <span id="adapters-status" class="hint"></span>
-              </div>
-              <!-- One row per stored adapter (checkbox + weight); checked ones are
-                   folded into the DiT for this generation, in listed order. -->
-              <div id="adapters-list" class="span-all"></div>
-              <details id="adapters-add" class="span-all">
-                <summary>Add adapter by URL</summary>
-                <div class="grid">
-                  <div class="field span-all">
-                    <label for="adapter-url">URL</label>
-                    <input id="adapter-url" form="adapter-add-form" type="url" placeholder="https://civitai.com/api/download/models/…" />
-                  </div>
-                  <div class="field">
-                    <label for="adapter-token">Token</label>
-                    <input id="adapter-token" form="adapter-add-form" type="password" placeholder="Civitai token, if needed" autocomplete="off" />
-                  </div>
-                  <div class="field">
-                    <label for="adapter-name">Name</label>
-                    <input id="adapter-name" form="adapter-add-form" type="text" placeholder="(download filename)" />
-                  </div>
-                  <div class="field">
-                    <label for="adapter-weight">Default weight</label>
-                    <input id="adapter-weight" form="adapter-add-form" type="text" inputmode="decimal" placeholder="1.0" />
-                  </div>
-                  <div class="inline span-all">
-                    <button id="adapter-add-btn" form="adapter-add-form" type="submit" class="secondary">Add to vault</button>
-                  </div>
-                </div>
-              </details>
-              <!-- Characters: MakeHuman's public library (clothes, hair, skins);
-                   an added asset is fetched, packed and stored like any entry. -->
-              <details id="library" class="span-all char-library" hidden>
-                <summary>Browse MakeHuman library</summary>
-                <div class="grid">
-                  <div class="field span-all">
-                    <label for="library-query">Search</label>
-                    <input id="library-query" form="library-form" type="search" placeholder="e.g. hoodie, ponytail, freckles" />
-                  </div>
-                  <div class="field">
-                    <label for="library-kind">Type</label>
-                    <select id="library-kind" form="library-form">
-                      <option value="">any</option>
-                      <option value="clothes">clothes, hair, brows</option>
-                      <option value="skin">skin</option>
-                    </select>
-                  </div>
-                  <div class="field">
-                    <label for="library-license">License</label>
-                    <select id="library-license" form="library-form">
-                      <option value="CC0">CC0 (no credit needed)</option>
-                      <option value="">any (CC-BY needs credit)</option>
-                    </select>
-                  </div>
-                  <div class="inline span-all">
-                    <button id="library-search" form="library-form" type="submit" class="secondary">Search</button>
-                    <span id="library-status" class="hint"></span>
-                  </div>
-                  <div id="library-results" class="span-all library-grid"></div>
-                </div>
-              </details>
-            </div>
-          </details>
-
           <section class="group text-only">
             <h2>Chat</h2>
             <div class="grid">
@@ -615,6 +545,15 @@
             <div class="grid">
               <!-- Every part builds on a character GLB (a default body without
                    one); the result is the whole character again. -->
+              <p class="span-all" id="char-viewer-note" hidden>
+                This browser has no WebGPU: characters will show in the basic viewer.
+                Chrome or Edge show them with the full-quality renderer (skin, eyes, hair).
+              </p>
+              <div class="field span-all">
+                <label for="char-view">View a character (.glb)</label>
+                <input id="char-view" type="file" accept=".glb,model/gltf-binary" />
+                <small>Opens a GLB in the viewer right here: no job, nothing leaves the page.</small>
+              </div>
               <div class="check span-all" id="char-chain-row" hidden>
                 <input id="char-chain" type="checkbox" checked />
                 <label for="char-chain">Build on the character shown</label>
@@ -629,6 +568,15 @@
                 <input id="char-photos" type="file" accept="image/*" multiple />
                 <div id="char-photos-order" class="chosen"></div>
                 <small>Up to 4, face visible: face shape, skin, eye and hair color come from them.</small>
+              </div>
+              <div class="field span-all char-body-only" id="char-views-row">
+                <label>Face views (step 1, optional)</label>
+                <div class="row">
+                  <button id="char-views-make" type="button" class="secondary">Make face views</button>
+                  <button id="char-views-clear" type="button" class="secondary" hidden>Clear</button>
+                </div>
+                <small id="char-views-note">Turns the first photo into more views of the face (sides, front) before the character is built. Made here, you can see them, edit their prompts, redo or drop any, and every Generate reuses them (no waiting for them again) until you change the first photo.</small>
+                <div id="char-views" class="views"></div>
               </div>
               <div class="field char-body-only">
                 <label for="char-portrait">Without photos</label>
@@ -682,6 +630,16 @@
                 <label for="char-controls">Body controls</label>
                 <input id="char-controls" type="text" placeholder="e.g. height=0.8, muscle=0.6 (0..1; overrides the description)" />
               </div>
+              <div class="field span-all char-body-only" id="char-parts-row">
+                <label>Body parts</label>
+                <div id="char-parts" class="parts-chosen"></div>
+                <details id="char-parts-browse">
+                  <summary>Add body part</summary>
+                  <input id="char-parts-filter" type="search" placeholder="filter by name (nose, waist, left calf...)" />
+                  <div id="char-parts-tree" class="parts-tree"></div>
+                </details>
+                <small>Shape any part of the body: open a region, pick a shape, set its slider. Or describe the change in the description and use Read description.</small>
+              </div>
               <div class="field char-motion-only">
                 <label for="char-seconds">Seconds</label>
                 <input id="char-seconds" type="text" inputmode="decimal" value="5" title="Each sentence of the description is a segment: one length for every sentence, or one per sentence (e.g. 3, 2, 4). Up to 10 s each, 60 s in all." />
@@ -718,6 +676,82 @@
               </div>
             </div>
           </section>
+
+          <!-- Adapter (LoRA) vault. Adapters belong to a model and are encrypted
+               at rest; the password unlocks them, rides each request only, and is
+               kept in this tab's memory. -->
+          <details id="adapters-section" class="group panel" hidden>
+            <summary id="adapters-title">Adapters (LoRA)</summary>
+            <div class="grid">
+              <div class="field span-all">
+                <label for="vault-password">Password</label>
+                <input id="vault-password" form="vault-form" type="password" placeholder="unlocks your adapter vault" autocomplete="off" />
+              </div>
+              <div class="inline span-all">
+                <button id="adapters-refresh" form="vault-form" type="submit" class="secondary">List adapters</button>
+                <span id="adapters-status" class="hint"></span>
+              </div>
+              <!-- One row per stored adapter (checkbox + weight); checked ones are
+                   folded into the DiT for this generation, in listed order. -->
+              <div id="adapters-list" class="span-all"></div>
+              <details id="adapters-add" class="span-all">
+                <summary>Add adapter by URL</summary>
+                <div class="grid">
+                  <div class="field span-all">
+                    <label for="adapter-url">URL</label>
+                    <input id="adapter-url" form="adapter-add-form" type="url" placeholder="https://civitai.com/api/download/models/…" />
+                  </div>
+                  <div class="field">
+                    <label for="adapter-token">Token</label>
+                    <input id="adapter-token" form="adapter-add-form" type="password" placeholder="Civitai token, if needed" autocomplete="off" />
+                  </div>
+                  <div class="field">
+                    <label for="adapter-name">Name</label>
+                    <input id="adapter-name" form="adapter-add-form" type="text" placeholder="(download filename)" />
+                  </div>
+                  <div class="field">
+                    <label for="adapter-weight">Default weight</label>
+                    <input id="adapter-weight" form="adapter-add-form" type="text" inputmode="decimal" placeholder="1.0" />
+                  </div>
+                  <div class="inline span-all">
+                    <button id="adapter-add-btn" form="adapter-add-form" type="submit" class="secondary">Add to vault</button>
+                  </div>
+                </div>
+              </details>
+              <!-- Characters: MakeHuman's public library (clothes, hair, skins);
+                   an added asset is fetched, packed and stored like any entry. -->
+              <details id="library" class="span-all char-library" hidden>
+                <summary>Browse MakeHuman library</summary>
+                <div class="grid">
+                  <div class="field span-all">
+                    <label for="library-query">Search</label>
+                    <input id="library-query" form="library-form" type="search" placeholder="e.g. hoodie, ponytail, freckles" />
+                  </div>
+                  <div class="field">
+                    <label for="library-kind">Type</label>
+                    <select id="library-kind" form="library-form">
+                      <option value="">any</option>
+                      <option value="clothes">clothes, hair, brows</option>
+                      <option value="skin">skin</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="library-license">License</label>
+                    <select id="library-license" form="library-form">
+                      <option value="CC0">CC0 (no credit needed)</option>
+                      <option value="">any (CC-BY needs credit)</option>
+                    </select>
+                  </div>
+                  <div class="inline span-all">
+                    <button id="library-search" form="library-form" type="submit" class="secondary">Search</button>
+                    <span id="library-status" class="hint"></span>
+                  </div>
+                  <div id="library-results" class="span-all library-grid"></div>
+                  <div id="library-detail" class="span-all library-detail" hidden></div>
+                </div>
+              </details>
+            </div>
+          </details>
 
           <details class="group panel" id="advanced">
             <summary>Advanced</summary>
@@ -767,6 +801,7 @@
         <div class="viewer-controls character-only">
           <select id="char-clips" hidden aria-label="Animation clip"></select>
           <button id="char-play" type="button" class="secondary" hidden>Pause</button>
+          <label class="check" title="Lighter rendering for phones and weak GPUs: fewer hair fibers, smaller shadows, no skin smoothing, normal pixel density. Checked by default on phones."><input id="char-low" type="checkbox" /> Low quality</label>
           <button id="char-still" type="button" class="secondary" hidden title="Path-trace this view into a still with soft studio light (seconds on a fast GPU). Moving the camera goes back to the live view.">Render</button>
           <button id="char-bvh" type="button" class="secondary" hidden title="Download the selected clip as BVH (SOMA skeleton), for Blender, MotionBuilder and other tools.">Export BVH</button>
         </div>

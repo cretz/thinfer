@@ -38,9 +38,22 @@ const ITERS: usize = 12;
 /// A gap of the face at rest, measured on the front photo (see `Fit::rest`):
 /// its upper and lower landmarks (iBUG 68) and the actions that close it.
 struct RestGap {
-    upper: &'static [usize],
-    lower: &'static [usize],
+    /// Paired points on the upper and lower edge, each a weighted mix of
+    /// landmarks.
+    upper: &'static [&'static [(usize, f64)]],
+    lower: &'static [&'static [(usize, f64)]],
     actions: &'static [&'static str],
+}
+
+/// A point as a weighted mix of landmarks (`at` gives each landmark).
+fn mixed<const D: usize>(w: &[(usize, f64)], at: &dyn Fn(usize) -> [f64; D]) -> [f64; D] {
+    let mut p = [0.0; D];
+    for &(l, k) in w {
+        for (pi, v) in p.iter_mut().zip(at(l)) {
+            *pi += k * v;
+        }
+    }
+    p
 }
 /// The lips only. Lids: renders' eye apertures already match the photos'
 /// without a rest (2d106 eye contours, 18 subjects, median 1.03), and
@@ -49,11 +62,33 @@ struct RestGap {
 /// an offset of the landmarks' placement that a brow action would turn into
 /// a raise (renders' brows over the eyes 1.07 of the photos' without one,
 /// 1.21 with).
+/// Toward each corner too (between the corner and its next inner-lip
+/// points): the inner pairs alone closed the middle and left a dark wedge
+/// open at each corner, which `mouthPress` (the lips pressed at a corner)
+/// closes.
 const REST_GAPS: [RestGap; 1] = [RestGap {
-    upper: &[61, 62, 63],
-    lower: &[67, 66, 65],
-    actions: &["mouthClose"],
+    upper: &[
+        &[(61, 1.0)],
+        &[(62, 1.0)],
+        &[(63, 1.0)],
+        &[(60, 0.6), (61, 0.4)],
+        &[(64, 0.6), (63, 0.4)],
+    ],
+    lower: &[
+        &[(67, 1.0)],
+        &[(66, 1.0)],
+        &[(65, 1.0)],
+        &[(60, 0.6), (67, 0.4)],
+        &[(64, 0.6), (65, 0.4)],
+    ],
+    actions: &["mouthClose", "mouthPress"],
 }];
+/// A photo's inner-lip gap (m) under this reads as closed lips: the
+/// detector's inner-lip points sit on each lip's inner edge, a couple of
+/// millimeters apart on a closed mouth (sD: 2.2 mm).
+const CLOSED_GAP: f64 = 0.004;
+/// How far past touching closed lips are drawn together (m).
+const LIP_SEAL: f64 = 0.0015;
 /// Dense correspondences' total weight against the 68 landmarks'.
 const DENSE_SHARE: f64 = 2.0;
 /// Dense correspondences missing their vertex by more than this (m, at the
@@ -87,6 +122,31 @@ impl Camera {
     pub fn forward(&self) -> V3 {
         crate::anny::geom::cross(self.r[0], self.r[1])
     }
+}
+
+/// `min |A w - b|^2` over `0 <= w <= 1` (projected gradient; a handful of
+/// unknowns).
+fn bounded_lsq(a: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
+    let k = a.first().map_or(0, Vec::len);
+    // Step under 1 / the largest eigenvalue of A^T A (its trace bounds it).
+    let trace: f64 = a.iter().flatten().map(|v| v * v).sum();
+    if k == 0 || trace <= 0.0 {
+        return vec![0.0; k];
+    }
+    let step = 1.0 / trace;
+    let mut w = vec![0.0; k];
+    for _ in 0..5000 {
+        let r: Vec<f64> = a
+            .iter()
+            .zip(b)
+            .map(|(row, bi)| row.iter().zip(&w).map(|(x, y)| x * y).sum::<f64>() - bi)
+            .collect();
+        for j in 0..k {
+            let g: f64 = a.iter().zip(&r).map(|(row, ri)| row[j] * ri).sum();
+            w[j] = (w[j] - step * g).clamp(0.0, 1.0);
+        }
+    }
+    w
 }
 
 pub struct Fit {
@@ -455,37 +515,46 @@ pub fn fit(
         let x = shape_of(&models, &zn, front);
         let m = &models[front];
         for g in &REST_GAPS {
-            let mean = |pts: &dyn Fn(usize) -> V3, ls: &[usize]| {
-                let n = ls.len() as f64;
-                ls.iter()
-                    .fold([0.0; 3], |a, &l| [0, 1, 2].map(|k| a[k] + pts(l)[k] / n))
-            };
-            let gap = |pts: &dyn Fn(usize) -> V3| {
-                dot3(cam.r[1], mean(pts, g.lower)) - dot3(cam.r[1], mean(pts, g.upper))
-            };
-            let seen = {
-                let y = |ls: &[usize]| {
-                    ls.iter().map(|&l| photos[front][l][1]).sum::<f64>() / ls.len() as f64
-                };
-                (y(g.lower) - y(g.upper)) / cam.s
-            };
-            let want = seen - gap(&|l| x[l]);
-            // Opening a gap that the photo shows open is an expression's
-            // (a smile's lips), not the face at rest.
-            if want > 0.0 {
-                continue;
-            }
-            // The actions moving this gap the needed way, each its change per
-            // unit weight: the strongest one.
-            let best = ex_idx
+            // The actions that move these gaps, each its change per unit
+            // weight at every pair (center and toward each corner: a mean gap
+            // closed at the center can leave the corners open).
+            let acts: Vec<(usize, usize)> = ex_idx
                 .iter()
                 .enumerate()
                 .filter(|&(_, &jj)| g.actions.iter().any(|p| FACIAL_ACTIONS[jj].starts_with(p)))
-                .map(|(c, &jj)| (jj, gap(&|l| m.bex[c][l])))
-                .filter(|(_, g1)| g1.abs() > 1e-4 && g1.signum() == want.signum())
-                .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
-            if let Some((jj, g1)) = best {
-                rest[jj] = (want / g1).clamp(0.0, 1.0);
+                .map(|(c, &jj)| (c, jj))
+                .collect();
+            let mut rows: Vec<Vec<f64>> = Vec::new();
+            let mut wants: Vec<f64> = Vec::new();
+            for (&up, &lo) in g.upper.iter().zip(g.lower) {
+                let gap = |pts: &dyn Fn(usize) -> V3| {
+                    dot3(cam.r[1], mixed(lo, pts)) - dot3(cam.r[1], mixed(up, pts))
+                };
+                let px = |l: usize| photos[front][l];
+                let seen = (mixed(lo, &px)[1] - mixed(up, &px)[1]) / cam.s;
+                // Lips the photo shows closed are in contact: the model's inner
+                // lips go a little past touching (their landmark gap below
+                // zero), so the edges overlap to the corners and the mouth's
+                // inside never shows between them.
+                let target = if seen < CLOSED_GAP { -LIP_SEAL } else { seen };
+                let want = target - gap(&|l| x[l]);
+                tracing::info!(target: "thinfer::diag", pair = ?(up, lo), seen_mm = format!("{:.2}", seen * 1e3), model_mm = format!("{:.2}", gap(&|l| x[l]) * 1e3), want_mm = format!("{:.2}", want * 1e3), "face fit rest gap");
+                // Opening a gap that the photo shows open is an expression's
+                // (a smile's lips), not the face at rest.
+                if want > 0.0 {
+                    continue;
+                }
+                rows.push(acts.iter().map(|&(c, _)| gap(&|l| m.bex[c][l])).collect());
+                wants.push(want);
+            }
+            // All pairs at once: the weights (0..1) that best give every
+            // pair its gap. Each pair alone picked its strongest action:
+            // `mouthClose` won at the corners too and, raised for them,
+            // pushed the middle past closed while the corners stayed open.
+            if !rows.is_empty() {
+                for (w, &(_, jj)) in bounded_lsq(&rows, &wants).iter().zip(&acts) {
+                    rest[jj] = rest[jj].max(*w);
+                }
             }
         }
         tracing::info!(
@@ -913,6 +982,20 @@ fn box_ridge(g: &[f64], h: &[f64], z: &mut [f64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_lsq_solves_and_respects_bounds() {
+        let a = vec![vec![1.0, 0.0], vec![0.0, 1.0], vec![1.0, 1.0]];
+        let w = bounded_lsq(&a, &[0.3, 0.4, 0.7]);
+        assert!(
+            (w[0] - 0.3).abs() < 1e-6 && (w[1] - 0.4).abs() < 1e-6,
+            "{w:?}"
+        );
+        let w = bounded_lsq(&[vec![1.0]], &[2.0]);
+        assert!((w[0] - 1.0).abs() < 1e-9, "{w:?}");
+        let w = bounded_lsq(&[vec![1.0]], &[-2.0]);
+        assert!(w[0].abs() < 1e-9, "{w:?}");
+    }
 
     /// Points seen by a ring (one scaled rotation, shared center, yaws with
     /// the opposite sign convention) are placed exactly from their pixels.

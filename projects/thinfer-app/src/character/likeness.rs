@@ -51,6 +51,10 @@ pub struct FaceImage {
     /// texture's layout: [`super::look::EYE_TEXTURE`] square per eye).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eyes: Option<String>,
+    /// How glossy the skin showed (PNG, same crop; see
+    /// [`thinfer_models::character::face::project::FaceLayer::gloss`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gloss: Option<String>,
 }
 
 impl FaceImage {
@@ -91,7 +95,11 @@ impl FaceImage {
                 }))
             })
             .transpose()?;
+        let gloss = png(GrayImage::from_fn(w, h, |x, y| {
+            image::Luma([layer.gloss[((y0 + y) * s + x0 + x) as usize]])
+        }))?;
         Ok(Some(Self {
+            gloss: Some(gloss),
             x: x0,
             y: y0,
             w,
@@ -121,6 +129,20 @@ impl FaceImage {
                     .map_err(|e| format!("eye texture: {e}"))
             })
             .transpose()
+    }
+
+    /// How glossy the skin showed (`w x h`), when measured.
+    pub fn gloss_map(&self) -> Result<Option<GrayImage>, String> {
+        let Some(b) = &self.gloss else {
+            return Ok(None);
+        };
+        let g = image::load_from_memory(&b64::decode(b)?)
+            .map_err(|e| format!("gloss map: {e}"))?
+            .to_luma8();
+        if g.dimensions() != (self.w, self.h) {
+            return Err("gloss map: inconsistent size".into());
+        }
+        Ok(Some(g))
     }
 
     /// Facial hair density (`w x h`), when the photos showed a beard.
@@ -404,12 +426,14 @@ async fn face_shape(
         f64::INFINITY,
     );
     // Its own target, like the held-out one (`thinfer::persp=info`).
-    if tracing::enabled!(target: "thinfer::persp", tracing::Level::INFO) {
+    if tracing::enabled!(target: thinfer_core::trace::DIAG, tracing::Level::INFO) {
         perspective_diag(&mica, &mean, &corr, &side);
     }
     // Its own target (not under thinfer::diag): ~3 s a photo, asked for by name
     // (`RUST_LOG=...,thinfer::heldout=info`).
-    if photos.len() > 1 && tracing::enabled!(target: "thinfer::heldout", tracing::Level::INFO) {
+    if photos.len() > 1
+        && tracing::enabled!(target: thinfer_core::trace::DIAG, tracing::Level::INFO)
+    {
         held_out_diag(&mica, &mean, &corr, &side);
     }
     let found: Vec<usize> = corr.iter().map(|c| c.iter().flatten().count()).collect();
@@ -484,7 +508,7 @@ fn held_out_diag(mica: &Mica, mean: &[f32], corr: &[Vec<Option<[f64; 2]>>], side
                 format!("{count}/{lam:e}={:.3}", held.rms_px[0])
             })
             .collect();
-        tracing::info!(target: "thinfer::heldout", photo = k, rms = %rms.join(" "), "dense held-out px");
+        tracing::info!(target: thinfer_core::trace::DIAG, photo = k, rms = %rms.join(" "), "dense held-out px");
     }
 }
 
@@ -510,7 +534,7 @@ fn perspective_diag(mica: &Mica, mean: &[f32], corr: &[Vec<Option<[f64; 2]>>], s
             (hi - lo) * 1000.0
         };
         let rms: Vec<String> = r.rms_px.iter().map(|x| format!("{x:.3}")).collect();
-        tracing::info!(target: "thinfer::persp", dist, rms = %rms.join(" "), width_mm = ext(0), depth_mm = ext(2), "dense perspective");
+        tracing::info!(target: thinfer_core::trace::DIAG, dist, rms = %rms.join(" "), width_mm = ext(0), depth_mm = ext(2), "dense perspective");
     }
 }
 
@@ -558,7 +582,8 @@ fn refine_vertices(
         round(dense::residual_px(&p, &c, &d, &out)),
         moved.iter().sum::<f64>() / moved.len().max(1) as f64 * 1000.0
     ));
-    if real.len() > 1 && tracing::enabled!(target: "thinfer::heldout", tracing::Level::INFO) {
+    if real.len() > 1 && tracing::enabled!(target: thinfer_core::trace::DIAG, tracing::Level::INFO)
+    {
         for &k in &real {
             let others: Vec<usize> = real.iter().copied().filter(|&i| i != k).collect();
             let (op, oc, od) = pick(&others);
@@ -571,7 +596,7 @@ fn refine_vertices(
                 })
                 .collect();
             tracing::info!(
-                target: "thinfer::heldout",
+                target: thinfer_core::trace::DIAG,
                 photo = k,
                 none = format!("{:.3}", dense::residual_px(&kp, &kc, &kd, &zero)[0]),
                 refined = %res.join(" "),
@@ -584,6 +609,130 @@ fn refine_vertices(
 
 /// Fit the face of `doc`'s body to the photos `refs`; `reconstruct` shapes
 /// it with MICA first (else the landmarks alone shape it).
+/// Where the neck is measured below the chin, as a share of brows to chin.
+const NECK_BELOW_CHIN: f64 = 0.35;
+/// The neck's half width at most (m): wider is the shoulders or ears.
+const NECK_HALF_MAX: f64 = 0.09;
+
+/// The neck as wide as the most frontal real photo shows it: its parse's
+/// neck across one row below the chin against the body's neck projected
+/// there by the fitted camera; the neck circumference change solved
+/// (linear in it). A side hidden by hair is taken from the other (the neck
+/// is symmetric); hidden both sides, the neck is left as it is.
+fn neck_fit(
+    data: &AnnyData,
+    shape: &thinfer_models::anny::model::Shape,
+    photos: &[Photo],
+    cams: &[thinfer_models::character::face::fit::Camera],
+    ring: &[Option<f64>],
+) -> Result<Option<(String, f64)>, String> {
+    use thinfer_models::character::face::class;
+    let Some(label) = data
+        .local_change_labels
+        .iter()
+        .find(|l| l.contains("neck") && l.contains("circ"))
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    let Some(front) = (0..cams.len())
+        .filter(|&i| ring.get(i).is_some_and(|r| r.is_none()))
+        .max_by(|&a, &b| cams[a].forward()[1].total_cmp(&cams[b].forward()[1]))
+    else {
+        return Ok(None);
+    };
+    let (ph, cam) = (&photos[front], &cams[front]);
+    let (w, h) = (ph.img.w, ph.img.h);
+    let brow = (ph.lm[19][1] + ph.lm[24][1]) / 2.0;
+    let chin = ph.lm[8];
+    let skip = |why: &str| {
+        tracing::info!(target: thinfer_core::trace::DIAG, why, "neck width fit skipped");
+        Ok(None)
+    };
+    let cx = chin[0].round() as i64;
+    if !(0..w as i64).contains(&cx) {
+        return skip("chin outside the photo");
+    }
+    // The parse covers a crop about the face: measure within what it reaches
+    // under the chin (most of the way down), at most the usual depth.
+    let parsed = |y: i64| {
+        (0..h as i64).contains(&y) && ph.classes[y as usize * w + cx as usize] != class::NONE
+    };
+    let mut reach = chin[1].round() as i64;
+    while parsed(reach + 1) {
+        reach += 1;
+    }
+    let row = (chin[1] + NECK_BELOW_CHIN * (chin[1] - brow))
+        .min(chin[1] + 0.8 * (reach as f64 - chin[1]))
+        .round() as i64;
+    if !parsed(row) || (row as f64 - chin[1]) < 0.08 * (chin[1] - brow) {
+        return skip("the parse ends at the chin");
+    }
+    let at = |x: i64| ph.classes[row as usize * w + x as usize];
+    if at(cx) != class::NECK {
+        return skip(&format!("no neck under the chin (class {})", at(cx)));
+    }
+    // Out from the middle to each edge. Hair beside a neck in a portrait
+    // hangs beside or behind it (its edge against the hair is the neck's
+    // own); only hair across the front would hide some of it, which a
+    // portrait rarely shows.
+    let edge = |step: i64| -> (f64, bool) {
+        let mut x = cx;
+        while (0..w as i64).contains(&(x + step)) && at(x + step) == class::NECK {
+            x += step;
+        }
+        let past = x + step;
+        let by_hair = (0..w as i64).contains(&past) && at(past) == class::HAIR;
+        ((x - cx).abs() as f64 + 0.5, by_hair)
+    };
+    let ((l, lh), (r, rh)) = (edge(-1), edge(1));
+    let half = (l + r) / 2.0;
+    tracing::info!(target: thinfer_core::trace::DIAG, left_by_hair = lh, right_by_hair = rh, "neck edges");
+    // The model's neck on that row: skin vertices projecting within a pixel
+    // or two of it, near the middle; half its extent.
+    let mut skin = vec![false; data.vertex_count()];
+    for (t, g) in data.tris.iter().zip(&data.tri_group) {
+        if *g == 0 {
+            t.iter().for_each(|&v| skin[v as usize] = true);
+        }
+    }
+    let model_half = |s: &thinfer_models::anny::model::Shape| -> Result<Option<f64>, String> {
+        let body = rest(data, &coefficients(data, s).map_err(|e| e.to_string())?);
+        let (lo, hi) = body
+            .vertices
+            .iter()
+            .zip(&skin)
+            .filter(|(v, on)| **on && v[0].abs() < NECK_HALF_MAX)
+            .map(|(v, _)| cam.project(*v))
+            .filter(|p| (p[1] - row as f64).abs() < 2.0)
+            .fold((f64::MAX, f64::MIN), |(lo, hi), p| {
+                (lo.min(p[0]), hi.max(p[0]))
+            });
+        Ok((hi > lo).then_some((hi - lo) / 2.0))
+    };
+    let v0 = shape
+        .local_changes
+        .iter()
+        .find(|(k, _)| *k == label)
+        .map_or(0.0, |(_, v)| *v);
+    let with = |v: f64| {
+        let mut s = shape.clone();
+        s.local_changes.retain(|(k, _)| *k != label);
+        s.local_changes.push((label.clone(), v));
+        s
+    };
+    let step = if v0 > 0.5 { -0.5 } else { 0.5 };
+    let (Some(m0), Some(m1)) = (model_half(&with(v0))?, model_half(&with(v0 + step))?) else {
+        return skip("no model neck on the row");
+    };
+    if (m1 - m0).abs() < 1e-6 {
+        return skip("the change does not move the neck");
+    }
+    let v = (v0 + step * (half - m0) / (m1 - m0)).clamp(-1.0, 1.0);
+    tracing::info!(target: thinfer_core::trace::DIAG, photo_px = format!("{:.1}", 2.0 * half), model_px = format!("{:.1}", 2.0 * m0), from = format!("{v0:.2}"), to = format!("{v:.2}"), "neck width fit");
+    Ok(Some((label, v)))
+}
+
 pub async fn fit_photos(
     backend: &Arc<WgpuBackend>,
     data: &AnnyData,
@@ -665,6 +814,10 @@ pub async fn fit_photos(
     }
     let mut shape = base_shape;
     shape.local_changes.extend(f.identity.iter().cloned());
+    if let Some((label, v)) = neck_fit(data, &shape, &photos, &f.cameras, &ring)? {
+        shape.local_changes.retain(|(k, _)| *k != label);
+        shape.local_changes.push((label, v));
+    }
     let mut body = rest(
         data,
         &coefficients(data, &shape).map_err(|e| e.to_string())?,
@@ -734,22 +887,26 @@ pub async fn fit_photos(
             .filter(|(_, g)| **g == 0)
             .map(|(t, _)| *t)
             .collect();
-        let blinks: Vec<(usize, Vec<V3>)> = thinfer_models::anny::FACIAL_ACTIONS
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| n.starts_with("eyeBlink"))
-            .map(|(j, _)| {
-                let mut one = [0.0; 52];
-                one[j] = 1.0;
-                (j, actions(&one))
-            })
-            .collect();
+        let each = |prefix: &str| -> Vec<(usize, Vec<V3>)> {
+            thinfer_models::anny::FACIAL_ACTIONS
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.starts_with(prefix))
+                .map(|(j, _)| {
+                    let mut one = [0.0; 52];
+                    one[j] = 1.0;
+                    (j, actions(&one))
+                })
+                .collect()
+        };
+        let (blinks, squints) = (each("eyeBlink"), each("eyeSquint"));
         let ph = &photos[front];
         let lids = thinfer_models::character::face::lids::rest(
             &at_rest.vertices,
             &skin,
             &eyes,
             &blinks,
+            &squints,
             &f.cameras[front],
             &ph.classes,
             ph.img.w,
@@ -786,10 +943,20 @@ pub async fn fit_photos(
     dense::apply(data, &mut body, &sparse);
     log_miss("fitted", &body.vertices, &flame);
     // Each photo's own expression (its change from the rest), per vertex.
+    // The measured actions' rest is what the front photo shows: that photo
+    // has none of them of its own, the others their change from it (against
+    // the fitted weights, the front photo's mouth was opened by its measured
+    // close: the photo's upper lip projected onto the inside of a raised lip
+    // that rolled under once closed, a thin red line under skin-colored lip).
     let own: Vec<Vec<V3>> = f
         .expressions
         .iter()
-        .map(|e| actions(&std::array::from_fn(|j| e[j] - resting[j])))
+        .map(|e| {
+            actions(&std::array::from_fn(|j| match front {
+                Some(fr) if measured(j) => e[j] - f.expressions[fr][j],
+                _ => e[j] - resting[j],
+            }))
+        })
         .collect();
     let pose = |verts: &[V3]| -> Vec<Vec<V3>> {
         own.iter()
@@ -817,6 +984,19 @@ pub async fn fit_photos(
             *t = add(*t, *d);
         }
         log_miss("refined", &body.vertices, &flame);
+    }
+    // The closed mouth sealed at its corners (the rest fit closes it where
+    // the landmarks measure it; the corners can still part).
+    if f.rest
+        .iter()
+        .zip(thinfer_models::anny::FACIAL_ACTIONS)
+        .any(|(w, n)| *w > 0.0 && n == "mouthClose")
+    {
+        let seal = thinfer_models::character::face::lips::seal_corners(data, &body.vertices);
+        dense::apply(data, &mut body, &seal);
+        for (v, d) in &seal {
+            total[*v as usize] = add(total[*v as usize], *d);
+        }
     }
     let atlas = SkinAtlas::new(data);
     let texels = skin_texels(data, &body, &atlas);

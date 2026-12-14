@@ -25,8 +25,18 @@ pub struct Entry {
     /// `CC0`, `CC-BY`, ...
     pub license: String,
     pub author: String,
+    /// The uploader's description (plain text).
+    pub description: String,
+    /// Last changed (`yyyy-mm-dd`).
+    pub changed: String,
+    /// MakeHuman versions it was made for (`1.1.x`), if said.
+    pub compatibility: Option<String>,
     /// Thumbnail URL (PNG), if any.
     pub thumb: Option<String>,
+    /// Larger preview render URL, if any.
+    pub preview: Option<String>,
+    /// The roles of the files it comes with (`mhclo`, `diffuse`, `normals`, ...).
+    pub parts: Vec<String>,
     /// File role (`mhclo`, `obj`, `mhmat`, `diffuse`, `normals`, ...) -> URL.
     #[serde(skip_serializing)]
     pub files: std::collections::BTreeMap<String, String>,
@@ -56,6 +66,12 @@ struct RawEntry {
     license: String,
     #[serde(default)]
     username: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    changed: String,
+    #[serde(default)]
+    compatibility: Option<String>,
     #[serde(default)]
     nid: serde_json::Value,
     #[serde(default)]
@@ -99,7 +115,12 @@ pub fn parse_index(json: &[u8]) -> Result<Vec<Entry>, String> {
                 category: r.category.unwrap_or_default(),
                 license: r.license,
                 author: r.username,
+                description: r.description.trim().to_string(),
+                changed: r.changed,
+                compatibility: r.compatibility.filter(|c| !c.trim().is_empty()),
                 thumb: files.get("thumb").or_else(|| files.get("render")).cloned(),
+                preview: files.get("render").or_else(|| files.get("thumb")).cloned(),
+                parts: files.keys().cloned().collect(),
                 files,
             })
         })

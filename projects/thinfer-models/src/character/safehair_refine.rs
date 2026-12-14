@@ -911,6 +911,22 @@ pub fn resample(strands: &[Vec<V3>], t: usize) -> Vec<Vec<V3>> {
         .collect()
 }
 
+/// The share of strands that may end below [`hemline`].
+const HEM_SHARE: f64 = 0.1;
+
+/// The height (mm) that all but [`HEM_SHARE`] of the strands end above.
+fn hemline(strands: &[Vec<V3>]) -> Option<f64> {
+    let mut low: Vec<f64> = strands
+        .iter()
+        .filter_map(|s| s.iter().map(|p| p[1]).min_by(f64::total_cmp))
+        .collect();
+    if low.len() < 10 {
+        return None;
+    }
+    low.sort_by(f64::total_cmp);
+    Some(low[(low.len() as f64 * HEM_SHARE) as usize])
+}
+
 /// `trim`: strands cut where they fall below `floor` (plus a random up to
 /// `TRIM_JITTER`, never closer than `BELOW_ROOT` under their root).
 pub fn trim(strands: &[Vec<V3>], floor: f64, seed: u64) -> Vec<Vec<V3>> {
@@ -953,6 +969,10 @@ pub fn grow(
     seed: u64,
 ) -> Vec<Vec<V3>> {
     const ROOT_Z_MAX: f64 = 10.0;
+    // Front strands hanging beside the face (past its half width, mm) fall
+    // as the back's do: a side lock over the shoulder ends with the rest
+    // (only the back's grew, the sides stopped at the collarbones).
+    const SIDE_X: f64 = 70.0;
     const STEP: f64 = 4.0;
     const MAX_LEN: f64 = 300.0;
     const JITTER: f64 = 30.0;
@@ -966,7 +986,7 @@ pub fn grow(
             let Some(Tail { m, adv, turn }) = Tail::of(s) else {
                 return s.clone();
             };
-            if !(s[0][2] < ROOT_Z_MAX && tip[1] > lim && m[1] < -0.3) {
+            if !((s[0][2] < ROOT_Z_MAX || tip[0].abs() > SIDE_X) && tip[1] > lim && m[1] < -0.3) {
                 return s.clone();
             }
             // The reference bends by BEND per STEP of advance.
@@ -1504,9 +1524,12 @@ pub fn refine(
     torso: &dyn Sdf,
     chin_y: f64,
     seed: u64,
-) -> Vec<Vec<V3>> {
+) -> Refined {
     if strands.is_empty() {
-        return Vec::new();
+        return Refined {
+            strands: Vec::new(),
+            iou: 0.0,
+        };
     }
     let (floor, grow_to) = length_rule(tg, chin_y);
     let mut p = match floor {
@@ -1515,6 +1538,14 @@ pub fn refine(
     };
     if let Some(g) = grow_to {
         p = grow(&p, g, head, torso, seed);
+        // Past the image the photo cannot say where the hair ends, but the
+        // groom's own ends can: most end together (a cut), and the strands
+        // its model drew far longer than the rest (sD: 1% past the hip, to
+        // the knee) are cut at that hemline.
+        // Never above where the photo shows the hair still falling.
+        if let Some(hem) = hemline(&p) {
+            p = trim(&p, hem.min(g), seed.wrapping_add(2));
+        }
     }
     // The fit sees the strands at its own resolution (as the reference);
     // the field and length factor it finds then move the strands at theirs,
@@ -1523,9 +1554,44 @@ pub fn refine(
     let before = silhouette_iou(&coarse, tg);
     let model = fit(&coarse, tg, head, torso, ITERS, seed);
     let q: Vec<Vec<V3>> = p.iter().map(|s| model.apply(s)).collect();
-    tracing::info!(target: thinfer_core::trace::DIAG, iou_before = format!("{before:.3}"), iou_after = format!("{:.3}", silhouette_iou(&q, tg)), floor = ?floor, grow_to = ?grow_to, "safe-hair refine fit");
-    match floor {
+    let iou = silhouette_iou(&q, tg);
+    tracing::info!(target: thinfer_core::trace::DIAG, iou_before = format!("{before:.3}"), iou_after = format!("{iou:.3}"), floor = ?floor, grow_to = ?grow_to, "safe-hair refine fit");
+    let strands = match floor {
         Some(f) => trim(&q, f, seed.wrapping_add(1)),
         None => q,
+    };
+    Refined { strands, iou }
+}
+
+/// [`refine`]'s strands and how well their silhouette matches the photo's
+/// hair (intersection over union).
+pub struct Refined {
+    pub strands: Vec<Vec<V3>>,
+    pub iou: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A few strands drawn far longer than the rest do not move the
+    /// hemline, and trimming there cuts them back to it.
+    #[test]
+    fn runaway_strands_are_cut_at_the_hemline() {
+        let strand = |end: f64| -> Vec<V3> {
+            (0..=10)
+                .map(|i| [0.0, end * i as f64 / 10.0, 0.0])
+                .collect()
+        };
+        let mut strands: Vec<Vec<V3>> = (0..95).map(|i| strand(-300.0 - i as f64 * 0.2)).collect();
+        strands.extend((0..5).map(|_| strand(-900.0)));
+        let hem = hemline(&strands).expect("a hemline");
+        assert!((-320.0..=-300.0).contains(&hem), "hemline {hem}");
+        let cut = trim(&strands, hem, 1);
+        let lowest = cut
+            .iter()
+            .flat_map(|s| s.iter().map(|p| p[1]))
+            .fold(f64::INFINITY, f64::min);
+        assert!(lowest > -340.0, "a strand still reaches {lowest}");
     }
 }

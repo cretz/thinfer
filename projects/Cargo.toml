@@ -11,6 +11,7 @@ members = [
     "thinfer-cli",
     "thinfer-models",
     "thinfer-conformance",
+    "thinfer-render",
 ]
 # Vendored wgpu facade crate carrying our web-subgroups patch (see
 # vendor/README.md). Excluded from the workspace; consumed via [patch] below.

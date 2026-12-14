@@ -40,3 +40,10 @@ Edits, each marked `// THINFER-PATCH(...)`: the import specifiers (`'three'`,
 paths), and `blending: NoBlending` on the path tracer's texture `CopyMaterial` (the
 default blend multiplied every copied texture by its alpha, so cutout cards such as
 hair came out with near-black edges). Upgrade together with three.js.
+
+## `thinfer-render/`: this repository's character renderer (browser build)
+
+Not third-party: the wasm + JS glue of `projects/thinfer-render`, built by
+`thinfer-render/scripts/build-web.sh` (wasm-bindgen CLI matching the lockfile's
+version). Committed because thinfer-serve embeds it (`include_bytes!`); rebuild it
+whenever the renderer changes.

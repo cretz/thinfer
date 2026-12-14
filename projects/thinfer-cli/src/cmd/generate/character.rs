@@ -38,6 +38,28 @@ pub struct GenerateCharacter {
     /// minutes a view on an 8 GB card).
     #[arg(long)]
     pub face_views: Option<u32>,
+    /// Body part with photos: a face view made beforehand (repeatable, up to
+    /// 3; e.g. `generate image` with an image-edit model and the prompts
+    /// `models` lists), used instead of generating face views.
+    #[arg(long = "face-view-image")]
+    pub view_images: Vec<PathBuf>,
+    /// Body / outfit part: only read the description with the text model
+    /// and write the reading (JSON) to --output: edit it, then build from it
+    /// with --reading (body) or --garments (outfit).
+    #[arg(long)]
+    pub describe_only: bool,
+    /// Body part: a reading (JSON, as --describe-only writes it) to build
+    /// from instead of reading the description again.
+    #[arg(long)]
+    pub reading: Option<PathBuf>,
+    /// Outfit part: garments (JSON `{"garments": [...]}`, as --describe-only
+    /// writes it) to dress in instead of reading the description again.
+    #[arg(long)]
+    pub garments: Option<PathBuf>,
+    /// The text model that reads descriptions (default: the default text
+    /// model).
+    #[arg(long)]
+    pub describe_model: Option<thinfer_client::model::TextModelId>,
     /// Body part with photos: shape the face from its landmarks only,
     /// without the face reconstruction network (MICA) that is the default.
     #[arg(long)]
@@ -100,7 +122,7 @@ pub struct GenerateCharacter {
     /// `bvh` = the motion clip `--clip-name` (default the last) as BVH.
     #[arg(long)]
     pub export: Option<CharacterExport>,
-    /// Asset part: a vault asset to add (`mh-asset` entries), `ENTRY` or
+    /// Body or asset part: a vault asset to wear (`mh-asset` entries), `ENTRY` or
     /// `ENTRY:ITEM` for one asset of a pack (ITEM: its name or path).
     /// ENTRY is a name or id from `vault list --model mh-asset`. Repeatable.
     #[arg(long = "asset")]
@@ -245,6 +267,41 @@ pub async fn run_character(args: GenerateCharacter) -> Result<(), String> {
             })
             .transpose()?,
         face_views: args.face_views,
+        describe_only: args.describe_only.then_some(true),
+        describe_model: args.describe_model,
+        reading: args
+            .reading
+            .as_deref()
+            .map(|p| -> Result<_, String> {
+                let text =
+                    std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
+                serde_json::from_str(&text)
+                    .map(Box::new)
+                    .map_err(|e| format!("{}: {e}", p.display()))
+            })
+            .transpose()?,
+        garments: args
+            .garments
+            .as_deref()
+            .map(|p| -> Result<_, String> {
+                let text =
+                    std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
+                let mut v: serde_json::Value =
+                    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?;
+                serde_json::from_value::<Vec<thinfer_client::wire::GarmentReading>>(
+                    v["garments"].take(),
+                )
+                .map_err(|e| format!("{}: garments: {e}", p.display()))
+            })
+            .transpose()?,
+        view_images: (!args.view_images.is_empty())
+            .then(|| {
+                args.view_images
+                    .iter()
+                    .map(|p| super::video::base64_file(p))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?,
         face_shape: args.no_face_shape.then_some(false),
         head_views: args.no_head_views.then_some(false),
         face_refine: args.face_refine.then_some(true),

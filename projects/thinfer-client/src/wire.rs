@@ -353,6 +353,29 @@ pub struct CharacterSpec {
     /// 2 = both three-quarter views, 3 = also an evenly lit front (default).
     #[serde(default)]
     pub face_views: Option<u32>,
+    /// Body part: the description already interpreted (a `describeOnly`
+    /// job's result, as shown and edited by the user): used as given,
+    /// instead of interpreting `prompt` again.
+    #[serde(default)]
+    pub reading: Option<Box<BodyReading>>,
+    /// Outfit part: the clothing already interpreted (likewise).
+    #[serde(default)]
+    pub garments: Option<Vec<GarmentReading>>,
+    /// Body / outfit part: only interpret the description with the text
+    /// model; the result is that reading as JSON (`BodyReading`, or
+    /// `{"garments": [GarmentReading]}`), no character is built.
+    #[serde(default)]
+    pub describe_only: Option<bool>,
+    /// The text model that interprets descriptions (default: the default
+    /// text model).
+    #[serde(default)]
+    pub describe_model: Option<crate::model::TextModelId>,
+    /// Body part with photos: face views made beforehand (base64 images,
+    /// e.g. image-edit jobs run from the catalog's `character.faceViews`
+    /// prompts and kept after review), used instead of generating them
+    /// (`faceViews` is then ignored). At most 3.
+    #[serde(default)]
+    pub view_images: Option<Vec<String>>,
     /// Body part with photos: the face's 3D shape from a face
     /// reconstruction network (MICA) instead of from the landmarks alone
     /// (default true).
@@ -1317,8 +1340,122 @@ pub struct CharacterInfo {
     /// Body: the named controls `controls` takes, each `[name, min, max]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub controls: Vec<(String, f32, f32)>,
+    /// Body: the face views a job with photos generates (unless given as
+    /// `viewImages`): the image-edit jobs that make them, one per prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_views: Option<FaceViewsInfo>,
     /// How to use it well.
     pub notes: String,
+}
+
+/// A body description as the text model reads it onto the body's controls.
+/// `None` / empty: the description does not say (photos or defaults decide).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct BodyReading {
+    /// 0 male .. 1 female.
+    #[serde(default)]
+    pub gender: Option<f32>,
+    #[serde(default)]
+    pub age_years: Option<f32>,
+    #[serde(default)]
+    pub height_cm: Option<f32>,
+    /// 0 frail .. 0.5 average .. 1 bodybuilder.
+    #[serde(default)]
+    pub muscle: Option<f32>,
+    /// 0 very thin .. 0.5 average .. 1 obese.
+    #[serde(default)]
+    pub weight: Option<f32>,
+    /// Body proportions: 0 .. 0.5 average .. 1 idealized.
+    #[serde(default)]
+    pub proportions: Option<f32>,
+    /// Bust size: 0 small .. 0.5 average .. 1 large.
+    #[serde(default)]
+    pub cupsize: Option<f32>,
+    /// 0 soft .. 1 firm.
+    #[serde(default)]
+    pub firmness: Option<f32>,
+    /// Ancestry mix (each 0..1).
+    #[serde(default)]
+    pub african: Option<f32>,
+    #[serde(default)]
+    pub asian: Option<f32>,
+    #[serde(default)]
+    pub caucasian: Option<f32>,
+    #[serde(default)]
+    pub skin_color: Option<[u8; 3]>,
+    #[serde(default)]
+    pub eye_color: Option<[u8; 3]>,
+    #[serde(default)]
+    pub hair_color: Option<[u8; 3]>,
+    /// `bald`, `buzz`, `short`, `medium`, `long`, `curly`, `ponytail`, `bun`.
+    #[serde(default)]
+    pub hair_style: Option<String>,
+    /// 0 straight .. 1 tight coils.
+    #[serde(default)]
+    pub hair_curl: Option<f32>,
+    /// A beard or moustache (`Some(false)`: clean-shaven).
+    #[serde(default)]
+    pub facial_hair: Option<bool>,
+    /// Local body-shape changes (the body model's targets, `-1..1`).
+    #[serde(default)]
+    pub body_shape: Vec<ShapeChange>,
+}
+
+/// One local body-shape change: a target name and how far (`-1..1`;
+/// negative = the opposite direction).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ShapeChange {
+    pub name: String,
+    pub amount: f32,
+}
+
+/// One garment as the text model reads it: its kind, the cut parameters
+/// that kind uses (the rest are ignored), its thickness and fabric.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct GarmentReading {
+    pub name: String,
+    /// `top`, `bottom`, `skirt`, `bodysuit`, `socks` or `shoes`.
+    pub kind: String,
+    /// Top: 0 sleeveless .. 0.3 short .. 0.55 elbow .. 1 wrist.
+    pub sleeve: f32,
+    /// Top: 0 cropped .. 0.5 waist .. 1 hips .. 1.4 upper thigh. Skirt:
+    /// 0.25 mini .. 0.5 knee .. 0.75 midi .. 1 ankle.
+    pub length: f32,
+    /// Top: 0 crew .. 1 deep scoop.
+    pub neck: f32,
+    /// Bottom: 0.12 briefs .. 0.35 shorts .. 0.6 knee .. 1 ankle.
+    pub leg: f32,
+    /// Bottom: 0 skin-tight .. 0.6 jeans .. 1 straight .. 1.5 baggy.
+    pub ease: f32,
+    /// Skirt: 0 straight .. 1 full.
+    pub flare: f32,
+    /// Socks / shoes: 0 ankle .. 1 knee.
+    pub height: f32,
+    /// 0 thin (a tee) .. 1 heavy (a winter coat).
+    pub thickness: f32,
+    pub color: [u8; 3],
+    /// Stripe / plaid second color.
+    pub accent: [u8; 3],
+    /// `plain`, `denim`, `knit`, `leather`, `satin`, `stripes`, `plaid`.
+    pub pattern: String,
+}
+
+/// How a body job's face views are made: image jobs on `model`, `size`
+/// square, the first photo as Picture 1, one per prompt in order (the first
+/// `faceViews` of them).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct FaceViewsInfo {
+    pub model: String,
+    pub size: u32,
+    pub prompts: Vec<String>,
 }
 
 /// What an audio model takes and makes besides its media inputs.

@@ -11,12 +11,71 @@ use thinfer_core::manifest::FileRef;
 use thinfer_models::character::stock::MANIFEST;
 
 use super::asset::{Files, Kind};
-use super::prompt::age_from_years;
+use super::describe::age_from_years;
 
-/// Every stock file (a body may pick any of them).
+/// Every stock file (a body may pick any of them), the body relief maps
+/// included.
 pub fn files() -> Vec<FileRef> {
-    MANIFEST.iter().map(|(_, f)| *f).collect()
+    MANIFEST
+        .iter()
+        .map(|(_, f)| *f)
+        .chain(RELIEF.iter().map(|r| r.file))
+        .collect()
 }
+
+/// A body relief map: the anatomy a statistical body smooths away
+/// (collarbones, neck tendons, sternum, ribs, abdomen, knees) as a tangent
+/// space normal map in MakeHuman's UV layout, for skins that bring none.
+/// Attribution is its license's condition: it goes with every character
+/// that uses it ([`Relief::credit`]).
+pub struct Relief {
+    pub file: FileRef,
+    pub credit: &'static str,
+}
+
+/// Female, then male.
+pub const RELIEF: [Relief; 2] = [
+    Relief {
+        file: FileRef::url(
+            "MakeHuman community: Generic Female Skin A (CC-BY)",
+            "generic_female_a_normal.png",
+            "https://files.makehumancommunity.org/sites/default/files/skins/8124/1856242433/BaseCharacter_FemaleBase_Gerericfemalebase_A_NormalMap_Utility%20-%20Raw.png",
+            "299ae48337e30783fe090a4ebd38b31b086358baf589c6fcf0b43f9a301059a9",
+        ),
+        credit: "Body relief: \"Generic Female Skin A\" by WojackOWL (MakeHuman community assets, CC-BY)",
+    },
+    Relief {
+        file: FileRef::url(
+            "MakeHuman community: Male Generic Skin A (CC-BY)",
+            "generic_male_a_normal.png",
+            "https://files.makehumancommunity.org/sites/default/files/skins/8124/656018867/BaseCharacter_Male_GenericMaleA_NormalMap_Utility%20-%20Raw.png",
+            "4990e174b4f04b50f6d653a8353d5733129d37fe17758258a4968593e8c2eb48",
+        ),
+        credit: "Body relief: \"Male Generic Skin A\" by WojackOWL (MakeHuman community assets, CC-BY)",
+    },
+];
+
+/// The relief map for a body (by its gender phenotype), and its credit.
+pub fn relief(
+    phenotypes: &BTreeMap<String, f64>,
+) -> Result<(image::RgbImage, &'static str), String> {
+    let female = phenotypes.get("gender").copied().unwrap_or(0.5) >= 0.5;
+    let r = &RELIEF[if female { 0 } else { 1 }];
+    let p = crate::download::resolve_file(&r.file)?;
+    let bytes = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let img = image::load_from_memory(&bytes)
+        .map_err(|e| format!("{}: {e}", p.display()))?
+        .resize_exact(
+            RELIEF_SIZE,
+            RELIEF_SIZE,
+            image::imageops::FilterType::Triangle,
+        )
+        .to_rgb8();
+    Ok((img, r.credit))
+}
+
+/// The relief map's working size (the body sheet's).
+const RELIEF_SIZE: u32 = thinfer_models::character::atlas::BODY_SIZE;
 
 /// The files of the stock assets `items` (their folders).
 pub fn files_of<'a>(items: impl IntoIterator<Item = &'a String>) -> Vec<FileRef> {
@@ -31,6 +90,7 @@ pub fn files_of<'a>(items: impl IntoIterator<Item = &'a String>) -> Vec<FileRef>
                 .any(|d| p.rsplit_once('/').is_some_and(|(pd, _)| pd == *d))
         })
         .map(|(_, f)| *f)
+        .chain(RELIEF.iter().map(|r| r.file))
         .collect()
 }
 
