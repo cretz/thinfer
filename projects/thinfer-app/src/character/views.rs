@@ -32,6 +32,32 @@ plain light grey background, sharp focus, head and shoulders portrait showing th
 /// Views after a portrait: it is already the evenly lit front.
 pub const AFTER_PORTRAIT: u32 = 2;
 
+/// A views-only job's result: each view as `[u32 LE byte length][PNG]`, in
+/// view order.
+pub fn pack(views: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(views.iter().map(|v| v.len() + 4).sum());
+    for v in views {
+        out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        out.extend_from_slice(v);
+    }
+    out
+}
+
+/// The views in a [`pack`]ed result.
+pub fn unpack(mut bytes: &[u8]) -> Result<Vec<&[u8]>, String> {
+    let mut views = Vec::new();
+    while !bytes.is_empty() {
+        let (len, rest) = bytes
+            .split_first_chunk::<4>()
+            .ok_or("face views: truncated length")?;
+        let len = u32::from_le_bytes(*len) as usize;
+        let view = rest.get(..len).ok_or("face views: truncated view")?;
+        views.push(view);
+        bytes = &rest[len..];
+    }
+    Ok(views)
+}
+
 /// Every view's prompt, in order (the catalog publishes them).
 pub fn prompts() -> Vec<String> {
     (0..MAX).map(prompt).collect()

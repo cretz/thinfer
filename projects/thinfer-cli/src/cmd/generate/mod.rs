@@ -51,7 +51,7 @@ pub enum GenerateCmd {
     #[command(name = "face-swap")]
     FaceSwap(GenerateFaceSwap),
     /// Generate a 3D character part (body, outfit or motion) as a GLB.
-    Character(GenerateCharacter),
+    Character(Box<GenerateCharacter>),
     /// Generate a song from a description and lyrics, as a stereo WAV.
     Music(GenerateMusic),
 }
@@ -63,7 +63,7 @@ pub async fn run(cmd: GenerateCmd) -> ExitCode {
         GenerateCmd::Text(args) => text::run_text(args).await,
         GenerateCmd::Audio(args) => audio::run_audio(args).await,
         GenerateCmd::FaceSwap(args) => faceswap::run_faceswap(args).await,
-        GenerateCmd::Character(args) => character::run_character(args).await,
+        GenerateCmd::Character(args) => character::run_character(*args).await,
         GenerateCmd::Music(args) => music::run_music(args).await,
     };
     match result {

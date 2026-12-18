@@ -1,11 +1,12 @@
 //! In-memory job registry + the per-job event log. A job here is CIPHERTEXT
 //! until a worker runs it: the client's sealed spec (see `thinfer_app::jobkey`)
-//! is all the server holds while it queues. When a worker is ready it asks for
-//! the key (`keyRequired` event), the client answers (`POST /jobs/{id}/key`),
-//! and only then is anything decrypted, right before it feeds the model. The
-//! artifact is sealed under the same key in RAM before it touches disk. After
-//! the job, the key is dropped (zeroed); only its SHA-256 remains, so the
-//! client can prove ownership when fetching the sealed result.
+//! is what the server holds while it queues. The key comes with the submit and
+//! stays in RAM only (zeroed on drop), so a job runs without its client being
+//! there (a phone page asleep, a closed laptop); nothing is decrypted until a
+//! worker runs it, right before it feeds the model. The artifact is sealed
+//! under the same key in RAM before it touches disk. When the job ends the key
+//! is dropped (zeroed); its SHA-256 remains, so the client can prove ownership
+//! when fetching the sealed result.
 //!
 //! Everything here is RAM and is lost on restart. Finished jobs and their
 //! artifact dirs are reaped after `retention_secs` (see [`JobStore::reap`]).
@@ -55,16 +56,6 @@ struct Inner {
     finished: Option<Instant>,
 }
 
-/// Where a job is in the key handshake.
-struct KeySlot {
-    /// True only between `keyRequired` and the key's arrival.
-    awaiting: bool,
-    key: Option<JobKey>,
-    /// SHA-256 of the delivered key: the fetch capability for the result.
-    /// Kept after the key itself is dropped; reveals nothing about it.
-    key_hash: Option<[u8; 32]>,
-}
-
 /// One job. Its spec is sealed; see the module docs.
 pub struct JobHandle {
     pub id: String,
@@ -73,18 +64,18 @@ pub struct JobHandle {
     pub dir: PathBuf,
     /// The sealed `JobSpec`. Taken (once) by the worker that runs the job.
     sealed: Mutex<Option<Vec<u8>>>,
-    keys: Mutex<KeySlot>,
-    key_arrived: Notify,
+    /// The job key, from the submit until the job ends (then zeroed).
+    key: Mutex<Option<JobKey>>,
     inner: Mutex<Inner>,
     tx: broadcast::Sender<SeqEvent>,
     cancel: AtomicBool,
     /// Queue priority (higher first); changeable while queued.
     priority: AtomicI32,
     created: Instant,
-    /// SHA-256 of the job key, declared at submit: when set, managing the job
-    /// (cancel / reprioritize / delete) requires it, and the delivered key
-    /// must match it.
-    owner: Option<[u8; 32]>,
+    /// SHA-256 of the job key: managing the job (cancel / reprioritize /
+    /// delete) and fetching its result require it. Kept after the key itself
+    /// is dropped; reveals nothing about it.
+    owner: [u8; 32],
     /// Run next; pause a running job this way when no worker is free.
     preempt: Option<PauseMode>,
     /// A pause asked for and not yet acted on.
@@ -102,7 +93,7 @@ impl JobHandle {
         dir: PathBuf,
         sealed: Vec<u8>,
         priority: i32,
-        owner: Option<[u8; 32]>,
+        key: JobKey,
         preempt: Option<PauseMode>,
     ) -> Self {
         let (tx, _) = broadcast::channel(1024);
@@ -111,17 +102,12 @@ impl JobHandle {
             dir,
             priority: AtomicI32::new(priority),
             created: Instant::now(),
-            owner,
+            owner: key.proof(),
             preempt,
             pause: Mutex::new(None),
             pausable: AtomicBool::new(false),
             sealed: Mutex::new(Some(sealed)),
-            keys: Mutex::new(KeySlot {
-                awaiting: false,
-                key: None,
-                key_hash: None,
-            }),
-            key_arrived: Notify::new(),
+            key: Mutex::new(Some(key)),
             inner: Mutex::new(Inner {
                 kind: JobStateKind::Queued,
                 last_progress: None,
@@ -144,7 +130,7 @@ impl JobHandle {
         let seq = inner.seq;
         match &event {
             JobEvent::Queued { .. } => inner.kind = JobStateKind::Queued,
-            JobEvent::KeyRequired | JobEvent::Log { .. } | JobEvent::Text { .. } => {}
+            JobEvent::Log { .. } | JobEvent::Text { .. } => {}
             JobEvent::Started => inner.kind = JobStateKind::Running,
             JobEvent::Progress { stage } => inner.last_progress = Some(stage.clone()),
             JobEvent::Done { result } => {
@@ -161,6 +147,8 @@ impl JobHandle {
         }
         if event.is_terminal() {
             inner.finished = Some(Instant::now());
+            // Done with: zeroed on drop.
+            self.key.lock().unwrap().take();
         }
         let se = SeqEvent { seq, event };
         inner.log.push(se.clone());
@@ -255,10 +243,10 @@ impl JobHandle {
         self.priority() as i64 + waited.min(i32::MAX as u64) as i64
     }
 
-    /// Whether `proof` may manage this job: anyone for a job that declared no
-    /// owner, else only the declared key hash.
+    /// Whether `proof` (SHA-256 of the job key) may manage this job and
+    /// fetch its result. Constant-time compare.
     pub fn manageable_by(&self, proof: &[u8]) -> bool {
-        self.owner.is_none_or(|h| ct_eq(&h, proof))
+        ct_eq(&self.owner, proof)
     }
 
     pub fn state_kind(&self) -> JobStateKind {
@@ -267,8 +255,6 @@ impl JobHandle {
 
     pub fn request_cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
-        // A worker blocked waiting for the key should give up now.
-        self.key_arrived.notify_one();
     }
 
     pub fn is_cancel_requested(&self) -> bool {
@@ -286,50 +272,10 @@ impl JobHandle {
         self.sealed.lock().unwrap().take()
     }
 
-    /// Ask the client for the key and wait up to `wait` for it. `None` on
-    /// timeout or cancel. The key is accepted only during this window.
-    pub async fn request_key(&self, wait: Duration) -> Option<JobKey> {
-        self.keys.lock().unwrap().awaiting = true;
-        self.push(JobEvent::KeyRequired);
-        let deadline = tokio::time::Instant::now() + wait;
-        loop {
-            if let Some(key) = self.keys.lock().unwrap().key.take() {
-                return Some(key);
-            }
-            if self.is_cancel_requested()
-                || tokio::time::timeout_at(deadline, self.key_arrived.notified())
-                    .await
-                    .is_err()
-            {
-                self.keys.lock().unwrap().awaiting = false;
-                return None;
-            }
-        }
-    }
-
-    /// Accept the client's key, but only while the worker is waiting for it
-    /// and (when the job declared one) only the key matching its owner proof.
-    pub fn deliver_key(&self, key: JobKey) -> Result<(), &'static str> {
-        if !self.manageable_by(&key.proof()) {
-            return Err("key does not match the job's declared key proof");
-        }
-        let mut slot = self.keys.lock().unwrap();
-        if !slot.awaiting {
-            return Err("job is not waiting for its key");
-        }
-        slot.awaiting = false;
-        slot.key_hash = Some(key.proof());
-        slot.key = Some(key);
-        drop(slot);
-        self.key_arrived.notify_one();
-        Ok(())
-    }
-
-    /// Whether `proof` (base64 SHA-256 of the job key) matches the delivered
-    /// key. Constant-time compare.
-    pub fn owns(&self, proof: &[u8]) -> bool {
-        let slot = self.keys.lock().unwrap();
-        slot.key_hash.is_some_and(|h| ct_eq(&h, proof))
+    /// A copy of the job key for a run (the job keeps its own for a resume
+    /// after a pause); `None` once the job has ended.
+    pub fn key(&self) -> Option<JobKey> {
+        self.key.lock().unwrap().clone()
     }
 
     fn finished_before(&self, cutoff: Instant) -> bool {
@@ -393,7 +339,7 @@ impl JobStore {
         artifact_dir: &std::path::Path,
         sealed: Vec<u8>,
         priority: i32,
-        owner: Option<[u8; 32]>,
+        key: JobKey,
         preempt: Option<PauseMode>,
     ) -> Arc<JobHandle> {
         let id = random_id();
@@ -402,7 +348,7 @@ impl JobStore {
             artifact_dir.join(&id),
             sealed,
             priority,
-            owner,
+            key,
             preempt,
         ))
     }
@@ -678,14 +624,8 @@ pub fn spawn_reaper(store: Arc<JobStore>, retention: Duration) {
 mod tests {
     use super::*;
 
-    fn submit(store: &JobStore, priority: i32, owner: Option<[u8; 32]>) -> Arc<JobHandle> {
-        let h = store.create(
-            std::path::Path::new("unused"),
-            vec![1],
-            priority,
-            owner,
-            None,
-        );
+    fn submit(store: &JobStore, priority: i32, key: JobKey) -> Arc<JobHandle> {
+        let h = store.create(std::path::Path::new("unused"), vec![1], priority, key, None);
         store.enqueue(&h);
         h
     }
@@ -709,8 +649,8 @@ mod tests {
     #[test]
     fn a_queued_job_is_held_and_resumed() {
         let store = JobStore::new(Duration::from_secs(3600), 1);
-        let a = submit(&store, 0, None);
-        let b = submit(&store, 0, None);
+        let a = submit(&store, 0, JobKey::generate());
+        let b = submit(&store, 0, JobKey::generate());
         store.pause(&a.id, hold(PauseMode::StepEnd)).unwrap();
         assert_eq!(a.state_kind(), JobStateKind::Paused);
         assert_eq!(store.position(&a.id), None);
@@ -734,7 +674,7 @@ mod tests {
     #[test]
     fn a_running_job_pauses_only_when_its_model_can() {
         let store = JobStore::new(Duration::from_secs(3600), 1);
-        submit(&store, 0, None);
+        submit(&store, 0, JobKey::generate());
         let a = store.take_next().unwrap();
         // Taken, still waiting for its key: the worker gives it back.
         store.pause(&a.id, hold(PauseMode::Now)).unwrap();
@@ -754,7 +694,7 @@ mod tests {
         assert_eq!(store.position(&a.id), None);
         // Requeued without hold: back in line.
         let store = JobStore::new(Duration::from_secs(3600), 1);
-        submit(&store, 0, None);
+        submit(&store, 0, JobKey::generate());
         let b = run_pausable(&store);
         store.requeue(
             &b,
@@ -772,9 +712,9 @@ mod tests {
     #[test]
     fn a_preempting_job_pauses_a_running_one_and_runs_next() {
         let store = JobStore::new(Duration::from_secs(3600), 1);
-        submit(&store, 0, Some(JobKey::generate().proof()));
+        submit(&store, 0, JobKey::generate());
         let running = run_pausable(&store);
-        let high = submit(&store, 9, None);
+        let high = submit(&store, 9, JobKey::generate());
         assert_eq!(running.pause_mode(), None, "priority alone never pauses");
         // Another client's job (its own key) pauses it and runs next, ahead
         // of a higher-priority one.
@@ -782,7 +722,7 @@ mod tests {
             std::path::Path::new("unused"),
             vec![1],
             0,
-            Some(JobKey::generate().proof()),
+            JobKey::generate(),
             Some(PauseMode::Now),
         );
         store.enqueue(&pre);
@@ -792,7 +732,7 @@ mod tests {
             std::path::Path::new("unused"),
             vec![1],
             0,
-            None,
+            JobKey::generate(),
             Some(PauseMode::StepEnd),
         );
         store.enqueue(&pre2);
@@ -816,13 +756,13 @@ mod tests {
     #[test]
     fn a_free_worker_means_no_preemption() {
         let store = JobStore::new(Duration::from_secs(3600), 2);
-        submit(&store, 0, None);
+        submit(&store, 0, JobKey::generate());
         let running = run_pausable(&store);
         let pre = store.create(
             std::path::Path::new("unused"),
             vec![1],
             0,
-            None,
+            JobKey::generate(),
             Some(PauseMode::StepEnd),
         );
         store.enqueue(&pre);
@@ -833,7 +773,7 @@ mod tests {
     fn a_held_job_cancels_and_deletes() {
         let tmp = std::env::temp_dir().join(format!("thinfer-held-{}", random_id()));
         let store = JobStore::new(Duration::from_secs(3600), 1);
-        let a = store.create(&tmp, vec![1], 0, None, None);
+        let a = store.create(&tmp, vec![1], 0, JobKey::generate(), None);
         store.enqueue(&a);
         store.pause(&a.id, hold(PauseMode::StepEnd)).unwrap();
         std::fs::create_dir_all(&a.dir).unwrap();
@@ -841,13 +781,13 @@ mod tests {
         store.cancel(&a);
         assert_eq!(a.state_kind(), JobStateKind::Cancelled);
         assert!(!a.checkpoint_path().exists());
-        let b = store.create(&tmp, vec![1], 0, None, None);
+        let b = store.create(&tmp, vec![1], 0, JobKey::generate(), None);
         store.enqueue(&b);
         store.pause(&b.id, hold(PauseMode::StepEnd)).unwrap();
         store.delete(&b.id);
         assert!(store.get(&b.id).is_none());
         // A job cancelled while it paused ends instead of requeueing.
-        let c = submit(&store, 0, None);
+        let c = submit(&store, 0, JobKey::generate());
         let c2 = run_pausable(&store);
         assert_eq!(c.id, c2.id);
         c.request_cancel();
@@ -859,9 +799,9 @@ mod tests {
     #[test]
     fn higher_priority_first_ties_in_arrival_order() {
         let store = JobStore::new(Duration::from_secs(3600), 1);
-        let a = submit(&store, 0, None);
-        let b = submit(&store, 5, None);
-        let c = submit(&store, 0, None);
+        let a = submit(&store, 0, JobKey::generate());
+        let b = submit(&store, 5, JobKey::generate());
+        let c = submit(&store, 0, JobKey::generate());
         assert_eq!(store.position(&b.id), Some(0));
         assert_eq!(store.position(&a.id), Some(1));
         let order: Vec<String> = (0..3)
@@ -874,8 +814,8 @@ mod tests {
     #[test]
     fn reprioritize_and_delete_queued() {
         let store = JobStore::new(Duration::from_secs(3600), 1);
-        let a = submit(&store, 0, None);
-        let b = submit(&store, 0, None);
+        let a = submit(&store, 0, JobKey::generate());
+        let b = submit(&store, 0, JobKey::generate());
         assert!(store.set_priority(&b.id, 1));
         assert_eq!(store.position(&b.id), Some(0));
         store.delete(&b.id);
@@ -892,26 +832,29 @@ mod tests {
     #[test]
     fn aging_lifts_waiting_jobs() {
         let store = JobStore::new(Duration::from_secs(1), 1);
-        let old = submit(&store, -2, None);
+        let old = submit(&store, -2, JobKey::generate());
         std::thread::sleep(Duration::from_millis(3100));
-        let new = submit(&store, 0, None);
+        let new = submit(&store, 0, JobKey::generate());
         // -2 + 3 levels waited > 0.
         assert_eq!(store.take_next().unwrap().id, old.id);
         assert_eq!(store.take_next().unwrap().id, new.id);
     }
 
     #[test]
-    fn owner_proof_gates_management_and_key() {
+    fn owner_proof_gates_management_and_the_key_ends_with_the_job() {
         let store = JobStore::default();
         let key = JobKey::generate();
-        let h = submit(&store, 0, Some(key.proof()));
+        let proof = key.proof();
+        let h = submit(&store, 0, key);
         assert!(!h.manageable_by(&[]));
         assert!(!h.manageable_by(&[0; 32]));
-        assert!(h.manageable_by(&key.proof()));
-        // A different key is refused even while the worker waits.
-        h.keys.lock().unwrap().awaiting = true;
-        assert!(h.deliver_key(JobKey::generate()).is_err());
-        assert!(h.deliver_key(key).is_ok());
-        assert!(submit(&store, 0, None).manageable_by(&[]));
+        assert!(h.manageable_by(&proof));
+        // Held for each run (a resume after a pause runs again)...
+        assert_eq!(h.key().unwrap().proof(), proof);
+        assert_eq!(h.key().unwrap().proof(), proof);
+        // ...and dropped when the job ends; ownership stays provable.
+        h.push(JobEvent::Cancelled);
+        assert!(h.key().is_none());
+        assert!(h.manageable_by(&proof));
     }
 }

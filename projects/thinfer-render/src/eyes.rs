@@ -62,68 +62,89 @@ fn components(m: &Mesh) -> Vec<Vec<usize>> {
 
 /// Fit every eyeball in `m`.
 pub fn fit(m: &Mesh) -> Vec<Eyeball> {
-    let mut out = Vec::new();
+    components(m).iter().filter_map(|g| fit_one(m, g)).collect()
+}
+
+/// Turn every eyeball in `m` about its center to look at `target` (the
+/// pupil's axis through it): a gaze, as a portrait's subject looks into
+/// the lens.
+pub fn aim(m: &mut Mesh, target: Vec3) {
     for g in components(m) {
-        let inv = 1.0 / g.len() as f32;
-        let center = g.iter().map(|&i| m.positions[i]).sum::<Vec3>() * inv;
-        let radius = g
-            .iter()
-            .map(|&i| (m.positions[i] - center).length())
-            .sum::<f32>()
-            * inv;
-        let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+        let Some(e) = fit_one(m, &g) else { continue };
+        let to = (target - e.center).normalize_or(e.axis);
+        let q = glam::Quat::from_rotation_arc(e.axis, to);
         for &i in &g {
-            lo = lo.min(m.uvs[i]);
-            hi = hi.max(m.uvs[i]);
-        }
-        let center_uv = 0.5 * (lo + hi);
-        let half_uv = (0.5 * (hi - lo)).max(Vec2::splat(1e-6));
-        // The pupil: the vertex whose UV sits at the square's center.
-        let front = g
-            .iter()
-            .copied()
-            .min_by(|&a, &b| {
-                let da = (m.uvs[a] - center_uv).length_squared();
-                let db = (m.uvs[b] - center_uv).length_squared();
-                da.total_cmp(&db)
-            })
-            .unwrap_or(g[0]);
-        let axis = (m.positions[front] - center).normalize_or(Vec3::Z);
-        // Texture radius per radian (median over the vertices off the pole).
-        let mut ks = Vec::new();
-        let (mut e1, mut e2, mut cnt) = (Vec3::ZERO, Vec3::ZERO, 0.0f32);
-        for &i in &g {
-            let d = (m.positions[i] - center).normalize_or_zero();
-            let th = d.dot(axis).clamp(-1.0, 1.0).acos();
-            let q = (m.uvs[i] - center_uv) / half_uv;
-            let r = q.length();
-            if th > 0.1 && r < 0.98 {
-                ks.push(r / th);
+            m.positions[i] = e.center + q * (m.positions[i] - e.center);
+            if let Some(n) = m.normals.get_mut(i) {
+                *n = q * *n;
             }
-            let perp = d - axis * d.dot(axis);
-            if r > 0.05 && r < 0.98 && perp.length() > 0.2 {
-                let p = perp.normalize();
-                e1 += p * (q.x / r);
-                e2 += p * (q.y / r);
-                cnt += 1.0;
+            if let Some(t) = m.tangents.get_mut(i) {
+                *t = (q * t.truncate()).extend(t.w);
             }
         }
-        if ks.is_empty() || cnt == 0.0 {
-            continue;
-        }
-        ks.sort_by(f32::total_cmp);
-        out.push(Eyeball {
-            center,
-            radius,
-            axis,
-            e1: e1 * (2.0 / cnt),
-            e2: e2 * (2.0 / cnt),
-            k: ks[ks.len() / 2],
-            center_uv,
-            half_uv,
-        });
     }
-    out
+}
+
+/// The eyeball of one connected component's vertices `g`.
+fn fit_one(m: &Mesh, g: &[usize]) -> Option<Eyeball> {
+    let inv = 1.0 / g.len() as f32;
+    let center = g.iter().map(|&i| m.positions[i]).sum::<Vec3>() * inv;
+    let radius = g
+        .iter()
+        .map(|&i| (m.positions[i] - center).length())
+        .sum::<f32>()
+        * inv;
+    let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+    for &i in g {
+        lo = lo.min(m.uvs[i]);
+        hi = hi.max(m.uvs[i]);
+    }
+    let center_uv = 0.5 * (lo + hi);
+    let half_uv = (0.5 * (hi - lo)).max(Vec2::splat(1e-6));
+    // The pupil: the vertex whose UV sits at the square's center.
+    let front = g
+        .iter()
+        .copied()
+        .min_by(|&a, &b| {
+            let da = (m.uvs[a] - center_uv).length_squared();
+            let db = (m.uvs[b] - center_uv).length_squared();
+            da.total_cmp(&db)
+        })
+        .unwrap_or(g[0]);
+    let axis = (m.positions[front] - center).normalize_or(Vec3::Z);
+    // Texture radius per radian (median over the vertices off the pole).
+    let mut ks = Vec::new();
+    let (mut e1, mut e2, mut cnt) = (Vec3::ZERO, Vec3::ZERO, 0.0f32);
+    for &i in g {
+        let d = (m.positions[i] - center).normalize_or_zero();
+        let th = d.dot(axis).clamp(-1.0, 1.0).acos();
+        let q = (m.uvs[i] - center_uv) / half_uv;
+        let r = q.length();
+        if th > 0.1 && r < 0.98 {
+            ks.push(r / th);
+        }
+        let perp = d - axis * d.dot(axis);
+        if r > 0.05 && r < 0.98 && perp.length() > 0.2 {
+            let p = perp.normalize();
+            e1 += p * (q.x / r);
+            e2 += p * (q.y / r);
+            cnt += 1.0;
+        }
+    }
+    if ks.is_empty() || cnt == 0.0 {
+        return None;
+    }
+    ks.sort_by(f32::total_cmp);
+    Some(Eyeball {
+        center,
+        radius,
+        axis,
+        e1: e1 * (2.0 / cnt),
+        e2: e2 * (2.0 / cnt),
+        k: ks[ks.len() / 2],
+        center_uv,
+        half_uv,
+    })
 }
 
 /// The anatomical iris radius in texture-radius units (`r` of [`Eyeball`]):

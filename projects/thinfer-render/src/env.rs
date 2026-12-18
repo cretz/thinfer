@@ -36,6 +36,25 @@ fn dir(azimuth_deg: f32, elevation_deg: f32) -> Vec3 {
 }
 
 impl Studio {
+    /// The same rig turned `yaw` (rad) about the vertical axis, as a
+    /// camera orbiting by it turns: a viewer's lights stay where the
+    /// photographer's are, on the side being looked at (fixed, the back of a
+    /// portrait-lit body saw only the dark room).
+    pub fn turned(&self, yaw: f32) -> Studio {
+        let q = glam::Quat::from_rotation_y(yaw);
+        Studio {
+            boxes: self
+                .boxes
+                .iter()
+                .map(|b| Softbox {
+                    dir: q * b.dir,
+                    ..*b
+                })
+                .collect(),
+            ..self.clone()
+        }
+    }
+
     /// Portrait (beauty) studio, matched to a beauty portrait (sD): a key
     /// small enough to make a catchlight (about the photo's: 11 o'clock,
     /// halfway out the iris, so ~25 deg to the camera's left and 35 up, ~18

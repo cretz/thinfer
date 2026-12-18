@@ -17,8 +17,8 @@ use axum::routing::{get, post};
 use base64::Engine;
 use thinfer_app::jobkey::JobKey;
 use thinfer_app::wire::{
-    Capabilities, CreateResponse, CreateSession, JobKeyDelivery, JobList, JobPatch, JobPause,
-    JobResume, JobStateKind, JobStatus, ModelInfo, ModelList, SealedJob, SessionInfo, SessionPatch,
+    Capabilities, CreateResponse, CreateSession, JobList, JobPatch, JobPause, JobResume,
+    JobStateKind, JobStatus, ModelInfo, ModelList, SealedJob, SessionInfo, SessionPatch,
     UploadResponse,
 };
 use tokio::sync::broadcast::error::RecvError;
@@ -122,7 +122,6 @@ pub fn router(state: AppState) -> Router {
             post(upload_video).layer(DefaultBodyLimit::max(max_upload)),
         )
         .route("/jobs", post(create_job).get(list_jobs))
-        .route("/jobs/{id}/key", post(deliver_key))
         .route(
             "/jobs/{id}",
             get(get_status).patch(patch_job).delete(delete_job),
@@ -212,20 +211,13 @@ async fn create_job(
                 format!("sealed is not base64: {e}"),
             )
         })?;
-    let owner = match &job.key_proof {
-        Some(p) => Some(decode_proof(p).ok_or_else(|| {
-            ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "keyProof must be base64 of a 32-byte SHA-256",
-            )
-        })?),
-        None => None,
-    };
+    let key = JobKey::from_b64(&job.key)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("key: {e}")))?;
     let handle = state.store.create(
         &state.config.artifact_dir,
         sealed,
         job.priority,
-        owner,
+        key,
         job.preempt,
     );
     state
@@ -520,30 +512,6 @@ async fn import_session(
     Ok((StatusCode::CREATED, Json(state.sessions.import(&body)?)))
 }
 
-/// Deliver the job key, only while a worker is waiting for it (the
-/// `keyRequired` event). The job decrypts and runs right after.
-#[utoipa::path(
-    post, path = "/jobs/{id}/key",
-    params(("id" = String, Path, description = "Job id")),
-    request_body = JobKeyDelivery,
-    responses(
-        (status = 204, description = "Key accepted"),
-        (status = 404, description = "Unknown job"),
-        (status = 409, description = "Job is not waiting for its key"),
-    )
-)]
-async fn deliver_key(
-    State(state): State<AppState>,
-    AxPath(id): AxPath<String>,
-    Json(body): Json<JobKeyDelivery>,
-) -> Result<StatusCode, ApiError> {
-    let job = state.store.get(&id).ok_or_else(ApiError::not_found)?;
-    let key = JobKey::from_b64(&body.key).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
-    job.deliver_key(key)
-        .map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 /// Stream a client-sealed video (`[nonce][AES-GCM ciphertext]` under the job
 /// key) into the upload store, returning an id the sealed spec references via
 /// `input_video_upload`. Stored as ciphertext; the server has no key for it
@@ -664,7 +632,7 @@ async fn get_result(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let job = state.store.get(&id).ok_or_else(ApiError::not_found)?;
-    if !job.owns(&header_proof(&headers)) {
+    if !job.manageable_by(&header_proof(&headers)) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "missing or wrong job key proof",
@@ -717,8 +685,9 @@ async fn cancel(
 /// or as soon as it can (`now`, abandoning the step in flight), keeps its
 /// state sealed under its key, and gives up its worker: back in the queue,
 /// or held until `POST /jobs/{id}/resume` with `hold`. A queued one is held
-/// (`hold`) or just reprioritized. Resuming asks for the key again (a
-/// `keyRequired` event); the result matches an uninterrupted run.
+/// (`hold`) or just reprioritized. The job keeps its key until it ends, so a
+/// resume needs nothing from the client; the result matches an
+/// uninterrupted run.
 #[utoipa::path(
     post, path = "/jobs/{id}/pause",
     params(("id" = String, Path, description = "Job id")),
@@ -781,9 +750,9 @@ async fn openapi() -> Json<utoipa::openapi::OpenApi> {
         title = "thinfer",
         description = "Async job API for image, video, face-swap and text (LLM) generation.
 
-Every job is end-to-end sealed. The client generates a 32-byte AES-256-GCM key per job and submits `SealedJob.sealed` = base64(`[12-byte nonce][ciphertext + 16-byte tag]`) of the `JobSpec` JSON (tagged by `kind`). It then follows `GET /jobs/{id}/events` (SSE; events are `JobEvent` JSON tagged by `type`: queued, keyRequired, started, progress, log, text, paused, done, error, cancelled). On `keyRequired` it posts the key to `/jobs/{id}/key`. `text` events carry reply pieces sealed under the same key. After `done`, `GET /jobs/{id}/result` with header `x-job-key-sha256: base64(SHA-256(key))` returns the artifact sealed under the key, then deletes it. Declaring `keyProof` at submit makes cancel / pause / resume / PATCH / DELETE require that header.
+Every job is end-to-end sealed. The client generates a 32-byte AES-256-GCM key per job and submits `SealedJob.sealed` = base64(`[12-byte nonce][ciphertext + 16-byte tag]`) of the `JobSpec` JSON (tagged by `kind`) with `SealedJob.key` = base64(key). The server holds the key in RAM only, decrypts only when a worker runs the job, and zeroes the key when the job ends, so the job runs without the client present. The client follows `GET /jobs/{id}/events` (SSE; events are `JobEvent` JSON tagged by `type`: queued, started, progress, log, text, paused, done, error, cancelled). `text` events carry reply pieces sealed under the same key. After `done`, `GET /jobs/{id}/result` with header `x-job-key-sha256: base64(SHA-256(key))` returns the artifact sealed under the key, then deletes it. Cancel / pause / resume / PATCH / DELETE require that header too.
 
-Pausing: `POST /jobs/{id}/pause` stops a running job whose model can pause (`JobStatus.pausable`) at a step boundary and gives its worker up; its state stays sealed under the job key and the resumed run asks for the key again (`keyRequired`), then continues where it stopped, with the same result. `preempt` at submit runs a job next, pausing the lowest-priority pausable running job when no worker is free.
+Pausing: `POST /jobs/{id}/pause` stops a running job whose model can pause (`JobStatus.pausable`) at a step boundary and gives its worker up; its state stays sealed under the job key and the resumed run continues where it stopped, with the same result. `preempt` at submit runs a job next, pausing the lowest-priority pausable running job when no worker is free.
 
 Tool calling: a text job with `tools` may end with `TextResult.finishReason` = `toolCalls` and `TextResult.toolCalls` = a JSON array of `ToolCall` sealed under the job key. Every call names a defined tool and its arguments match that tool's schema. Run the calls, then submit the next text job with the assistant turn (`toolCalls` as returned) and one `tool` turn per call (`toolCallId`, `name`, `content`), the tools sent again; with a session, continue from the reply's `sessionNode` with just the `tool` turns.
 
@@ -803,7 +772,6 @@ Decisions: a text job with `decision` (2 to 26 options) picks one option for its
         delete_session_node,
         export_session,
         import_session,
-        deliver_key,
         upload_video,
         get_status,
         events,
@@ -821,7 +789,6 @@ Decisions: a text job with `decision` (2 to 26 options) picks one option for its
         crate::vault::LibraryEntry,
         crate::vault::ShapeEntry,
         SealedJob,
-        JobKeyDelivery,
         JobPatch,
         JobPause,
         JobResume,
@@ -918,7 +885,6 @@ mod tests {
         for p in [
             "/jobs",
             "/jobs/{id}",
-            "/jobs/{id}/key",
             "/jobs/{id}/events",
             "/jobs/{id}/result",
             "/jobs/{id}/cancel",

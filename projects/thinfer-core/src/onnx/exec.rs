@@ -27,6 +27,8 @@ pub enum OnnxError {
     Wgpu(WgpuError),
     Unsupported(String),
     Io(String),
+    /// The caller asked to stop (a cancelled job) between steps.
+    Cancelled,
 }
 impl std::fmt::Display for OnnxError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -35,6 +37,7 @@ impl std::fmt::Display for OnnxError {
             OnnxError::Wgpu(e) => write!(f, "onnx wgpu: {e:?}"),
             OnnxError::Unsupported(s) => write!(f, "onnx unsupported: {s}"),
             OnnxError::Io(s) => write!(f, "onnx io: {s}"),
+            OnnxError::Cancelled => write!(f, "cancelled"),
         }
     }
 }

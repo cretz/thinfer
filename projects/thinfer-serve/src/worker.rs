@@ -175,23 +175,18 @@ impl<F: std::future::Future> std::future::Future for CatchPanic<F> {
     }
 }
 
-/// One job, end to end. The spec is ciphertext until the key arrives; the
-/// decrypted request, the key, and every plaintext buffer this owns are dropped
-/// (keys/specs zeroed) when this returns.
+/// One job, end to end. The spec is ciphertext until it runs; the decrypted
+/// request, this run's copy of the key, and every plaintext buffer this owns
+/// are dropped (keys/specs zeroed) when this returns.
 async fn run_job(ctx: &WorkerCtx, job: &Arc<JobHandle>, warm: &mut Option<Warm>) {
     let Some(sealed) = job.take_sealed() else {
         return job.push(JobEvent::Error {
             message: "job already taken".into(),
         });
     };
-    let wait = Duration::from_secs(ctx.config.key_wait_secs);
-    let Some(key) = job.request_key(wait).await else {
-        return job.push(if job.is_cancel_requested() {
-            JobEvent::Cancelled
-        } else {
-            JobEvent::Error {
-                message: format!("no job key within {}s; the job was not run", wait.as_secs()),
-            }
+    let Some(key) = job.key() else {
+        return job.push(JobEvent::Error {
+            message: "job already ended".into(),
         });
     };
     // Job plaintext is page-locked from here on; a lock that fails (no
@@ -646,7 +641,7 @@ mod tests {
     fn a_suspended_state_is_sealed_at_rest_and_comes_back() {
         let tmp = std::env::temp_dir().join(format!("thinfer-ckpt-{}", std::process::id()));
         let store = crate::job::JobStore::default();
-        let job = store.create(&tmp, vec![1], 0, None, None);
+        let job = store.create(&tmp, vec![1], 0, JobKey::generate(), None);
         let key = JobKey::generate();
         let sink = ServeSink {
             job: job.clone(),

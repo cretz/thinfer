@@ -11,7 +11,7 @@ use thinfer_models::anny::AnnyData;
 use thinfer_models::anny::geom::V3;
 use thinfer_models::character::face::lm68::LM68;
 use thinfer_models::character::graph::Safetensors;
-use thinfer_models::character::groom::{Groom, Similarity};
+use thinfer_models::character::groom::{Groom, GroomPhoto, Similarity};
 use thinfer_models::character::hair;
 use thinfer_models::character::safehair::{self, Template};
 use thinfer_models::character::safehair_refine;
@@ -68,6 +68,9 @@ fn from_anny(a: V3) -> V3 {
     [a[0] * 1000.0, a[2] * 1000.0, -a[1] * 1000.0]
 }
 
+/// [`from_anny`] as a matrix.
+const FROM_ANNY: [[f64; 3]; 3] = [[1000.0, 0.0, 0.0], [0.0, 0.0, 1000.0], [0.0, -1000.0, 0.0]];
+
 /// SAFE-Hair's groom for the person in `front` (the photo and its 68
 /// landmarks): its template head fitted to this body's head, the body's own
 /// landmarks carried into the template's frame for the photo's camera.
@@ -77,6 +80,7 @@ pub async fn safe_hair(
     doc: &Doc,
     front: &Front,
     seed: u64,
+    sink: &dyn crate::progress::ProgressSink,
 ) -> Result<Option<Groom>, String> {
     let t0 = std::time::Instant::now();
     let [ckpt, bank] = &crate::model::SAFE_HAIR;
@@ -86,6 +90,7 @@ pub async fn safe_hair(
     let tree = load_tree(&read(ckpt)?).map_err(|e| format!("safe-hair: {e:?}"))?;
     tracing::info!(target: thinfer_core::trace::DIAG, secs = format!("{:.1}", t0.elapsed().as_secs_f64()), "safe-hair loaded (template, curls, weights)");
     let sd = tree.get("model").ok_or("safe-hair: no model state")?;
+    sink.check_cancel()?;
     let strands = safehair::from_photo(
         backend,
         sd,
@@ -103,11 +108,18 @@ pub async fn safe_hair(
         } else {
             1.0
         },
+        // Hair said or measured curly gets at least that much: the style's
+        // curl (0 straight .. 1 tight curls, calibrated on real photos) as
+        // a place among the bank's real strands. (The network drew a
+        // short head of tight curls slicked straight, the measured curl
+        // unused.)
+        doc.hair.as_ref().map_or(0.0, |h| bank.curl_at(h.curl)),
     )
     .await
     .map_err(|e| format!("safe-hair: {e}"))?;
+    sink.check_cancel()?;
     tracing::info!(target: thinfer_core::trace::DIAG, strands = strands.strands.len(), iou = format!("{:.3}", strands.iou), secs = format!("{:.1}", t0.elapsed().as_secs_f64()), "safe-hair groom");
-    Ok(fits(&strands).then(|| on.groom(&strands.strands)))
+    Ok(fits(&strands).then(|| on.groom(&strands)))
 }
 
 /// SAFE-Hair's template head fitted to this body's head, and the body's own
@@ -157,13 +169,20 @@ impl OnTemplate {
         }
     }
 
-    /// Strands in the template's frame as a groom on its head.
-    fn groom(&self, strands: &[Vec<V3>]) -> Groom {
+    /// The refinement's strands (template frame) as a groom on its head,
+    /// with the photo they were fitted to.
+    fn groom(&self, r: &safehair_refine::Refined) -> Groom {
         Groom {
-            strands: strands
+            strands: r
+                .strands
                 .iter()
                 .map(|s| s.iter().map(|&p| to_anny(p)).collect())
                 .collect(),
+            photo: r.photo.as_ref().map(|p| GroomPhoto {
+                cam: p.cam.on_frame(FROM_ANNY),
+                eye: to_anny(p.eye),
+                ..p.clone()
+            }),
             ..Self::head(&self.tpl)
         }
     }
@@ -320,6 +339,7 @@ pub async fn diff_locks(
         colors: Vec::new(),
         head,
         head_tris,
+        photo: None,
     };
     tracing::info!(target: thinfer_core::trace::DIAG, strands = strands.len(), secs = format!("{:.1}", t0.elapsed().as_secs_f64()), "difflocks groom");
     // DiffLocks reads the hair's length only as far as its crop reaches:
@@ -338,7 +358,7 @@ pub async fn diff_locks(
         seed,
     );
     tracing::info!(target: thinfer_core::trace::DIAG, secs = format!("{:.1}", t0.elapsed().as_secs_f64()), "difflocks fitted to the photo");
-    Ok(fits(&fitted).then(|| on.groom(&fitted.strands)))
+    Ok(fits(&fitted).then(|| on.groom(&fitted)))
 }
 
 /// A strand model's groom stands for the photo's hair only as far as its

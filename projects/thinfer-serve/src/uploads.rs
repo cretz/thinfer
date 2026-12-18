@@ -280,11 +280,11 @@ mod tests {
         let jobs = crate::job::JobStore::default();
         let key = JobKey::generate();
         let (id, _) = store.put(&key.seal(b"queued clip")).unwrap();
-        let job = jobs.create(&tmp, Vec::new(), 0, None, None);
+        let job = jobs.create(&tmp, Vec::new(), 0, JobKey::generate(), None);
         let ids = vec![id.clone()];
         assert!(store.claim(&["missing".into()], &job).is_err());
         store.claim(&ids, &job).unwrap();
-        let other = jobs.create(&tmp, Vec::new(), 0, None, None);
+        let other = jobs.create(&tmp, Vec::new(), 0, JobKey::generate(), None);
         assert!(store.claim(&ids, &other).is_err(), "one owner per upload");
         assert!(
             store
@@ -307,7 +307,7 @@ mod tests {
         assert!(!tmp.join(&id).exists());
 
         let (id, _) = store.put(&key.seal(b"dropped job")).unwrap();
-        let job = jobs.create(&tmp, Vec::new(), 0, None, None);
+        let job = jobs.create(&tmp, Vec::new(), 0, JobKey::generate(), None);
         store.claim(std::slice::from_ref(&id), &job).unwrap();
         drop(job);
         assert_eq!(
@@ -327,7 +327,7 @@ mod tests {
         let jobs = crate::job::JobStore::default();
         let key = JobKey::generate();
         let (id, _) = store.put(&key.seal(b"clip to swap")).unwrap();
-        let job = jobs.create(&tmp, Vec::new(), 0, None, None);
+        let job = jobs.create(&tmp, Vec::new(), 0, JobKey::generate(), None);
         store.claim(std::slice::from_ref(&id), &job).unwrap();
         let open = |input: VideoInput| match &input {
             VideoInput::Encrypted { path, key, nonce } => {

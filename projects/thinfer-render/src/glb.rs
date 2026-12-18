@@ -29,9 +29,15 @@ impl Role {
             Role::Lash
         } else if n.contains("eye") {
             Role::Eye
-        } else if m.anisotropy > 0.0 && has_tangents {
+        } else if m.anisotropy > 0.0 && has_tangents && m.alpha_cutoff.is_some_and(|c| c > 0.0) {
+            // Alpha-tested and anisotropic along tangents: hair (an
+            // anisotropic opaque or blended surface is satin, brushed metal).
             Role::Strand
-        } else if n.contains("hair") || (m.alpha_cutoff.is_some() && m.sheen.is_some()) {
+        } else if n.contains("hair")
+            || (m.alpha_cutoff.is_some_and(|c| c > 0.0) && m.sheen.is_some())
+        {
+            // Alpha-tested with fiber sheen: cards (blended cloth with sheen
+            // is sheer fabric, plain PBR).
             Role::Card
         } else if m.transmission.is_some() && m.alpha_cutoff.is_none() {
             Role::Skin
@@ -67,6 +73,22 @@ pub struct Material {
     /// Diffuse transmission (factor, color).
     pub transmission: Option<(f32, Vec3)>,
     pub anisotropy: f32,
+    /// Hair curl from the material's `extras.hairCurl`: period along the
+    /// strand and coil radius (m). Fibers grown on its strands coil (radius
+    /// 0: the strands draw the curl, their fibers follow them).
+    pub curl: Option<(f32, f32)>,
+    /// Strand colors (linear) from `extras.hairPalette`: each fiber grown on
+    /// its strands takes one.
+    pub palette: Vec<Vec3>,
+    /// How much the fiber color was raised over the fibers' own (absorbing)
+    /// color to stand for the light scattered many times through dense hair
+    /// (`extras.hairScatterGain`, 1 when not given): light passing through a
+    /// fiber once is tinted by the own color.
+    pub scatter_gain: f32,
+    /// The fiber's color over the drawn one, per channel
+    /// (`extras.hairFiberGain`, 1 when not given): a file carries hair as
+    /// seen, for any renderer; a fiber renderer raises it by this.
+    pub fiber_gain: Vec3,
 }
 
 /// One drawable: posed vertices of a primitive and its material.
@@ -79,7 +101,11 @@ pub struct Mesh {
     pub uvs: Vec<Vec2>,
     /// xyz + handedness; zero when the primitive has none.
     pub tangents: Vec<Vec4>,
+    /// COLOR_0 (linear RGB); empty when the primitive has none.
+    pub colors: Vec<Vec3>,
     pub indices: Vec<u32>,
+    /// Bind-space data to re-skin it with a clip (skinned primitives only).
+    pub bind: Option<crate::anim::Bind>,
 }
 
 /// Decoded RGBA8 image.
@@ -99,6 +125,36 @@ pub struct Model {
     /// Images sampled as color (sRGB); the rest are linear data.
     pub srgb: Vec<bool>,
     pub bounds: (Vec3, Vec3),
+    /// Skeleton and clips (None: not rigged).
+    pub rig: Option<crate::anim::Rig>,
+}
+
+impl Model {
+    /// Turn the eyeballs to look at `target` ([`crate::eyes::aim`]).
+    pub fn aim_eyes(&mut self, target: Vec3) {
+        let roles = &self.roles;
+        for m in self
+            .meshes
+            .iter_mut()
+            .filter(|m| roles.get(m.material) == Some(&Role::Eye))
+        {
+            crate::eyes::aim(m, target);
+        }
+    }
+
+    /// Scale the hair's color (strands and cards; not lashes or brows) by
+    /// `gain` (linear, per channel): its base color factor, which the
+    /// fibers and cards multiply their texture by, and its strand palette.
+    pub fn scale_hair_color(&mut self, gain: Vec3) {
+        for (m, r) in self.materials.iter_mut().zip(&self.roles) {
+            if matches!(r, Role::Strand | Role::Card) {
+                m.color = (m.color.truncate() * gain).extend(m.color.w);
+                for c in &mut m.palette {
+                    *c *= gain;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -143,6 +199,10 @@ fn v3(v: &Value, k: &str, d: Vec3) -> Vec3 {
 
 fn material(m: &gltf::Material) -> Material {
     let pbr = m.pbr_metallic_roughness();
+    let extras = m
+        .extras()
+        .as_ref()
+        .and_then(|x| serde_json::from_str::<Value>(x.get()).ok());
     let cutoff = match m.alpha_mode() {
         gltf::material::AlphaMode::Opaque => None,
         gltf::material::AlphaMode::Mask => Some(m.alpha_cutoff().unwrap_or(0.5)),
@@ -186,6 +246,46 @@ fn material(m: &gltf::Material) -> Material {
         }),
         anisotropy: ext(m, "KHR_materials_anisotropy")
             .map_or(0.0, |e| f(e, "anisotropyStrength", 0.0)),
+        curl: extras
+            .as_ref()
+            .and_then(|x| x.get("hairCurl"))
+            .map(|c| (f(c, "period", 0.0), f(c, "radius", 0.0)))
+            .filter(|&(p, r)| p > 0.0 && r >= 0.0),
+        scatter_gain: extras
+            .as_ref()
+            .and_then(|x| x.get("hairScatterGain"))
+            .and_then(Value::as_f64)
+            .map_or(1.0, |g| (g as f32).max(1e-3)),
+        fiber_gain: extras
+            .as_ref()
+            .and_then(|x| x.get("hairFiberGain"))
+            .and_then(Value::as_array)
+            .filter(|c| c.len() == 3)
+            .map_or(Vec3::ONE, |c| {
+                Vec3::new(
+                    c[0].as_f64().unwrap_or(1.0) as f32,
+                    c[1].as_f64().unwrap_or(1.0) as f32,
+                    c[2].as_f64().unwrap_or(1.0) as f32,
+                )
+            }),
+        palette: extras
+            .as_ref()
+            .and_then(|x| x.get("hairPalette"))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_array)
+                    .filter(|c| c.len() == 3)
+                    .map(|c| {
+                        Vec3::new(
+                            c[0].as_f64().unwrap_or(0.0) as f32,
+                            c[1].as_f64().unwrap_or(0.0) as f32,
+                            c[2].as_f64().unwrap_or(0.0) as f32,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -252,6 +352,9 @@ fn arms_down(doc: &gltf::Document, world: &mut [Mat4]) {
         subtree(a, turn, world);
     }
 }
+
+/// A primitive's JOINTS_0 and WEIGHTS_0.
+type JointsWeights = (Vec<[u16; 4]>, Vec<[f32; 4]>);
 
 /// Load a GLB, skinning every mesh once into `pose`.
 pub fn load(bytes: &[u8], pose: Pose) -> Result<Model, LoadError> {
@@ -325,24 +428,57 @@ pub fn load(bytes: &[u8], pose: Pose) -> Result<Model, LoadError> {
                 it.into_f32().map(Vec2::from).collect()
             });
             let tan: Option<Vec<Vec4>> = r.read_tangents().map(|it| it.map(Vec4::from).collect());
+            let colors: Vec<Vec3> = r
+                .read_colors(0)
+                .map_or(Vec::new(), |it| it.into_rgb_f32().map(Vec3::from).collect());
             let indices: Vec<u32> = r
                 .read_indices()
                 .map_or((0..n as u32).collect(), |it| it.into_u32().collect());
-            let per_vertex: Vec<Mat4> = match (&skin_mats, r.read_joints(0), r.read_weights(0)) {
-                (Some(js), Some(j), Some(w)) => j
-                    .into_u16()
-                    .zip(w.into_f32())
-                    .map(|(j, w)| {
-                        let mut m = Mat4::ZERO;
-                        for k in 0..4 {
-                            if w[k] > 0.0 {
-                                m += js[j[k] as usize] * w[k];
-                            }
-                        }
-                        m
-                    })
+            let jw: Option<JointsWeights> = match (&skin_mats, r.read_joints(0), r.read_weights(0))
+            {
+                (Some(_), Some(j), Some(w)) => {
+                    Some((j.into_u16().collect(), w.into_f32().collect()))
+                }
+                _ => None,
+            };
+            let per_vertex: Vec<Mat4> = match (&skin_mats, &jw) {
+                (Some(js), Some((j, w))) => j
+                    .iter()
+                    .zip(w)
+                    .map(|(&j, &w)| crate::anim::blend(js, j, w))
                     .collect(),
                 _ => vec![world[node.index()]; n],
+            };
+            let bind = match (node.skin(), jw) {
+                (Some(skin), Some((joints, weights))) => Some(crate::anim::Bind {
+                    skin: skin.index(),
+                    node: node.index(),
+                    morphs: r
+                        .read_morph_targets()
+                        .map(|(p, nm, _)| {
+                            let p: Vec<Vec3> =
+                                p.map_or(Vec::new(), |it| it.map(Vec3::from).collect());
+                            let nm: Vec<Vec3> =
+                                nm.map_or(Vec::new(), |it| it.map(Vec3::from).collect());
+                            crate::anim::Morph::sparse(&p, &nm)
+                        })
+                        .collect(),
+                    morph_weights: {
+                        let k = prim.morph_targets().len();
+                        let mut w: Vec<f32> = node
+                            .weights()
+                            .or(mesh.weights())
+                            .map_or(Vec::new(), <[f32]>::to_vec);
+                        w.resize(k, 0.0);
+                        w
+                    },
+                    positions: pos.clone(),
+                    normals: nrm.clone(),
+                    tangents: tan.clone().unwrap_or_default(),
+                    joints,
+                    weights,
+                }),
+                _ => None,
             };
             let mut out = Mesh {
                 name: mesh.name().unwrap_or("").to_string(),
@@ -351,7 +487,9 @@ pub fn load(bytes: &[u8], pose: Pose) -> Result<Model, LoadError> {
                 normals: Vec::with_capacity(n),
                 uvs,
                 tangents: Vec::with_capacity(n),
+                colors,
                 indices,
+                bind,
             };
             for i in 0..n {
                 let m = per_vertex[i];
@@ -384,5 +522,6 @@ pub fn load(bytes: &[u8], pose: Pose) -> Result<Model, LoadError> {
         texture_image,
         srgb,
         bounds: (lo, hi),
+        rig: crate::anim::rig(doc, blob).map(|r| crate::anim::Rig { posed: world, ..r }),
     })
 }

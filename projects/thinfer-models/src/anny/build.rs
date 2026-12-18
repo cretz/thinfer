@@ -404,7 +404,7 @@ fn regress_heads(rbf: &Csr, soma: &[V3]) -> Vec<V3> {
 }
 
 /// Map `f` over `0..n` on all cores, results in index order.
-pub(crate) fn parallel_map<T: Send, F: Fn(usize) -> T + Sync>(n: usize, f: F) -> Vec<T> {
+pub fn parallel_map<T: Send, F: Fn(usize) -> T + Sync>(n: usize, f: F) -> Vec<T> {
     let threads = std::thread::available_parallelism()
         .map_or(4, |p| p.get())
         .min(16);

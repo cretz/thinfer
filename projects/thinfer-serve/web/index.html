@@ -58,11 +58,6 @@
             <div class="field">
               <label for="prompt" id="prompt-label">Prompt</label>
               <textarea id="prompt" rows="6" required>a corgi wearing a tiny wizard hat, studio photo</textarea>
-              <div class="char-reading-row character-only" id="char-reading-row" hidden>
-                <button id="char-read" type="button" class="secondary">Read description</button>
-                <small id="char-reading-note">A text model reads your description onto the character's controls; you see and can edit what it understood before anything is built. Generate reads it first when you have not.</small>
-                <div id="char-reading" class="reading"></div>
-              </div>
             </div>
           </section>
 
@@ -541,7 +536,12 @@
           </section>
 
           <section class="group character-only">
-            <h2>Character</h2>
+            <div class="char-tabs" role="tablist" aria-label="What to design">
+              <button type="button" role="tab" data-part="body">Character</button>
+              <button type="button" role="tab" data-part="outfit">Outfit</button>
+              <button type="button" role="tab" data-part="asset">Props &amp; assets</button>
+              <button type="button" role="tab" data-part="motion">Motion</button>
+            </div>
             <div class="grid">
               <!-- Every part builds on a character GLB (a default body without
                    one); the result is the whole character again. -->
@@ -555,13 +555,37 @@
                 <small>Opens a GLB in the viewer right here: no job, nothing leaves the page.</small>
               </div>
               <div class="check span-all" id="char-chain-row" hidden>
-                <input id="char-chain" type="checkbox" checked />
-                <label for="char-chain">Build on the character shown</label>
+                <input id="char-chain" type="checkbox" autocomplete="off" />
+                <label for="char-chain" id="char-chain-label">Use the character shown</label>
               </div>
               <div class="field span-all" id="char-base-row">
-                <label for="char-base">Character to build on (.glb)</label>
+                <label for="char-base" id="char-base-label">Character (.glb)</label>
                 <input id="char-base" type="file" accept=".glb,model/gltf-binary" />
                 <small>Optional: without one, a default body is used.</small>
+              </div>
+              <div class="field span-all char-body-only">
+                <label for="char-desc-body">Describe the person</label>
+                <textarea id="char-desc-body" class="char-desc" rows="4" placeholder="e.g. a 30-year-old woman, athletic, shoulder-length wavy auburn hair"></textarea>
+              </div>
+              <div class="field span-all char-outfit-only">
+                <label for="char-desc-outfit">Describe the clothing</label>
+                <textarea id="char-desc-outfit" class="char-desc" rows="3" placeholder="e.g. a light yellow floral sundress with thin straps"></textarea>
+              </div>
+              <div class="field span-all char-motion-only">
+                <label for="char-desc-motion">Describe the motion</label>
+                <textarea id="char-desc-motion" class="char-desc" rows="3" placeholder="e.g. she twirls in place. then she waves."></textarea>
+              </div>
+              <div class="field char-motion-only">
+                <label for="char-motion-model">Motion model</label>
+                <select id="char-motion-model">
+                  <option value="kimodo-q4" selected>Kimodo (Q4, default)</option>
+                  <option value="kimodo-q8">Kimodo (Q8)</option>
+                </select>
+              </div>
+              <div class="field span-all char-reading-row" id="char-reading-row" hidden>
+                <button id="char-read" type="button" class="secondary">Interpret description</button>
+                <small id="char-reading-note">Set the controls yourself, or describe it above and press Interpret description: a text model fills the same controls in, and you edit whatever it got wrong. A description is optional.</small>
+                <div id="char-reading" class="reading"></div>
               </div>
               <div class="field span-all char-body-only">
                 <label for="char-photos">Photos of the person</label>
@@ -585,85 +609,161 @@
                   <option value="false">Plain base face</option>
                 </select>
               </div>
-              <div class="field char-body-only">
-                <label for="char-face-views">Generated face views</label>
-                <select id="char-face-views" title="With photos: the image-edit model turns the first photo into more views of the face under even light, so the sides, ears and jaw are textured too (about 2 minutes a view on an 8 GB card).">
-                  <option value="3" selected>Sides and front (best)</option>
-                  <option value="2">Sides only</option>
-                  <option value="0">None (photos only)</option>
-                </select>
-              </div>
-              <div class="field char-body-only">
-                <label for="char-face-shape">Face shape</label>
-                <select id="char-face-shape" title="With photos or a portrait: a face reconstruction network (MICA) gives the face its 3D shape from the person's identity; without it the shape comes from the landmarks alone.">
-                  <option value="true" selected>Reconstructed (best)</option>
-                  <option value="false">Landmarks only</option>
-                </select>
-              </div>
-              <div class="field char-body-only">
-                <label for="char-head-views">Head views</label>
-                <select id="char-head-views" title="With photos: a multi-view head model draws the head from the sides and in profile from the first photo, so the hair gets its real volume and outline and the profile its shape.">
-                  <option value="true" selected>Drawn from the photo (best)</option>
-                  <option value="false">None (photos only)</option>
-                </select>
-              </div>
-              <div class="field char-body-only">
-                <label for="char-face-refine">Face refine</label>
-                <select id="char-face-refine" title="With photos: refine the face's surface vertex by vertex against where the photos show each point, past what the face shape model can express. Experimental: off until it is shown to help.">
-                  <option value="false" selected>Off</option>
-                  <option value="true">Per vertex (experimental)</option>
-                </select>
-              </div>
-              <div class="field char-body-only">
-                <label for="char-hair-model">Hair model</label>
-                <select id="char-hair-model" title="With photos: where the hair's strands come from. Procedural grows cards from what the photos measure; SAFE-Hair is a network that grows the person's strands from the first photo.">
-                  <option value="safe-hair" selected>SAFE-Hair (from the photo)</option>
-                  <option value="procedural">Procedural</option>
-                  <option value="difflocks">DiffLocks (from the photo)</option>
-                </select>
-              </div>
-              <div class="field char-body-only">
-                <label for="char-hair-strands">Hair strands</label>
-                <input id="char-hair-strands" type="file" accept=".safetensors" title="A groom file: a strand model's hair strands and the head they were grown on, cut into the hair in place of the procedural hair." />
-              </div>
+              <details class="span-all char-body-only more">
+                <summary>More options (photo pipeline, hair)</summary>
+                <div class="grid">
+                  <div class="field char-body-only">
+                    <label for="char-face-views">Generated face views</label>
+                    <select id="char-face-views" title="With photos: the image-edit model turns the first photo into more views of the face under even light, so the sides, ears and jaw are textured too (about 2 minutes a view on an 8 GB card).">
+                      <option value="3" selected>Sides and front (best)</option>
+                      <option value="2">Sides only</option>
+                      <option value="0">None (photos only)</option>
+                    </select>
+                  </div>
+                  <div class="field char-body-only">
+                    <label for="char-face-shape">Face shape</label>
+                    <select id="char-face-shape" title="With photos or a portrait: a face reconstruction network (MICA) gives the face its 3D shape from the person's identity; without it the shape comes from the landmarks alone.">
+                      <option value="true" selected>Reconstructed (best)</option>
+                      <option value="false">Landmarks only</option>
+                    </select>
+                  </div>
+                  <div class="field char-body-only">
+                    <label for="char-head-views">Head views</label>
+                    <select id="char-head-views" title="With photos: a multi-view head model draws the head from the sides and in profile from the first photo, so the hair gets its real volume and outline and the profile its shape.">
+                      <option value="true" selected>Drawn from the photo (best)</option>
+                      <option value="false">None (photos only)</option>
+                    </select>
+                  </div>
+                  <div class="field char-body-only">
+                    <label for="char-face-refine">Face refine</label>
+                    <select id="char-face-refine" title="With photos: refine the face's surface vertex by vertex against where the photos show each point, past what the face shape model can express. Experimental: off until it is shown to help.">
+                      <option value="false" selected>Off</option>
+                      <option value="true">Per vertex (experimental)</option>
+                    </select>
+                  </div>
+                  <div class="field char-body-only">
+                    <label for="char-hair-model">Hair model</label>
+                    <select id="char-hair-model" title="With photos: where the hair's strands come from. Procedural grows cards from what the photos measure; SAFE-Hair is a network that grows the person's strands from the first photo.">
+                      <option value="safe-hair" selected>SAFE-Hair (from the photo)</option>
+                      <option value="procedural">Procedural</option>
+                      <option value="difflocks">DiffLocks (from the photo)</option>
+                    </select>
+                  </div>
+                  <div class="field char-body-only">
+                    <label for="char-hair-strands">Hair strands</label>
+                    <input id="char-hair-strands" type="file" accept=".safetensors" title="A groom file: a strand model's hair strands and the head they were grown on, cut into the hair in place of the procedural hair." />
+                  </div>
+                </div>
+              </details>
               <div class="field span-all char-body-only">
-                <label for="char-controls">Body controls</label>
-                <input id="char-controls" type="text" placeholder="e.g. height=0.8, muscle=0.6 (0..1; overrides the description)" />
+                <label for="char-controls">Overall body</label>
+                <input id="char-controls" type="text" placeholder="e.g. height=0.8, muscle=0.6 (0..1; overrides the description)" title="Whole-body values (gender, age, muscle, weight, height, proportions, cupsize, firmness, african, asian, caucasian), 0..1. They win over what the description says." />
               </div>
               <div class="field span-all char-body-only" id="char-parts-row">
-                <label>Body parts</label>
+                <label>Adjust body parts</label>
                 <div id="char-parts" class="parts-chosen"></div>
                 <details id="char-parts-browse">
-                  <summary>Add body part</summary>
+                  <summary>Add a part to adjust</summary>
                   <input id="char-parts-filter" type="search" placeholder="filter by name (nose, waist, left calf...)" />
                   <div id="char-parts-tree" class="parts-tree"></div>
                 </details>
-                <small>Shape any part of the body: open a region, pick a shape, set its slider. Or describe the change in the description and use Read description.</small>
+                <small>Every part shaped for this character, in one list: parts the description names land here when you press Interpret description, and you adjust or remove them like any other. 0 means unchanged.</small>
+              </div>
+              <div class="field span-all char-outfit-only" id="char-garments-row">
+                <label>Garments</label>
+                <div id="char-garments" class="garments"></div>
+                <div class="inline">
+                  <select id="char-garment-kind" aria-label="Kind of garment to add">
+                    <option value="top">top</option>
+                    <option value="bottom">bottom</option>
+                    <option value="skirt">skirt</option>
+                    <option value="dress">dress</option>
+                    <option value="bodysuit">bodysuit</option>
+                    <option value="leotard">leotard</option>
+                    <option value="overalls">overalls</option>
+                    <option value="socks">socks</option>
+                    <option value="shoes">shoes</option>
+                  </select>
+                  <button id="char-garment-add" type="button" class="secondary">Add garment</button>
+                </div>
+                <small>What the character wears from this job, in one list: add pieces by hand, or describe them and press Interpret description (its pieces land here). With pieces listed, the description is optional.</small>
               </div>
               <div class="field char-motion-only">
                 <label for="char-seconds">Seconds</label>
-                <input id="char-seconds" type="text" inputmode="decimal" value="5" title="Each sentence of the description is a segment: one length for every sentence, or one per sentence (e.g. 3, 2, 4). Up to 10 s each, 60 s in all." />
+                <input id="char-seconds" type="text" inputmode="decimal" value="5" title="Each sentence of the description is a segment: one length for every sentence, or one per sentence (e.g. 3, 2, 4). Up to 10 s each, 60 s in all. Empty with a voice: as long as the voice." />
+              </div>
+              <div class="field span-all char-motion-only">
+                <label for="char-voice">Voice (optional)</label>
+                <input id="char-voice" type="file" accept="audio/*,.wav,.flac,.mp3,.m4a,.ogg" title="Speech the character says through the clip: lips, jaw, brows and blinks follow it, and the viewer plays it with the clip. With Seconds empty the clip is as long as the voice (each sentence of the description at most 10 s)." />
+              </div>
+              <div class="field span-all char-motion-only">
+                <label for="char-partner">Partner (optional)</label>
+                <input id="char-partner" type="file" accept=".glb,model/gltf-binary" title="A second character (a .glb made here) moving with this one: the motion is made for both, the partner facing this character, and the result holds both." />
+              </div>
+              <div class="field span-all char-motion-only">
+                <label for="char-partner-prompt">Partner's motion</label>
+                <textarea id="char-partner-prompt" rows="2" placeholder="With a partner: what the partner does, sentence by sentence like the description" title="The partner's motion in words, its sentences matching this character's (one segment each)."></textarea>
+              </div>
+              <div class="field span-all char-motion-only">
+                <label>Where they touch</label>
+                <div id="char-contacts"></div>
+                <div class="inline">
+                  <button id="char-touch-add" type="button" class="secondary">Add a touch</button>
+                  <button id="char-touch-read" type="button" class="secondary">Read from the motions</button>
+                </div>
+                <small class="hint">Each touch joins a place on this character to one on the partner: a body part, its side, how far along it (0 the end nearer the body, or the bottom; 1 the far end, or the top) and when, as shares of the clip. Left as read, they are read again from the two motions' descriptions when those change.</small>
+              </div>
+              <div class="field span-all char-asset-only">
+                <label>Vault items to wear</label>
+                <div class="inline">
+                  <span id="char-picks" class="hint">None picked.</span>
+                  <button id="char-picks-open" type="button" class="secondary">Choose from the vault</button>
+                </div>
+                <small>Props, clothes and hair stored in your vault (encrypted; add them from a URL or the MakeHuman library there). Ticked items go on the character shown, or on the new body in the Character tab. Generated hair and skin belong to the body, not the vault.</small>
+              </div>
+              <div class="check span-all char-asset-only">
+                <input id="char-held-ground" type="checkbox" autocomplete="off" />
+                <label for="char-held-ground" title="A held object that works the ground: its end goes on the ground in front of the body. Unticked, it follows the hands as the motion moves them (a bat, an axe, an oar).">Held object works the ground (hoe, rake, shovel)</label>
+              </div>
+              <div class="check span-all char-asset-only">
+                <input id="char-held-pair" type="checkbox" autocomplete="off" />
+                <label for="char-held-pair" title="A one-handed held object held as a matching pair, one in each hand.">Held object as a pair, one in each hand (dumbbells, drumsticks)</label>
+              </div>
+              <div class="check span-all char-asset-only">
+                <input id="char-asset-tint-on" type="checkbox" autocomplete="off" />
+                <label for="char-asset-tint-on" title="Dye the added assets: the color multiplies their own (a grey costume tail dyed black).">Dye the assets</label>
+                <input id="char-asset-tint" type="color" value="#202020" autocomplete="off" />
+              </div>
+              <div class="field span-all char-asset-only">
+                <label for="char-item-files">Add items</label>
+                <input id="char-item-files" type="file" accept=".json,application/json" multiple />
+                <small>Outfits, props and motions exported from a character (Export, beside the viewer) to put on this one.</small>
               </div>
               <div class="field span-all char-asset-only">
                 <label for="char-remove">Take off</label>
-                <input id="char-remove" type="text" placeholder="(optional) worn asset names, comma-separated" title="Assets the character wears that this job removes. Assets to add are picked in the vault section." />
-              </div>
-              <div class="field span-all char-motion-only">
-                <label for="char-path">Path</label>
-                <input id="char-path" type="text" placeholder="(optional) seconds: x, z; ... e.g. 2: 0, 1.5; 4: 1, 3" title="Ground points the hips pass over, in meters. The clip starts at the origin facing +z; x is to the character's left." />
-              </div>
-              <div class="field char-motion-only">
-                <label for="char-steps">Steps</label>
-                <input id="char-steps" type="number" min="1" max="1000" value="100" title="100 is the model's recommended count; fewer is faster and rougher." />
-              </div>
-              <div class="field char-motion-only">
-                <label for="char-guidance">Guidance</label>
-                <input id="char-guidance" type="text" inputmode="decimal" placeholder="2 (model default)" />
+                <input id="char-remove" type="text" placeholder="(optional) names, comma-separated" title="Items the character carries that this job removes, by name: garments, worn assets, motions (Take off beside the viewer fills this in and runs it)." />
               </div>
               <div class="field char-motion-only">
                 <label for="char-clip">Clip name</label>
                 <input id="char-clip" type="text" placeholder="(motion N)" />
               </div>
+              <details class="span-all char-motion-only more">
+                <summary>More options (path, steps, guidance)</summary>
+                <div class="grid">
+                  <div class="field span-all char-motion-only">
+                    <label for="char-path">Path</label>
+                    <input id="char-path" type="text" placeholder="(optional) seconds: x, z; ... e.g. 2: 0, 1.5; 4: 1, 3" title="Ground points the hips pass over, in meters. The clip starts at the origin facing +z; x is to the character's left." />
+                  </div>
+                  <div class="field char-motion-only">
+                    <label for="char-steps">Steps</label>
+                    <input id="char-steps" type="number" min="1" max="1000" value="100" title="100 is the model's recommended count; fewer is faster and rougher." />
+                  </div>
+                  <div class="field char-motion-only">
+                    <label for="char-guidance">Guidance</label>
+                    <input id="char-guidance" type="text" inputmode="decimal" placeholder="2 (model default)" />
+                  </div>
+                </div>
+              </details>
               <div class="field">
                 <label for="char-seed">Seed</label>
                 <input id="char-seed" type="text" inputmode="numeric" pattern="[0-9]*" placeholder="(random)" />
@@ -672,7 +772,11 @@
             <div class="checks char-outfit-only">
               <div class="check">
                 <input id="char-replace" type="checkbox" />
-                <label for="char-replace" title="Start from no clothing instead of changing pieces of the current outfit.">Replace the whole outfit</label>
+                <label for="char-replace" title="Unchecked: each piece described swaps out only the worn piece of the same kind (a new top replaces the old top; pants and shoes stay). Checked: all current clothing comes off first.">Wear only what's described (remove current clothes)</label>
+              </div>
+              <div class="check">
+                <input id="char-cloth" type="checkbox" checked />
+                <label for="char-cloth" title="Checked: skirts and dresses are simulated as cloth, hanging from the waist in soft folds over the hips (a few seconds more). Unchecked: they keep their cut shape, a smooth flare. Kept with the character.">Simulated cloth (skirts and dresses hang in folds)</label>
               </div>
             </div>
           </section>
@@ -725,7 +829,7 @@
                 <div class="grid">
                   <div class="field span-all">
                     <label for="library-query">Search</label>
-                    <input id="library-query" form="library-form" type="search" placeholder="e.g. hoodie, ponytail, freckles" />
+                    <input id="library-query" form="library-form" type="search" placeholder="e.g. dress, boots, glasses, freckles" />
                   </div>
                   <div class="field">
                     <label for="library-kind">Type</label>
@@ -801,10 +905,17 @@
         <div class="viewer-controls character-only">
           <select id="char-clips" hidden aria-label="Animation clip"></select>
           <button id="char-play" type="button" class="secondary" hidden>Pause</button>
-          <label class="check" title="Lighter rendering for phones and weak GPUs: fewer hair fibers, smaller shadows, no skin smoothing, normal pixel density. Checked by default on phones."><input id="char-low" type="checkbox" /> Low quality</label>
-          <button id="char-still" type="button" class="secondary" hidden title="Path-trace this view into a still with soft studio light (seconds on a fast GPU). Moving the camera goes back to the live view.">Render</button>
+          <select id="char-quality" aria-label="Viewer quality" title="How much the viewer draws. High: every hair fiber, full pixel density. Low: a quarter of the fibers, smaller shadows, no skin smoothing, normal pixel density. Lowest (phones default to it): a twelfth of the hair fibers, the smallest shadows, fewer pixels than the screen, and a still view that settles sooner.">
+            <option value="high">High quality</option>
+            <option value="low">Low quality</option>
+            <option value="lowest">Lowest quality</option>
+          </select>
+          <button id="char-still" type="button" class="secondary" hidden title="A photo-quality still of exactly this view (camera, pose, frame): light traced properly under soft studio light. Seconds on a fast GPU, longer on a phone. Moving the camera goes back to the live view.">Photo render</button>
           <button id="char-bvh" type="button" class="secondary" hidden title="Download the selected clip as BVH (SOMA skeleton), for Blender, MotionBuilder and other tools.">Export BVH</button>
         </div>
+        <!-- What the shown character carries (outfit, props, motions), each its own
+             item: exported alone, added to a character, or taken off. -->
+        <div id="char-items" class="char-items character-only" hidden></div>
         <p><a id="download" class="download" hidden download>Download</a></p>
         <details class="log-panel" open>
           <summary>Log</summary>

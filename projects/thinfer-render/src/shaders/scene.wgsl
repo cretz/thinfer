@@ -6,6 +6,7 @@
 @group(2) @binding(3) var t_env: texture_cube<f32>;
 @group(2) @binding(4) var s_lin: sampler;
 @group(2) @binding(5) var t_ao: texture_2d<f32>;
+@group(2) @binding(6) var t_hair_back: texture_depth_2d;
 
 @vertex
 fn vs_main(v: VIn) -> VOut {
@@ -45,6 +46,16 @@ fn frag_alpha(i: VOut) -> f32 {
   return a;
 }
 
+// Sheer cloth (blended PBR, cutoff 0): seen at a slant its yarns cover
+// more. Light crossing a thin layer at angle theta to its normal crosses
+// 1 / cos(theta) of its depth: it passes (1 - a)^(1 / cos theta).
+fn sheer_alpha(a: f32, i: VOut) -> f32 {
+  if (role() != ROLE_PBR || mat.p0.w != 0.0 || a >= 1.0) { return a; }
+  let v = normalize(frame.cam_pos.xyz - i.world);
+  let c = max(abs(dot(normalize(i.nrm), v)), 1e-3);
+  return 1.0 - pow(1.0 - a, 1.0 / c);
+}
+
 @fragment
 fn fs_shadow(i: VOut) {
   if (!alpha_keep(frag_alpha(i), i.clip.xy, fiber_seed(i))) { discard; }
@@ -53,7 +64,7 @@ fn fs_shadow(i: VOut) {
 // View-space normal for ambient occlusion.
 @fragment
 fn fs_prepass(i: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4f {
-  if (!alpha_keep(frag_alpha(i), i.clip.xy, fiber_seed(i))) { discard; }
+  if (!alpha_keep(sheer_alpha(frag_alpha(i), i), i.clip.xy, fiber_seed(i))) { discard; }
   var n = normalize(i.nrm);
   if (!ff) { n = -n; }
   let r = role();
@@ -64,7 +75,8 @@ fn fs_prepass(i: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4f {
     n = normalize(v - t * dot(v, t));
   }
   let vn = (frame.view * vec4f(n, 0.0)).xyz;
-  return vec4f(vn, 1.0);
+  // Alpha: the role + 1 (0 = nothing drawn), for the screen passes.
+  return vec4f(vn, f32(r) + 1.0);
 }
 
 // --- Shadows ---
@@ -133,15 +145,53 @@ fn shadow_at(world: vec3f, n: vec3f, frag: vec2f, fwd: f32) -> ShadowSample {
   // Thickness for transmission: from the nearest occluder toward the light.
   let dfront = textureLoad(t_shadow, vec2i(uv * dims), 0);
   s.thickness = max(z - dfront, 0.0) * frame.shadow.y;
-  // Hair: deep-shadow approximation (density x depth inside the hair volume).
-  var th = 0.0;
-  for (var k = 0u; k < 8u; k++) {
-    let o = poisson(k * 2u);
-    let ro = vec2f(o.x * cr - o.y * sr, o.x * sr + o.y * cr) * frame.shadow.x * 2.0;
-    let dh = textureLoad(t_hair_shadow, vec2i((uv + ro) * dims), 0);
-    th += exp(-frame.shadow.z * (1.0 - fwd) * max(z - dh, 0.0) * frame.shadow.y);
+  // Hair: deep-shadow approximation (density x depth inside the hair
+  // volume), from the volume's front toward the light: the nearest fiber
+  // within a mean free path (1 / density). From the first fiber in each
+  // texel (fibers are sparse in the map), the depth jumped fiber to fiber:
+  // neighboring hairs took very different light, dark streaks between them
+  // (the "fiber optic" look; hairspec's fine band 1.6x the photo's).
+  let mfp_uv = frame.shadow.x / (max(frame.shadow.z, 1.0) * texel_m);
+  // The light passes through hair only as far as the volume's back: past
+  // it (skin behind hanging hair) the gap is air. The volume at a point of
+  // the map: the nearest fiber's depth and the farthest back within a mean
+  // free path.
+  var front = 1.0;
+  var back = 0.0;
+  for (var k = 0u; k < 16u; k++) {
+    let o = poisson(k);
+    let ro = vec2f(o.x * cr - o.y * sr, o.x * sr + o.y * cr) * mfp_uv;
+    let q = vec2i((uv + ro) * dims);
+    front = min(front, textureLoad(t_hair_shadow, q, 0));
+    back = max(back, textureLoad(t_hair_back, q, 0));
   }
-  s.hair = th / 8.0;
+  // A penumbra as the opaque shadow's: the key is an area light, so past
+  // the hair's edge its shadow fades over the receiver-to-hair distance
+  // times the light's angular size (without it, hair beside a cheek laid a
+  // hard-edged patch on it). The transmittance averaged over that disc,
+  // each tap reading the volume around it.
+  let gap = max(z - front, 0.0) * frame.shadow.y;
+  let pen = gap * tan(frame.boxes[0].dir.w) * frame.shadow.x / texel_m;
+  let ext = frame.shadow.z * (1.0 - fwd) * frame.shadow.y;
+  if (pen <= mfp_uv || front >= 1.0) {
+    s.hair = exp(-ext * max(min(z, back) - front, 0.0));
+    return s;
+  }
+  var t = 0.0;
+  for (var k = 0u; k < 16u; k++) {
+    let o = poisson(k);
+    let at = uv + vec2f(o.x * cr - o.y * sr, o.x * sr + o.y * cr) * pen;
+    var f = 1.0;
+    var b = 0.0;
+    for (var j = 0u; j < 4u; j++) {
+      let oj = poisson((k * 4u + j) % 16u);
+      let q = vec2i((at + vec2f(oj.y * cr + oj.x * sr, oj.x * cr - oj.y * sr) * mfp_uv) * dims);
+      f = min(f, textureLoad(t_hair_shadow, q, 0));
+      b = max(b, textureLoad(t_hair_back, q, 0));
+    }
+    t += exp(-ext * max(min(z, b) - f, 0.0));
+  }
+  s.hair = t / 16.0;
   return s;
 }
 
@@ -251,8 +301,8 @@ fn skin_detail(n: vec3f, p: vec3f, strength: f32) -> vec3f {
 
 struct MainOut {
   @location(0) color: vec4f,   // everything but blurred skin diffuse
-  @location(1) irr: vec4f,     // skin diffuse irradiance x sqrt(albedo), a = skin mask
-  @location(2) albedo: vec4f,  // skin sqrt(albedo) for post-scatter
+  @location(1) irr: vec4f,     // skin diffuse irradiance, a = skin mask
+  @location(2) albedo: vec4f,  // skin albedo, applied after the scatter
 }
 
 fn eye_index(p: vec3f) -> u32 {
@@ -289,6 +339,7 @@ fn fs_main(i: VOut, @builtin(front_facing) ff: bool) -> MainOut {
   let r = role();
   var alpha = tex.a * mat.color.a;
   if (r == ROLE_STRAND) { alpha = i.tan.w; }
+  alpha = sheer_alpha(alpha, i);
   if (!alpha_keep(alpha, i.clip.xy, fiber_seed(i))) { discard; }
   var n = normalize(i.nrm);
   if (!ff) { n = -n; }
@@ -301,9 +352,14 @@ fn fs_main(i: VOut, @builtin(front_facing) ff: bool) -> MainOut {
   let ao = ao_tex * ao_ss;
   let tn = textureSample(t_normal, s_mat, i.uv).xyz * 2.0 - 1.0;
   let nmap = vec3f(tn.xy * mat.p1.y, tn.z);
-  // Hair passes on light by its fibers' color (blond deep, black hardly).
-  var fwd = 0.0;
-  if (r == ROLE_STRAND) { fwd = sqrt(clamp(dot(i.nrm, vec3f(0.3333)), 0.0, 1.0)); }
+  // Hair passes on light by its fibers' color (blond deep, black hardly):
+  // light reaching skin or cloth through hair crossed the hair's fibers
+  // (taken as zero here, blond hair's shadow on the cheek was a dark,
+  // hard patch).
+  var fwd = frame.shadow2.y;
+  // From the fiber's own color (extra.w takes the scatter gain back out):
+  // light hair passes light on, dark hair absorbs it.
+  if (r == ROLE_STRAND) { fwd = sqrt(clamp(dot(i.nrm * i.extra.w, vec3f(0.3333)), 0.0, 1.0)); }
   let sh = shadow_at(i.world, n, i.clip.xy, fwd);
   let nboxes = u32(frame.env.w);
 
@@ -325,10 +381,20 @@ fn fs_main(i: VOut, @builtin(front_facing) ff: bool) -> MainOut {
       if (k == 0u) { vis *= screen_contact(i.clip.xy); }
       let nol = dot(n, l);
       diffuse += b.irradiance.rgb * area_nol(nol, b.dir.w) * vis;
-      // Transmission through thin parts (ears, nostrils), shadowed side only.
+      // Transmission through thin parts (ears, nostrils), as
+      // KHR_materials_diffuse_transmission has it: the factor times the
+      // back side's cosine (zero at the terminator, so it hands over from
+      // the front's light without a step), through the tissue's thickness,
+      // for the share of the key the tissue itself blocks (1 - vis). A
+      // flat 0.3 - NoL, doubled, gave skin turning from the key 6x its
+      // direct light at the terminator, and its own surface the nearest
+      // to the light (0 mm) took it all: a hard light band across the far
+      // cheek and jaw, cut where the map's nearest surface switched to the
+      // nose or cheekbone (the renders' cel-shaded look).
       if (b.irradiance.w > 0.5) {
-        let back = clamp(0.3 - nol, 0.0, 1.0);
-        diffuse += b.irradiance.rgb * skin_transmittance(sh.thickness) * back * mat.p2.z * 2.0 * sh.hair;
+        let back = max(-nol, 0.0);
+        diffuse += b.irradiance.rgb * skin_transmittance(sh.thickness) * back * mat.p2.z
+          * sh.hair * (1.0 - sh.vis);
       }
     }
     diffuse += sh_irradiance(n) * PI * ao_multi(ao, albedo);
@@ -340,7 +406,6 @@ fn fs_main(i: VOut, @builtin(front_facing) ff: bool) -> MainOut {
     spec += (0.85 * env_spec(r1, rough * 0.75) * env_brdf(f0, rough * 0.75, nov) +
              0.15 * env_spec(r1, min(rough * 1.3, 1.0)) * env_brdf(f0, min(rough * 1.3, 1.0), nov)) * so * key_occ;
     let kd = 1.0 - env_brdf(f0, rough, nov).r;
-    let sa = sqrt(max(albedo, vec3f(0.0)));
     if (DEBUG != 0u) {
       var dv = albedo;
       if (DEBUG == 2u) { dv = vec3f(ao_ss); }
@@ -352,9 +417,14 @@ fn fs_main(i: VOut, @builtin(front_facing) ff: bool) -> MainOut {
       o.albedo = vec4f(0.0);
       return o;
     }
+    // Post-scatter albedo: the scatter blurs the light only, the albedo
+    // applies after it, whole. The albedo is photographed skin, which
+    // already shows its light scattered: split around the blur (sqrt
+    // before and after), half its detail was blurred a second time (renders
+    // 19-29% under their photos in the 1.5-4 mm band).
     o.color = vec4f(spec, 1.0);
-    o.irr = vec4f(diffuse / PI * kd * sa, 1.0);
-    o.albedo = vec4f(sa, 1.0);
+    o.irr = vec4f(diffuse / PI * kd, 1.0);
+    o.albedo = vec4f(albedo, 1.0);
     return o;
   }
 
@@ -440,7 +510,10 @@ fn fs_main(i: VOut, @builtin(front_facing) ff: bool) -> MainOut {
   if (r == ROLE_STRAND) {
     // Fiber scattering (Marschner R/TT/TRT, Karis' real-time approximation).
     let t = normalize(i.tan.xyz);
+    // The drawn color stands for many scatterings through the volume; the
+    // fiber's own (absorbing) color tints light that crosses fibers.
     let base = i.nrm;
+    let own = min(base * i.extra.w, vec3f(1.0));
     var color = vec3f(0.0);
     let shift = 0.035;
     // Ambient visibility inside the hair volume (precomputed per guide point).
@@ -454,8 +527,15 @@ fn fs_main(i: VOut, @builtin(front_facing) ff: bool) -> MainOut {
     for (var k = 0u; k < nboxes; k++) {
       let b = frame.boxes[k];
       let l = b.dir.xyz;
-      // Hair: its own volume visibility (below) stands for the fills'.
-      let vis = box_visible(k, sh, 1.0);
+      // Light reaching the fiber's open side (bent normal), wrapped; light
+      // fibers pass it on through the hair as far as they transmit (blond
+      // locks wedged against a shoulder went black from the far side).
+      let open = mix(clamp((dot(bn, l) + 0.35) / 1.35, 0.0, 1.0), 1.0, fwd * fwd);
+      // The key's shadow maps see the head; a fill has none, so hair facing
+      // away from it (the back of the head, from a fill in front) took its
+      // lobes through the skull: the fill reaches as far as the hair opens
+      // toward it.
+      let vis = box_visible(k, sh, open);
       // A softbox's size widens the lobes: a disk of angular radius r spreads
       // the longitudinal angle's sine by a variance of about sin(r)^2 / 4
       // (taken as a point at its center, a 55 degree box lit a thin line).
@@ -481,7 +561,7 @@ fn fs_main(i: VOut, @builtin(front_facing) ff: bool) -> MainOut {
       let h = cos_half * (1.0 + aa * (0.6 - 0.8 * cos_phi));
       let ftt = f_schlick(vec3f(0.0465), cos_td * sqrt(clamp(1.0 - h * h, 0.0, 1.0))).r;
       let fp = (1.0 - ftt) * (1.0 - ftt);
-      let tp = pow(max(base, vec3f(1e-4)), vec3f(sqrt(clamp(1.0 - h * h * aa * aa, 0.0, 1.0)) / (2.0 * cos_td)));
+      let tp = pow(max(own, vec3f(1e-4)), vec3f(sqrt(clamp(1.0 - h * h * aa * aa, 0.0, 1.0)) / (2.0 * cos_td)));
       let ntt = exp(-3.65 * cos_phi - 3.98);
       s += mtt * ntt * fp * tp;
       // TRT
@@ -489,31 +569,27 @@ fn fs_main(i: VOut, @builtin(front_facing) ff: bool) -> MainOut {
       let mtrt = exp(-0.5 * pow(sl + sv - 4.0 * shift, 2.0) / btrt) / sqrt(2.0 * PI * btrt);
       let ftrt = f_schlick(vec3f(0.0465), cos_td * 0.5).r;
       let fptrt = (1.0 - ftrt) * (1.0 - ftrt) * ftrt;
-      let tptrt = pow(max(base, vec3f(1e-4)), vec3f(0.8 / cos_td));
+      let tptrt = pow(max(own, vec3f(1e-4)), vec3f(0.8 / cos_td));
       let ntrt = exp(17.0 * cos_phi - 16.78);
       s += mtrt * ntrt * fptrt * tptrt;
       // Multiple scattering inside the hair volume (soft, colored, attenuated by depth).
       // Multiple scattering inside the volume: colored, soft, dimmed with the
       // depth the light travels through hair (deep shadow).
       let ms = base * (0.55 + 0.45 * sqrt(clamp(1.0 - sl * sl, 0.0, 1.0))) / PI;
-      // Light reaching the fiber's open side (bent normal), wrapped; light
-      // fibers pass it on through the hair as far as they transmit (blond
-      // locks wedged against a shoulder went black from the far side).
-      let open = mix(clamp((dot(bn, l) + 0.35) / 1.35, 0.0, 1.0), 1.0, fwd * fwd);
       // Light that crossed n fibers to get here is tinted by the fiber color
       // n times (deep hair turns darker and more saturated): n from the
       // deep shadow's transmittance through translucent fibers.
       var tint = vec3f(1.0);
       if (b.irradiance.w > 0.5) {
         let layers = min(-log(max(sh.hair, 1e-3)) / max(1.0 - fwd, 0.05), 3.0);
-        tint = pow(max(base, vec3f(1e-3)), vec3f(0.5 * layers));
+        tint = pow(max(own, vec3f(1e-3)), vec3f(0.5 * layers));
       }
       color += b.irradiance.rgb * (s * vis + ms * tint * mix(0.12, 1.0, vis) * open * mix(hao, 1.0, vis));
     }
     let nf = normalize(v - t * dot(v, t));
     // Ambient deep in the volume crossed fibers too (layers from visibility).
     let amb_layers = min(-log(max(i.uv.y, 1e-3)) * 2.0, 3.0);
-    color += base * pow(max(base, vec3f(1e-3)), vec3f(0.5 * amb_layers)) * sh_irradiance(bn) * hao * ao_ss;
+    color += base * pow(max(own, vec3f(1e-3)), vec3f(0.5 * amb_layers)) * sh_irradiance(bn) * hao * ao_ss;
     // Sheen: the studio reflected along the fibers (primary lobe, colorless).
     let rr = reflect(-v, nf);
     color += env_spec(rr, hr) * 0.06 * hao * pow(1.0 - abs(dot(t, rr)), 2.0);
@@ -546,7 +622,30 @@ fn fs_main(i: VOut, @builtin(front_facing) ff: bool) -> MainOut {
   }
   color += dif * sh_irradiance(n) * ao_multi(ao, dif);
   let rr = reflect(-v, n);
-  color += env_spec(rr, rough) * env_brdf(f0, rough, nov) * spec_occ(nov, ao, rough);
+  // Anisotropic highlight (KHR_materials_anisotropy, rotation 0: roughness
+  // raised along the tangent), lit as the Khronos sample viewer does: the
+  // prefiltered studio along the normal bent toward the one the view sees
+  // across the tangent.
+  var rn = n;
+  if (mat.p2.w > 0.0 && r == ROLE_PBR) {
+    let tf = tangent_frame(n, i.tan, i.world, i.uv);
+    let at = normalize(tf.t - n * dot(n, tf.t) + vec3f(1e-6));
+    let an = cross(cross(at, v), at);
+    let bend = 1.0 - mat.p2.w * (1.0 - rough);
+    let b2 = bend * bend;
+    rn = normalize(mix(an, n, b2 * b2) + n * 1e-4);
+  }
+  color += env_spec(reflect(-v, rn), rough) * env_brdf(f0, rough, nov) * spec_occ(nov, ao, rough);
+  // Fiber sheen (KHR_materials_sheen): the layer under it loses what the
+  // sheen reflects (its albedo scaling), the sheen takes the studio at its
+  // own roughness.
+  let sheen_c = mat.sheen.rgb;
+  let sheen_max = max(max(sheen_c.r, sheen_c.g), sheen_c.b);
+  if (sheen_max > 0.0 && r == ROLE_PBR) {
+    let sr = mat.sheen.w;
+    let e = sheen_albedo(nov, sr);
+    color = color * (1.0 - sheen_max * e) + env_spec(rr, sr) * sheen_c * e * spec_occ(nov, ao, sr);
+  }
   if (mat.p2.x > 0.0) {
     // Clearcoat (wet teeth/tongue).
     let fc = f_schlick(vec3f(0.04), nov) * mat.p2.x;

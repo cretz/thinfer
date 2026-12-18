@@ -26,6 +26,14 @@ pub const TAG_LEN: usize = 16;
 /// One job's (or session's) key. Zeroed on drop and never rendered by `Debug`.
 pub struct JobKey(Zeroizing<[u8; KEY_LEN]>);
 
+/// A copy for one use (the server's per-run copy of a held key); zeroed on
+/// drop like the original.
+impl Clone for JobKey {
+    fn clone(&self) -> Self {
+        Self(Zeroizing::new(*self.0))
+    }
+}
+
 impl std::fmt::Debug for JobKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("JobKey(<redacted>)")

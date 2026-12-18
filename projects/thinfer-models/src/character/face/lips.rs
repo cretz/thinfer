@@ -73,6 +73,16 @@ pub fn seal_corners(data: &AnnyData, verts: &[V3]) -> Vec<(u32, V3)> {
                             .map(|t| (z, orig[1] + t))
                     })
                     .collect();
+                // A gap is seen past the lips' edge: the depth jumps from one
+                // ray to the next. The corner's own groove deepens smoothly
+                // and is no gap (counted as one, it never closed, and each
+                // pass squeezed the corner's skin into a fold).
+                let edge = hits
+                    .windows(2)
+                    .any(|w| (w[1].0 - w[0].0) < 1.5 * STEP && (w[1].1 - w[0].1).abs() > INSIDE);
+                if !edge {
+                    continue;
+                }
                 let front = hits.iter().map(|h| h.1).fold(f64::MAX, f64::min);
                 let (mut lo, mut hi) = (f64::MAX, f64::MIN);
                 for &(z, y) in &hits {

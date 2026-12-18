@@ -22,7 +22,7 @@ use thinfer_core::onnx::proto::{Graph, TensorData};
 
 use super::dinov2;
 use super::graph::{Builder, Safetensors, Tensors, err};
-use crate::anny::geom::{TriBvh, V3, add, norm, scale, sub};
+use crate::anny::geom::{TriBvh, V3, add, inverse, mat_vec, norm, scale, sub};
 use crate::faceswap::image::Image;
 
 /// Scalp UV grid side.
@@ -120,7 +120,7 @@ impl Template {
 
 /// A pinhole camera on the template's canonical frame: `x_cam = R x + t`,
 /// pixels `K` over a `size` square.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     pub r: [[f64; 3]; 3],
     pub t: V3,
@@ -129,6 +129,28 @@ pub struct Camera {
 }
 
 impl Camera {
+    /// This camera on another frame, one whose points `x` are `a x` in
+    /// this camera's (`r` then carries `a`'s scale: only `project` holds).
+    pub fn on_frame(&self, a: [[f64; 3]; 3]) -> Self {
+        let r = std::array::from_fn(|i| {
+            std::array::from_fn(|j| (0..3).map(|k| self.r[i][k] * a[k][j]).sum())
+        });
+        Self { r, ..*self }
+    }
+
+    /// This camera's pixels scaled to a `size` square.
+    pub fn resized(&self, size: usize) -> Self {
+        let mut c = *self;
+        let k = size as f64 / self.size as f64;
+        for r in 0..2 {
+            for col in 0..3 {
+                c.k[r][col] *= k;
+            }
+        }
+        c.size = size;
+        c
+    }
+
     pub fn project(&self, x: V3) -> ([f64; 2], f64) {
         let c: V3 = std::array::from_fn(|i| {
             self.r[i][0] * x[0] + self.r[i][1] * x[1] + self.r[i][2] * x[2] + self.t[i]
@@ -143,9 +165,21 @@ impl Camera {
         )
     }
 
-    /// The camera's position: `-R^T t`.
+    /// The camera's position: `-R^-1 t` (`r` may carry a scale, so not
+    /// its transpose).
     pub fn position(&self) -> V3 {
-        std::array::from_fn(|j| -(0..3).map(|i| self.r[i][j] * self.t[i]).sum::<f64>())
+        scale(mat_vec(&inverse(&self.r), self.t), -1.0)
+    }
+
+    /// The (unit) direction from [`Self::position`] through pixel `px`.
+    pub fn ray(&self, px: [f64; 2]) -> V3 {
+        let c = [
+            (px[0] - self.k[0][2]) / self.k[0][0],
+            (px[1] - self.k[1][2]) / self.k[1][1],
+            1.0,
+        ];
+        let d = mat_vec(&inverse(&self.r), c);
+        scale(d, 1.0 / norm(d))
     }
 
     /// `ScalpConditioner.camera_vector`: R, t / 1000, the intrinsics over the size.
@@ -1186,7 +1220,9 @@ const CURL_CLEAR: f64 = 0.2;
 /// [`reconstruct`] from seeded noise; the follicles that grow hair, curled
 /// from `bank` to the network's curl, then refined to the photo's hair
 /// (`parse`: the photo's face-parse classes per pixel). `curl_gain` scales
-/// the network's curl (0: the hair is known straight, no curls added).
+/// the network's curl (0: the hair is known straight, no curls added);
+/// `min_curl` (radians) is the least any strand gets (the photo measured
+/// curls the network did not draw).
 #[allow(clippy::too_many_arguments)]
 pub async fn from_photo<T: Tensors + ?Sized>(
     backend: &Arc<WgpuBackend>,
@@ -1199,6 +1235,7 @@ pub async fn from_photo<T: Tensors + ?Sized>(
     lm3d: &[V3; 68],
     seed: u64,
     curl_gain: f32,
+    min_curl: f32,
 ) -> Result<super::safehair_refine::Refined, OnnxError> {
     let view = PhotoView::new(photo, lm2d, lm3d);
     let (img, cam) = reframe(&view.sq, &view.cam);
@@ -1213,7 +1250,7 @@ pub async fn from_photo<T: Tensors + ?Sized>(
         .zip(&d.occ)
         .zip(&d.desc)
         .filter(|((_, o), _)| **o > TAU_OCC)
-        .map(|((p, _), desc)| (p.to_vec(), desc[1] * curl_gain))
+        .map(|((p, _), desc)| (p.to_vec(), (desc[1] * curl_gain).max(min_curl)))
         .unzip();
     let bvh = TriBvh::new(&t.head, &t.head_tris);
     let vn = vertex_normals(&t.head, &t.head_tris);
@@ -1382,6 +1419,8 @@ fn refine_to_photo(
     // nothing pushes strands out of it (as outside the hair) nor counts them
     // there against the fit.
     let body = mask(&|c| c != 0 && c != class::HAIR);
+    let bare = mask(&|c| c != 0 && c != class::HAIR && c != class::NONE);
+    let empty = mask(&|c| c == 0);
     let gray: Vec<f32> = sq
         .data
         .chunks_exact(3)
@@ -1389,7 +1428,7 @@ fn refine_to_photo(
         .collect();
     let t0 = std::time::Instant::now();
     let (theta, conf) = rf::gabor(&gray, side, side, &hair);
-    let cues = rf::cues(side, &hair, &face, &body, &theta, &conf);
+    let cues = rf::cues(side, &hair, &face, &body, &bare, &empty, &theta, &conf);
     let t1 = std::time::Instant::now();
     let depth = rf::depth(cam, head.bvh);
     let tg = rf::Target::new(&cues, cam, depth);

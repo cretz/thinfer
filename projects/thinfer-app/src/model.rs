@@ -377,6 +377,14 @@ pub const ARCFACE: thinfer_core::manifest::FileRef =
 /// 2DFAN4 68-point face landmarks (character likeness).
 pub const FAN68: thinfer_core::manifest::FileRef =
     thinfer_core::manifest::FileRef::new("facefusion/models-3.0.0", "2dfan4.onnx");
+/// MediaPipe Face Mesh V2 (478 points: the lids' contours and the irises;
+/// character likeness), Google's model as ONNX (Apache-2.0) from a third
+/// party's repo: pinned to the revision checked against Google's.
+pub const FACE_MESH: thinfer_core::manifest::FileRef = thinfer_core::manifest::FileRef::pinned(
+    "fernandotonon/QtMeshEditor-facemesh-onnx",
+    "face_landmarks.onnx",
+    "32714088ed9830a98df6ee653ad406a3b83ef014",
+);
 /// BiSeNet face parsing (character likeness).
 pub const FACE_PARSER: thinfer_core::manifest::FileRef =
     thinfer_core::manifest::FileRef::new("facefusion/models-3.0.0", "bisenet_resnet_34.onnx");
@@ -384,6 +392,13 @@ pub const FACE_PARSER: thinfer_core::manifest::FileRef =
 /// shape from its identity (character likeness).
 pub const MICA: thinfer_core::manifest::FileRef =
     thinfer_core::manifest::FileRef::new("alexnasa/pixel3dmm", "mica.tar");
+/// LAM Audio2Expression (wav2vec 2.0 and the face decoder, a torch
+/// checkpoint inside the tar): speech to the face's ARKit units (character
+/// motion with a voice).
+pub const LAM_A2E: thinfer_core::manifest::FileRef =
+    thinfer_core::manifest::FileRef::new("3DAIGC/LAM_audio2exp", "LAM_audio2exp_streaming.tar");
+/// The checkpoint's path inside [`LAM_A2E`].
+pub const LAM_A2E_ENTRY: &str = "pretrained_models/lam_audio2exp_streaming.tar";
 /// Pixel3DMM's UV network: per pixel of a face crop, the FLAME UV it shows
 /// (dense correspondences refining MICA's shape; character likeness).
 pub const PIXEL3DMM_UV: thinfer_core::manifest::FileRef =

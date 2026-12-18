@@ -23,10 +23,26 @@ pub struct Texel {
     pub w: [f64; 3],
 }
 
-/// Every skin texel (rendered skin triangles, group 0) on its atlas sheet.
+/// Every skin texel (rendered skin triangles, group 0) on its atlas sheet,
+/// each pixel once: where triangles' slack overlaps (their shared edges), the
+/// triangle it lies most inside owns it. Emitted once per triangle, a pixel
+/// on an edge took every in-place blend twice (a paint, a photo, a tint):
+/// the mesh's wireframe drawn into the skin.
 pub fn skin_texels(data: &AnnyData, body: &Body, atlas: &SkinAtlas) -> Vec<Texel> {
     let normals = vertex_normals(&body.vertices, &data.tris);
-    let mut out = Vec::new();
+    let mut out: Vec<Texel> = Vec::new();
+    // Per sheet pixel: the owning texel's index in `out` and how far inside
+    // its triangle it lies (least barycentric).
+    let mut owner: Vec<Vec<(u32, f64)>> = [Sheet::Body, Sheet::Head]
+        .map(|sh| {
+            let (w, h) = atlas.size(sh);
+            vec![(u32::MAX, f64::NEG_INFINITY); w as usize * h as usize]
+        })
+        .into();
+    let slot = |sh: Sheet| match sh {
+        Sheet::Body => 0,
+        Sheet::Head => 1,
+    };
     for (i, t) in data.tris.iter().enumerate() {
         if data.tri_group[i] != 0 {
             continue;
@@ -75,7 +91,7 @@ pub fn skin_texels(data: &AnnyData, body: &Body, atlas: &SkinAtlas) -> Vec<Texel
                     n = add(n, scale(normals[t[k] as usize], w[k]));
                 }
                 let l = norm(n).max(1e-12);
-                out.push(Texel {
+                let texel = Texel {
                     sheet,
                     x,
                     y,
@@ -83,7 +99,16 @@ pub fn skin_texels(data: &AnnyData, body: &Body, atlas: &SkinAtlas) -> Vec<Texel
                     n: scale(n, 1.0 / l),
                     tri: i as u32,
                     w,
-                });
+                };
+                let inside = a.min(b).min(c);
+                let cell = &mut owner[slot(sheet)][y as usize * sw as usize + x as usize];
+                if cell.0 == u32::MAX {
+                    *cell = (out.len() as u32, inside);
+                    out.push(texel);
+                } else if inside > cell.1 {
+                    cell.1 = inside;
+                    out[cell.0 as usize] = texel;
+                }
             }
         }
     }
@@ -144,6 +169,7 @@ pub const EYEBALL_RADIUS: f64 = 0.012;
 pub fn eyeballs(eyes: &[Eye], look: Look) -> Layer {
     let (rings, segs) = (24u32, 32u32);
     let mut l = Layer {
+        motion: None,
         name: "eyes".into(),
         positions: Vec::new(),
         uvs: Vec::new(),
@@ -183,20 +209,6 @@ pub fn eyeballs(eyes: &[Eye], look: Look) -> Layer {
         }
     }
     l
-}
-
-/// Where a point of an eye's own texture square (`u, v` in `[0, 1]`, the
-/// layer's v-up UVs) lies on its eyeball ([`eyeballs`]' layout inverted):
-/// the unit direction from the eye's center, None past the texture's edge.
-pub fn eyeball_dir(e: &Eye, u: f64, v: f64) -> Option<V3> {
-    let (dx, dy) = (u - 0.5, 0.5 - v);
-    let r = 2.0 * dx.hypot(dy);
-    let th = r * std::f64::consts::PI * EYEBALL_RADIUS / e.radius;
-    if r >= 1.0 || th > std::f64::consts::PI {
-        return None;
-    }
-    let ph = dy.atan2(dx);
-    Some([th.sin() * ph.cos(), -th.cos(), th.sin() * ph.sin()])
 }
 
 /// Ambient occlusion: rays per texel, how far they look (m), and the floor

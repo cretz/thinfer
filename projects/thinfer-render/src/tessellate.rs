@@ -26,7 +26,10 @@ pub fn phong(m: &Mesh) -> Mesh {
         normals: m.normals.clone(),
         uvs: m.uvs.clone(),
         tangents: m.tangents.clone(),
+        colors: m.colors.clone(),
         indices: Vec::with_capacity(m.indices.len() * 4),
+        // Tessellated meshes are drawn still (animated ones upload untessellated).
+        bind: None,
     };
     let mut mid: HashMap<(u32, u32), u32> = HashMap::new();
     let mut edge = |a: u32, b: u32, out: &mut Mesh| -> u32 {
@@ -47,6 +50,9 @@ pub fn phong(m: &Mesh) -> Mesh {
         let t: Vec3 = (ta.truncate() + tb.truncate()).normalize_or_zero();
         out.tangents
             .push(t.extend(if ta.w != 0.0 { ta.w } else { tb.w }));
+        if !m.colors.is_empty() {
+            out.colors.push(0.5 * (m.colors[ia] + m.colors[ib]));
+        }
         mid.insert(key, i);
         i
     };

@@ -7,7 +7,7 @@ struct GuidePoint {
   pos: vec4f,   // xyz, ribbon (clump) width
   side: vec4f,  // across direction, texture column u
   color: vec4f, // linear fiber color, ambient visibility
-  bent: vec4f,  // bent normal
+  bent: vec4f,  // bent normal, guide length (m)
 }
 
 struct Hair {
@@ -15,6 +15,9 @@ struct Hair {
   children: u32,   // fibers per guide
   fiber: f32,      // fiber width (m)
   spread: f32,     // clump radius / ribbon half width
+  curl: vec4f,     // coil period along the hair, coil radius (m); 0 straight; palette size
+  tint: vec4f,     // fiber color scale (rgb)
+  palette: array<vec4f, 8>, // strand colors over their mean (a fiber takes one)
 }
 
 @group(3) @binding(0) var<storage, read> guide_pts: array<GuidePoint>;
@@ -64,6 +67,22 @@ fn strand_vertex(vi: u32, ii: u32, shadow: bool) -> VOut {
     let wav = 0.15 * gp.pos.w * t_along * sin(t_along * 9.0 + hash_u(guide, child, 37u) * 6.28);
     p += side * (cos(ang) * rad + wav) + bin * (sin(ang) * rad);
   }
+  // Curly hair: every fiber coils around its place in the lock, each in its
+  // own phase (a lock's hairs do not turn in step), the coil growing in
+  // over its first quarter turn (the follicle's own curve sets the coil
+  // from the scalp; grown in over a whole period, short coily hair, under
+  // two periods long, hung as a straight fringe at the hairline). Its own
+  // direction (the coil's) faces its ribbon and shades it.
+  var fdir = tdir;
+  // Radius 0: the guides draw the curl themselves; fibers follow their lock.
+  if (hair.curl.x > 0.0 && hair.curl.y > 0.0) {
+    let s = t_along * gp.bent.w;
+    let ph = 2.0 * PI * (s / hair.curl.x + hash_u(guide, child, 71u));
+    let grow = smoothstep(0.0, 0.25 * hair.curl.x, s);
+    let r = hair.curl.y * grow;
+    p += (side * cos(ph) + bin * sin(ph)) * r;
+    fdir = normalize(tdir + (bin * cos(ph) - side * sin(ph)) * (r * 2.0 * PI / hair.curl.x));
+  }
   // Facing direction and the size of one pixel (texel) at the fiber.
   var view_dir: vec3f;
   var px: f32;
@@ -78,7 +97,7 @@ fn strand_vertex(vi: u32, ii: u32, shadow: bool) -> VOut {
   let fiber = hair.fiber * taper;
   // Past its end a fiber has no width at all (not the pixel minimum).
   let w = max(fiber, px) * step(t_along, len_c);
-  let wdir = normalize(cross(tdir, view_dir) + vec3f(1e-7));
+  let wdir = normalize(cross(fdir, view_dir) + vec3f(1e-7));
   p += wdir * across[corner] * 0.5 * w;
   var o: VOut;
   if (shadow) {
@@ -93,18 +112,31 @@ fn strand_vertex(vi: u32, ii: u32, shadow: bool) -> VOut {
   // Locks differ a little in brightness (+-15%): at +-30% each guide read
   // as a painted bar down the hanging hair.
   let clump = 0.85 + 0.3 * hash_u(guide, 0u, 53u);
-  o.nrm = mix(c0, c1, f32(along[corner])) * clump * (0.8 + 0.4 * hash_u(guide, child, 51u));
+  // Each lock one of the photo's strand colors (over their mean: the guide
+  // keeps its own shade), its fibers a little brightness spread. Per fiber
+  // the colors drew hay: fine-scale contrast 1.9x the photo's (sP), the
+  // lock scale 0.6-0.8x (hairspec).
+  let np = u32(hair.curl.z);
+  var own = vec3f(0.8 + 0.4 * hash_u(guide, child, 51u));
+  if (np > 0u) {
+    own *= hair.palette[min(u32(hash_u(guide, 0u, 57u) * f32(np)), np - 1u)].rgb;
+  }
+  o.nrm = mix(c0, c1, f32(along[corner])) * clump * own * hair.tint.rgb;
   // uv.x: a per-fiber id (stochastic coverage seed), uv.y: hair ambient visibility.
   let b0 = guide_pts[base + seg].bent.xyz;
   let b1 = guide_pts[base + min(seg + 1u, hair.points - 1u)].bent.xyz;
-  o.extra = vec4f(normalize(mix(b0, b1, f32(along[corner])) + vec3f(1e-6)), 0.0);
+  // extra.w: the fiber's own color over the drawn one (the scatter gain
+  // and a solve's tint taken back out: light crossing a fiber once is
+  // tinted by what it absorbs).
+  let lift = max(hair.curl.w * dot(hair.tint.rgb, vec3f(1.0 / 3.0)), 1e-3);
+  o.extra = vec4f(normalize(mix(b0, b1, f32(along[corner])) + vec3f(1e-6)), 1.0 / lift);
   let ao0 = guide_pts[base + seg].color.a;
   let ao1 = guide_pts[base + min(seg + 1u, hair.points - 1u)].color.a;
   o.uv = vec2f(bitcast<f32>((guide * 131u + child) | 0x3f800000u), mix(ao0, ao1, f32(along[corner])));
   // Roots leave the scalp as single hairs, not a cut edge: coverage grows in
   // over the first stretch of the fiber.
   let root = smoothstep(0.0, ROOT_FADE, t_along);
-  o.tan = vec4f(tdir, root * fiber / max(w, 1e-12));
+  o.tan = vec4f(fdir, root * fiber / max(w, 1e-12));
   return o;
 }
 

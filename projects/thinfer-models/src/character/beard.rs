@@ -199,6 +199,9 @@ pub fn build(
             for (sgn, u) in [(-1.0, 0.0), (1.0, 1.0)] {
                 cards.positions.push(add(q, scale(side, sgn * half)));
                 cards.normals.push(nrm);
+                // Across the strand, as the card's u runs (the head hair's
+                // convention): renderers grow fibers along the cards.
+                cards.tangents.push(side);
                 // Layer UVs are v-up (flipped on export); the strand
                 // texture has its roots at the image's top row. A beard's
                 // short card skips the strands' dense, darkened roots (dots

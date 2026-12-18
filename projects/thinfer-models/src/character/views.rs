@@ -832,6 +832,7 @@ pub async fn generate(
     photo: &Image,
     noise: Noise,
     trace: Option<&mut Trace>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<Image>, OnnxError> {
     let n_lat = N_VIEWS * LATENT_CH * LATENT * LATENT;
     let mut draws = 0usize;
@@ -905,6 +906,9 @@ pub async fn generate(
         )
         .await?;
         for i in 0..STEPS {
+            if cancelled() {
+                return Err(OnnxError::Cancelled);
+            }
             let temb = time_sinusoid(ddim.timesteps[i] as f64).repeat(BATCH);
             let sample = [x.as_slice(), x.as_slice()].concat();
             let eps = run1(

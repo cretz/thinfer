@@ -6,6 +6,7 @@
 //! a root left floating or buried shows).
 
 use super::graph::{Safetensors, Tensors};
+use super::safehair::Camera;
 use crate::anny::geom::{M3, V3, add, dot, mat_vec, norm, scale, sub};
 
 /// Strands and the head they were grown on, in Anny's axes (-y front, z up,
@@ -18,6 +19,64 @@ pub struct Groom {
     pub colors: Vec<[f32; 3]>,
     pub head: Vec<V3>,
     pub head_tris: Vec<[u32; 3]>,
+    /// The photo the strands were fitted to, when they were.
+    pub photo: Option<GroomPhoto>,
+}
+
+/// What the photo a groom was fitted to shows, in the groom's frame: where
+/// it saw the hair (there the strands already hang as the hair rests), and
+/// where it saw no hair in front of the body or the background.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroomPhoto {
+    /// Groom frame to pixels at `res` (camera z in millimetres).
+    pub cam: Camera,
+    /// The camera's position, groom frame.
+    pub eye: V3,
+    pub res: usize,
+    /// What each pixel shows.
+    pub px: Vec<PhotoPx>,
+    /// The fit's head and torso nearest surface per pixel (camera z, mm;
+    /// infinity where nothing).
+    pub depth: Vec<f64>,
+}
+
+/// What a photo pixel shows, as far as hair goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhotoPx {
+    /// Outside what the face parse looked at.
+    Unknown,
+    Hair,
+    /// The body or clothes, no hair in front.
+    Body,
+    /// The background, no hair in front.
+    Empty,
+}
+
+/// A point within this (mm) behind the head's or torso's nearest surface
+/// still counts as seen (the fit's own `DEPTH_SLACK` + `FRONT_SLACK`).
+const SEEN_SLACK: f64 = 13.0;
+
+impl GroomPhoto {
+    /// The pixel `p` (groom frame) lands on, and its camera z (mm).
+    fn look(&self, p: V3) -> Option<(usize, f64)> {
+        let (px, z) = self.cam.project(p);
+        let (x, y) = (px[0].floor(), px[1].floor());
+        let n = self.res as f64;
+        (x >= 0.0 && y >= 0.0 && x < n && y < n && z > 0.0)
+            .then(|| (y as usize * self.res + x as usize, z))
+    }
+
+    /// Whether the photo saw `p` as hair: on its hair and not behind the
+    /// head or torso.
+    pub fn seen(&self, p: V3) -> bool {
+        self.look(p)
+            .is_some_and(|(i, z)| self.px[i] == PhotoPx::Hair && z <= self.depth[i] + SEEN_SLACK)
+    }
+
+    /// What the photo shows where `p` lands.
+    pub fn at(&self, p: V3) -> PhotoPx {
+        self.look(p).map_or(PhotoPx::Unknown, |(i, _)| self.px[i])
+    }
 }
 
 /// `p -> s R p + t`.
@@ -109,6 +168,7 @@ impl Groom {
             colors,
             head,
             head_tris,
+            photo: None,
         })
     }
 

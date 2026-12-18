@@ -44,6 +44,17 @@ const JITTER: f64 = 0.08;
 pub const GAIN: f32 = 1.3;
 
 impl Bank {
+    /// The curl (mean turn, radians) at quantile `q` of the bank's own real
+    /// strands: 0 its straightest, 1 its tightest.
+    pub fn curl_at(&self, q: f64) -> f32 {
+        let mut c = self.curl.clone();
+        c.sort_by(f32::total_cmp);
+        match c.len() {
+            0 => 0.0,
+            n => c[(q.clamp(0.0, 1.0) * (n - 1) as f64).round() as usize],
+        }
+    }
+
     /// From the bank's `.npz` (`length`, `curl`, `res` f16, `sigma`).
     pub fn from_npz(bytes: &[u8]) -> Result<Self, String> {
         let z = ZipArchive::new(bytes).map_err(|e| format!("curl bank: {e:?}"))?;

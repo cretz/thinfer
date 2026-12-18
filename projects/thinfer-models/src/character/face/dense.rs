@@ -46,7 +46,92 @@ const EYE_GROUPS: [(&str, &str); 2] = [("helper-l-eye", "LeftEye"), ("helper-r-e
 
 /// Per-vertex offsets (m) that put `base`'s face onto the FLAME head
 /// `flame` (`faces` its triangles). Zero away from the head.
-pub fn deform(data: &AnnyData, base: &[V3], flame: &[V3], faces: &[[u32; 3]]) -> Vec<V3> {
+///
+/// The same transfer of the mirrored head, mirrored back, averaged in
+/// (`flame_mirror`: each FLAME vertex's mirror twin): the correspondence
+/// is not exactly symmetric, and FLAME's symmetric mean head came over with
+/// its nose 0.7 mm to one side. The person's own asymmetry is kept; only
+/// the transfer's is cancelled.
+pub fn deform(
+    data: &AnnyData,
+    base: &[V3],
+    flame: &[V3],
+    faces: &[[u32; 3]],
+    flame_mirror: &[usize],
+) -> Vec<V3> {
+    let mirror = |p: V3| [-p[0], p[1], p[2]];
+    let ahead = deform_once(data, base, flame, faces);
+    let flipped: Vec<V3> = flame_mirror.iter().map(|&j| mirror(flame[j])).collect();
+    let back = deform_once(data, base, &flipped, faces);
+    let base_mirror = mirror_map(base);
+    ahead
+        .iter()
+        .zip(&base_mirror)
+        .map(|(a, &j)| scale(add(*a, mirror(back[j])), 0.5))
+        .collect()
+}
+
+/// Each point's mirror twin across x = 0: the point nearest its mirror
+/// image (`pts` symmetric about x = 0, as Anny's and FLAME's heads are).
+pub fn mirror_map(pts: &[V3]) -> Vec<usize> {
+    let n = pts.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for p in pts {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    // Cells holding about one point each, x symmetric about 0.
+    let ext: f64 = (0..3).map(|k| (hi[k] - lo[k]).max(1e-9)).product();
+    let cell = (ext / n as f64).cbrt();
+    let xr = lo[0].abs().max(hi[0].abs());
+    let org = [-xr, lo[1], lo[2]];
+    let key =
+        |p: V3| -> [i64; 3] { std::array::from_fn(|k| ((p[k] - org[k]) / cell).floor() as i64) };
+    let mut grid: std::collections::HashMap<[i64; 3], Vec<usize>> =
+        std::collections::HashMap::new();
+    for (i, p) in pts.iter().enumerate() {
+        grid.entry(key(*p)).or_default().push(i);
+    }
+    pts.iter()
+        .map(|p| {
+            let q = [-p[0], p[1], p[2]];
+            let c = key(q);
+            let mut best = (f64::INFINITY, 0usize);
+            // Rings of cells outward until one holds a point and no
+            // nearer cell is left unsearched.
+            for r in 0i64.. {
+                for dx in -r..=r {
+                    for dy in -r..=r {
+                        for dz in -r..=r {
+                            if dx.abs().max(dy.abs()).max(dz.abs()) != r {
+                                continue;
+                            }
+                            if let Some(vs) = grid.get(&[c[0] + dx, c[1] + dy, c[2] + dz]) {
+                                for &v in vs {
+                                    let d = norm(sub(pts[v], q));
+                                    if d < best.0 {
+                                        best = (d, v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if best.0 <= r as f64 * cell {
+                    break;
+                }
+            }
+            best.1
+        })
+        .collect()
+}
+
+fn deform_once(data: &AnnyData, base: &[V3], flame: &[V3], faces: &[[u32; 3]]) -> Vec<V3> {
     let nv = base.len();
     let at = |t: u32, b: [f32; 3]| -> V3 {
         faces[t as usize]
@@ -57,12 +142,22 @@ pub fn deform(data: &AnnyData, base: &[V3], flame: &[V3], faces: &[[u32; 3]]) ->
             })
     };
     let targets: Vec<V3> = FLAME_CORR.iter().map(|&(_, t, b, _)| at(t, b)).collect();
-    // Similarity FLAME -> base on the stable points.
+    // Similarity FLAME -> base on the stable points, and their mirror
+    // images: both heads are symmetric about x = 0, so the placement keeps
+    // the face square to the head (no turn about the vertical or forward
+    // axis; the person's own asymmetry is still pulled in below). On the
+    // points alone, the forehead and nose barely held the turn: the
+    // transferred nose and mouth went 1.1 and 1.3 mm opposite ways against
+    // the jaw, and the renders' noses sat 2-3% of the face's width aside.
+    let mirror = |p: V3| [-p[0], p[1], p[2]];
     let (src, dst): (Vec<V3>, Vec<V3>) = FLAME_CORR
         .iter()
         .zip(&targets)
         .filter(|(c, _)| c.3)
-        .map(|(c, p)| (*p, base[c.0 as usize]))
+        .flat_map(|(c, p)| {
+            let q = base[c.0 as usize];
+            [(*p, q), (mirror(*p), mirror(q))]
+        })
         .unzip();
     let (s, r, t) = similarity(&src, &dst);
     let place = |p: V3| add(scale(mat_vec(&r, p), s), t);
@@ -206,9 +301,8 @@ fn carry(data: &AnnyData, base: &[V3], r: &Region, out: &mut [V3]) {
 /// space cannot follow them: per free skin vertex, the offset that brings
 /// it onto its pixels in every photo at that photo's camera and expression
 /// (`posed[photo]`, `cameras[photo]`), smoothed by the same bending energy
-/// as [`deform`] at `stiff`. Correspondences missing their vertex by more
-/// than three times the median are outliers. Offsets per vertex, the rest
-/// of the head carried along.
+/// as [`deform`] at `stiff`, keeping the correspondences `trust` keeps.
+/// Offsets per vertex, the rest of the head carried along.
 pub fn refine(
     data: &AnnyData,
     base: &[V3],
@@ -216,6 +310,7 @@ pub fn refine(
     cameras: &[Camera],
     dense: &[Dense],
     stiff: f64,
+    trust: Trust,
 ) -> Vec<V3> {
     let r = region(data, base);
     let m = r.free.len();
@@ -225,7 +320,7 @@ pub fn refine(
         .iter()
         .zip(cameras)
         .zip(dense)
-        .zip(inliers(posed, cameras, dense))
+        .zip(inliers(posed, cameras, dense, trust))
     {
         for (&(v, px), ok) in d.iter().zip(keep) {
             let i = r.loc[v as usize];
@@ -281,14 +376,28 @@ pub fn refine(
     out
 }
 
-/// Per photo, which correspondences are inliers: missing their vertex by
-/// at most three times the median miss.
-fn inliers(posed: &[Vec<V3>], cameras: &[Camera], dense: &[Dense]) -> Vec<Vec<bool>> {
+/// Which correspondences a refinement keeps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trust {
+    /// Matched features, some wrong: those missing their vertex by more
+    /// than three times the median miss are dropped.
+    Inliers,
+    /// Measured outlines: every one is kept (the largest misses are the
+    /// shape that most needs moving: a jaw outline's 3x-median cut dropped
+    /// the narrow chin, and the fit stalled with it unchanged).
+    All,
+}
+
+/// Per photo, which correspondences `trust` keeps.
+fn inliers(posed: &[Vec<V3>], cameras: &[Camera], dense: &[Dense], trust: Trust) -> Vec<Vec<bool>> {
     posed
         .iter()
         .zip(cameras)
         .zip(dense)
         .map(|((verts, cam), d)| {
+            if trust == Trust::All {
+                return vec![true; d.len()];
+            }
             let miss: Vec<f64> = d
                 .iter()
                 .map(|&(v, px)| {
@@ -304,19 +413,20 @@ fn inliers(posed: &[Vec<V3>], cameras: &[Camera], dense: &[Dense]) -> Vec<Vec<bo
         .collect()
 }
 
-/// Per photo, the inlier correspondences' miss (pixels, RMS) with the
-/// vertices moved by `offsets` (inliers as at no offset).
+/// Per photo, the kept correspondences' miss (pixels, RMS) with the
+/// vertices moved by `offsets` (kept as at no offset).
 pub fn residual_px(
     posed: &[Vec<V3>],
     cameras: &[Camera],
     dense: &[Dense],
     offsets: &[V3],
+    trust: Trust,
 ) -> Vec<f64> {
     posed
         .iter()
         .zip(cameras)
         .zip(dense)
-        .zip(inliers(posed, cameras, dense))
+        .zip(inliers(posed, cameras, dense, trust))
         .map(|(((verts, cam), d), keep)| {
             let (mut se, mut n) = (0.0, 0usize);
             for (&(v, px), ok) in d.iter().zip(keep) {

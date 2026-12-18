@@ -13,11 +13,12 @@
 //! so the eye keeps its brightness against the skin.
 
 use super::fit::Camera;
+use super::lids::{self, PhotoEye};
 use super::project::FaceLayer;
 use super::{Photo, class};
-use crate::anny::geom::{TriBvh, add, dot, norm, scale, sub};
+use crate::anny::geom::{TriBvh, add, dot, norm, sub};
 use crate::character::atlas::Sheet;
-use crate::character::surface::{EYEBALL_RADIUS, Eye, Texel, eyeball_dir, texel_ao};
+use crate::character::surface::{EYEBALL_RADIUS, Eye, Texel, texel_ao};
 
 /// The skin read for the color gain: within this many eyeball radii of the
 /// eye's center (the lids and the skin next to them, lit as the eye is).
@@ -55,65 +56,81 @@ pub fn photo_texture(
         .flat_map(|dy| (-span..=span).map(move |dx| (dx, dy)))
         .filter(|&(dx, dy)| ((dx * dx + dy * dy) as f64).sqrt() <= rad)
         .collect();
-    let f = cam.forward();
     let stride = n * eyes.len();
     let mut out = vec![[0u8; 4]; stride * n];
     let mut seen = 0usize;
-    let mut irises = Vec::new();
-    let mut tiles = Vec::new();
+    let mut patches = Vec::new();
+    // The iris's radius in photo pixels.
+    let photo_eyes = PhotoEye::from_mesh(&ph.mesh);
     for (k, e) in eyes.iter().enumerate() {
-        let mut tile: Vec<Option<[u8; 3]>> = vec![None; n * n];
-        for j in 0..n {
-            for i in 0..n {
-                // Layer UVs are v-up (flipped on export): row j is v = 1 - j / n.
-                let (u, v) = (
-                    (i as f64 + 0.5) / n as f64,
-                    1.0 - (j as f64 + 0.5) / n as f64,
-                );
-                let Some(d) = eyeball_dir(e, u, v) else {
-                    continue;
-                };
-                if dot(d, f) >= 0.0 {
+        // The photo's iris (Face Mesh V2) on this eye.
+        let Some((_, _, q)) = lids::matched(e, cam, &photo_eyes) else {
+            continue;
+        };
+        // The photo's eye pixels about this eye's pupil (the face looks
+        // along -Y): its opening reaches ~1.25 eyeball radii to the side.
+        let pupil = cam.project(add(e.center, [0.0, -e.radius, 0.0]));
+        let reach_px = PATCH * e.radius * cam.s;
+        let (x0, x1) = (
+            (pupil[0] - reach_px).floor().max(0.0) as isize,
+            (pupil[0] + reach_px).ceil().min(w as f64 - 1.0) as isize,
+        );
+        let (y0, y1) = (
+            (pupil[1] - reach_px).floor().max(0.0) as isize,
+            (pupil[1] + reach_px).ceil().min(h as f64 - 1.0) as isize,
+        );
+        let mut px = Vec::new();
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let (cx, cy) = (x as f64 + 0.5, y as f64 + 0.5);
+                if (cx - pupil[0]).hypot(cy - pupil[1]) > reach_px
+                    || !reach.iter().all(|(dx, dy)| is_eye(x + dx, y + dy))
+                {
                     continue;
                 }
-                let p = add(e.center, scale(d, e.radius));
-                let q = cam.project(p);
-                let (x, y) = (q[0].floor() as isize, q[1].floor() as isize);
-                let inside = reach.iter().all(|(dx, dy)| is_eye(x + dx, y + dy));
-                if !inside {
-                    continue;
-                }
-                let c = ph.img.sample(q[0] as f32 - 0.5, q[1] as f32 - 0.5);
-                // The socket's shade stays in: no renderer puts the lids' and
-                // lashes' shade back on an eyeball (taken out as the skin's
-                // is, the whites rendered at 1.85x their photo brightness
-                // against the skin, near paper white).
-                let px = [0, 1, 2].map(|ch| {
+                let c = ph.img.sample(x as f32, y as f32);
+                // In the texture's terms (its brightness against the skin);
+                // the whites' color is read where they are unshaded
+                // ([`sclera`]).
+                let c = [0, 1, 2].map(|ch| {
                     let lin = to_linear(c[ch] as f64 / 255.0) * gain[ch];
                     (to_gamma(lin) * 255.0).round() as u8
                 });
-                tile[j * n + i] = Some(px);
-                seen += 1;
+                px.push((cx, cy, c));
             }
         }
-        if tile.iter().all(Option::is_none) {
+        if px.is_empty() {
             continue;
         }
+        seen += px.len();
+        let found = [q.iris[0], q.iris[1], q.radius];
+        // Where the model's pupil lands against the photo's iris (px): the
+        // eye's placement (its gaze moves the iris by up to ~0.2 iris radii).
+        tracing::info!(target: "thinfer::diag", eye = k, pupil_x = pupil[0], pupil_y = pupil[1], iris_x = found[0], iris_y = found[1], "photo eyeball placement");
         // The iris's size on this eyeball's texture (arc from the pupil,
         // laid as [`surface::eyeballs`] lays it), in texels.
         let arc = e.radius * (IRIS_RADIUS / e.radius).asin();
         let expect = 0.5 * arc / (EYEBALL_RADIUS * std::f64::consts::PI) * n as f64;
-        let found = iris(&tile, n, expect, skin);
-        irises.push(found);
-        tiles.push((k, tile, found, expect));
+        patches.push(EyePatch {
+            k,
+            px,
+            iris: found,
+            expect,
+        });
     }
-    // One iris for both eyes: the photos' iris colors pooled into a radial
-    // profile (catchlights, lid and lash pixels dropped), then drawn
-    // centered on each eyeball's axis (gaze is the eye's rotation, not
-    // paint) with one pupil size and one white.
-    let (profile, white) = iris_profile(&tiles, n, skin)?;
-    for (k, _, _, expect) in &tiles {
-        for (j, row) in draw_eye(n, *expect, &profile, white, *k as u64)
+    // One iris for both eyes: the photos' iris colors pooled (catchlights,
+    // lid and lash pixels dropped), then drawn centered on each eyeball's
+    // axis (gaze is the eye's rotation, not paint) with one pupil size and
+    // one white.
+    // The photo's iris radius (px), both eyes' mean.
+    let iris_px = patches.iter().map(|p| p.iris[2]).sum::<f64>() / patches.len().max(1) as f64;
+    let blur = PHOTO_BLUR_PX / iris_px;
+    let pupil = pupil_share(&patches).unwrap_or(PUPIL);
+    let (iris_lin, white) = iris_color(&patches, skin, blur, pupil)?;
+    let irises: Vec<[f64; 3]> = patches.iter().map(|p| p.iris).collect();
+    for p in &patches {
+        let (k, expect) = (p.k, p.expect);
+        for (j, row) in draw_eye(n, expect, pupil, iris_lin, white, k as u64)
             .chunks(n)
             .enumerate()
         {
@@ -124,97 +141,115 @@ pub fn photo_texture(
             }
         }
     }
-    tracing::info!(target: "thinfer::diag", ?gain, ?skin, skin_ao, texels = seen, ?irises, parse_px = ph.parse_px, "photo eyeballs");
+    let iris_rgb = iris_lin.map(|v| (to_gamma(v) * 255.0).round() as u8);
+    tracing::info!(target: "thinfer::diag", ?gain, ?skin, skin_ao, pixels = seen, iris_px, ?irises, ?iris_rgb, blur, pupil, ?white, parse_px = ph.parse_px, "photo eyeballs");
     (seen > 0).then_some(out)
 }
 
+/// The photo's eye pixels read for an eye: within this many eyeball radii
+/// of its pupil.
+const PATCH: f64 = 1.6;
+
 /// A human iris's radius (m): about 11.7 mm across, as the painted eye.
-const IRIS_RADIUS: f64 = 0.00585;
-/// Radii tried around the expected one (faces and fits vary).
-const IRIS_SCALES: [f64; 4] = [0.85, 0.95, 1.05, 1.15];
+pub(crate) const IRIS_RADIUS: f64 = 0.00585;
 fn lum(c: &[u8; 3]) -> f64 {
     (c[0] as f64 * 299.0 + c[1] as f64 * 587.0 + c[2] as f64 * 114.0) / 1000.0
 }
 
-/// The iris in a tile (center x, y and radius, texels): the disk about the
-/// expected radius whose seen texels are darkest against the ring around
-/// it (half its radius wide): its white ([`white`]), which an iris has on
-/// both sides (a lash line or a lid's corner has skin). At least a third
-/// of the disk must be seen (lids cover an iris's top, rarely more).
-fn iris(tile: &[Option<[u8; 3]>], n: usize, expect: f64, skin: [u8; 3]) -> [f64; 3] {
-    let seen: Vec<(f64, f64, f64, bool)> = (0..n * n)
-        .filter_map(|o| {
-            tile[o].map(|c| {
-                let (x, y) = ((o % n) as f64 + 0.5, (o / n) as f64 + 0.5);
-                (x, y, lum(&c), white(&c, skin))
-            })
-        })
-        .collect();
-    let (x0, x1) = seen
-        .iter()
-        .fold((f64::MAX, f64::MIN), |a, s| (a.0.min(s.0), a.1.max(s.0)));
-    let (y0, y1) = seen
-        .iter()
-        .fold((f64::MAX, f64::MIN), |a, s| (a.0.min(s.1), a.1.max(s.1)));
-    let mut best = (f64::MAX, [n as f64 / 2.0, n as f64 / 2.0, expect]);
-    for r in IRIS_SCALES.map(|s| s * expect) {
-        let need = std::f64::consts::PI * r * r / 3.0;
-        let mut cy = y0;
-        while cy <= y1 {
-            let mut cx = x0;
-            while cx <= x1 {
-                let (mut din, mut nin, mut dout, mut nout) = (0.0, 0.0, 0.0, 0.0);
-                let (mut left, mut right) = (false, false);
-                for &(x, y, l, w) in &seen {
-                    let d2 = (x - cx).powi(2) + (y - cy).powi(2);
-                    if d2 < r * r {
-                        (din, nin) = (din + l, nin + 1.0);
-                    } else if w && d2 < 2.25 * r * r {
-                        (dout, nout) = (dout + l, nout + 1.0);
-                        (left, right) = (left || x < cx, right || x > cx);
-                    }
-                }
-                if nin >= need && left && right {
-                    let score = din / nin - dout / nout;
-                    if score < best.0 {
-                        best = (score, [cx, cy, r]);
-                    }
-                }
-                cx += 2.0;
-            }
-            cy += 2.0;
-        }
-    }
-    best.1
+/// One eye as the photo shows it: the eye's index, its photo pixels
+/// (center x, y and color in the texture's terms), the iris found among
+/// them (center x, y and radius, photo pixels) and the anatomical iris
+/// radius on its texture (texels).
+struct EyePatch {
+    k: usize,
+    px: Vec<(f64, f64, [u8; 3])>,
+    iris: [f64; 3],
+    expect: f64,
 }
 
-/// One eye's seen tile: its index, texels, found iris (center x, y, radius)
-/// and the anatomical iris radius (texels).
-type EyeTile = (usize, Vec<Option<[u8; 3]>>, [f64; 3], f64);
-
-/// Pupil over iris diameter (studio light).
+/// Pupil over iris diameter when the photo's cannot be read (studio light).
 const PUPIL: f64 = 0.34;
-/// Radial bins of the pooled iris profile (pupil edge to limbus).
-const BINS: usize = 12;
+/// The pupil's share of the iris a photo may be read as (bright light
+/// narrows it to ~2 mm of 11.7, dim widens it to ~5).
+const PUPIL_RANGE: (f64, f64) = (0.17, 0.45);
+/// Ring width (photo pixels) of the pupil's radial profile.
+const PUPIL_RING_PX: f64 = 0.5;
 
-/// The pooled iris: per radial bin (pupil edge to limbus) the median linear
-/// color of the seen iris texels of every eye, without catchlights (far
-/// brighter than the iris's median), lashes/shadow (far darker) and lid
-/// skin ([`skin_like`]); and the median white of all eyes.
-fn iris_profile(tiles: &[EyeTile], n: usize, skin: [u8; 3]) -> Option<(Vec<[f64; 3]>, [u8; 3])> {
+/// The pupil's share of the iris's radius in the photo, pooled over the
+/// eyes: per eye, the median brightness of each thin ring about the iris's
+/// center (a catchlight is a few of a ring's pixels), and the first radius
+/// where it passes halfway from the pupil's to the iris's (a blurred edge
+/// passes half its step where the edge is).
+fn pupil_share(patches: &[EyePatch]) -> Option<f64> {
+    let mut shares: Vec<f64> = patches
+        .iter()
+        .filter_map(|p| {
+            let r = p.iris[2];
+            let rings = (r / PUPIL_RING_PX).ceil() as usize;
+            let mut by_ring: Vec<Vec<f64>> = vec![Vec::new(); rings];
+            for &(x, y, c) in &p.px {
+                let d = (x - p.iris[0]).hypot(y - p.iris[1]);
+                if d < r {
+                    by_ring[((d / PUPIL_RING_PX) as usize).min(rings - 1)].push(lum(&c));
+                }
+            }
+            let med: Vec<Option<f64>> = by_ring
+                .iter_mut()
+                .map(|v| {
+                    (!v.is_empty()).then(|| {
+                        v.sort_by(f64::total_cmp);
+                        v[v.len() / 2]
+                    })
+                })
+                .collect();
+            let dark = med.iter().take(2).flatten().copied().reduce(f64::min)?;
+            let mid = med[rings / 2..rings * 9 / 10].iter().flatten().copied();
+            let mut mids: Vec<f64> = mid.collect();
+            mids.sort_by(f64::total_cmp);
+            let level = *mids.get(mids.len() / 2)?;
+            let half = 0.5 * (dark + level);
+            let ring = med.iter().position(|m| m.is_some_and(|m| m > half))?;
+            Some((ring as f64 * PUPIL_RING_PX / r).clamp(PUPIL_RANGE.0, PUPIL_RANGE.1))
+        })
+        .collect();
+    shares.sort_by(f64::total_cmp);
+    shares.get(shares.len() / 2).copied()
+}
+/// The iris is pooled below this share of its radius under its center.
+const LOWER: f64 = 0.3;
+/// How far (photo pixels) the photo's blur carries the pupil's black and
+/// the limbus's ring into the iris: its pooled color is read past them.
+const PHOTO_BLUR_PX: f64 = 1.5;
+
+/// The pooled iris: the median linear color of the seen iris pixels of
+/// every eye, past the pupil and short of the limbus by the photo's blur
+/// (`blur`, iris radii), without catchlights (far brighter than the iris's
+/// median), lashes/shadow (far darker) and lid skin ([`skin_like`]); and
+/// the median white of all eyes. One color: a photo's iris is ~13 px in
+/// radius, and a radial profile of it (12 bins) read the blurred pupil into
+/// its inner half (sE: 33-44 of 255 against the photo's 60-90).
+fn iris_color(
+    patches: &[EyePatch],
+    skin: [u8; 3],
+    blur: f64,
+    pupil: f64,
+) -> Option<([f64; 3], [u8; 3])> {
     let mut samples: Vec<(f64, [f64; 3], f64)> = Vec::new();
     let mut whites: Vec<[u8; 3]> = Vec::new();
-    for (_, tile, iris, _) in tiles {
-        for (o, c) in tile.iter().enumerate() {
-            let Some(c) = *c else { continue };
-            let (dx, dy) = (
-                (o % n) as f64 + 0.5 - iris[0],
-                (o / n) as f64 + 0.5 - iris[1],
-            );
+    for p in patches {
+        let iris = p.iris;
+        for &(x, y, c) in &p.px {
+            let (dx, dy) = (x - iris[0], y - iris[1]);
             let rho = dx.hypot(dy) / iris[2];
+            // The iris's lower part (image rows grow downward): the upper
+            // lid and its lashes cover and shade the top, darker and warmer
+            // than the iris (pooled whole, a grey iris went brown; read off
+            // the photos, the lower part's color is the closest to the
+            // iris's own on grey, green and brown eyes alike).
+            let lower = dy > LOWER * iris[2];
             if rho >= 1.15 && white(&c, skin) {
                 whites.push(c);
-            } else if (PUPIL * 1.1..0.97).contains(&rho) && !skin_like(&c, skin) {
+            } else if lower && (pupil + blur..1.0 - blur).contains(&rho) && !skin_like(&c, skin) {
                 samples.push((rho, c.map(|v| to_linear(v as f64 / 255.0)), lum(&c)));
             }
         }
@@ -225,50 +260,54 @@ fn iris_profile(tiles: &[EyeTile], n: usize, skin: [u8; 3]) -> Option<(Vec<[f64;
     let mut ls: Vec<f64> = samples.iter().map(|s| s.2).collect();
     ls.sort_by(f64::total_cmp);
     let med = ls[ls.len() / 2];
-    let lo = PUPIL * 1.1;
-    let mut bins: Vec<Vec<[f64; 3]>> = vec![Vec::new(); BINS];
-    for (rho, c, l) in samples {
-        if l > med * 1.6 || l < med * 0.4 {
-            continue;
-        }
-        let b = (((rho - lo) / (0.97 - lo)) * BINS as f64) as usize;
-        bins[b.min(BINS - 1)].push(c);
-    }
-    let medians: Vec<Option<[f64; 3]>> = bins
-        .iter_mut()
-        .map(|v| {
-            (v.len() >= 3).then(|| {
-                [0, 1, 2].map(|ch| {
-                    v.sort_by(|a, b| a[ch].total_cmp(&b[ch]));
-                    v[v.len() / 2][ch]
-                })
-            })
-        })
+    let mut kept: Vec<[f64; 3]> = samples
+        .into_iter()
+        .filter(|s| (med * 0.4..=med * 1.6).contains(&s.2))
+        .map(|s| s.1)
         .collect();
-    // Empty bins take their nearest filled neighbor.
-    let filled: Vec<usize> = (0..BINS).filter(|&b| medians[b].is_some()).collect();
-    if filled.is_empty() {
+    if kept.len() < 3 {
         return None;
     }
-    let profile = (0..BINS)
-        .map(|b| {
-            let near = filled
-                .iter()
-                .min_by_key(|&&f| f.abs_diff(b))
-                .copied()
-                .unwrap_or(0);
-            medians[near].unwrap_or([0.1; 3])
-        })
-        .collect();
+    let iris = [0, 1, 2].map(|ch| {
+        kept.sort_by(|a, b| a[ch].total_cmp(&b[ch]));
+        kept[kept.len() / 2][ch]
+    });
     let white = if whites.is_empty() {
         [225, 220, 215]
     } else {
-        [0, 1, 2].map(|ch| {
-            whites.sort_by_key(|c| c[ch]);
-            whites[whites.len() / 2][ch]
-        })
+        sclera(&mut whites)
     };
-    Some((profile, white))
+    Some((iris, white))
+}
+
+/// Brightest share of the whites whose color is the sclera's own.
+const UNSHADED: f64 = 0.25;
+
+/// The sclera's albedo: the unshaded whites', the brightest of them, in
+/// color and brightness; the renderer shades it under the lids. Shaded
+/// whites take the lids' color by interreflection: their median was pink
+/// (sD r/g 1.43 linear) where the open sclera reads near neutral
+/// (1.06-1.12). Their median brightness (the lids' shade taken in, then
+/// the renderer's added) rendered 0.43-0.90x the photos' whites (sB, sD,
+/// sP, sE), once the renderer's eye shading darkened.
+fn sclera(whites: &mut [[u8; 3]]) -> [u8; 3] {
+    let lin = |c: &[u8; 3]| c.map(|v| to_linear(v as f64 / 255.0));
+    let y = |c: [f64; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    whites.sort_by(|a, b| y(lin(a)).total_cmp(&y(lin(b))));
+    let top = &whites[((whites.len() as f64 * (1.0 - UNSHADED)) as usize).min(whites.len() - 1)..];
+    let level = y(lin(&top[top.len() / 2]));
+    let mut chroma: Vec<[f64; 3]> = top
+        .iter()
+        .map(|c| {
+            let l = lin(c);
+            let s = y(l).max(1e-6);
+            l.map(|v| v / s)
+        })
+        .collect();
+    [0, 1, 2].map(|ch| {
+        chroma.sort_by(|a, b| a[ch].total_cmp(&b[ch]));
+        (to_gamma(chroma[chroma.len() / 2][ch] * level) * 255.0).round() as u8
+    })
 }
 
 fn hash(a: u64, b: u64) -> f64 {
@@ -287,13 +326,45 @@ fn ring_noise(a: f64, f: u64, seed: u64) -> f64 {
     hash(i % f, seed) * (1.0 - t) + hash((i + 1) % f, seed) * t
 }
 
-/// An eye's texture square: the pooled iris profile drawn about the tile's
-/// center (the eyeball's axis) with fibers, crypts, collarette, limbal ring
-/// and a soft pupil; the shared white elsewhere in the disk.
+/// The limbus's width past the iris (iris radii): ~1.5 mm of translucent
+/// cornea-sclera junction over a 5.85 mm iris radius.
+const LIMBUS: f64 = 0.25;
+/// How much the limbus greys the white at the iris's edge.
+const LIMBUS_SHADE: f64 = 0.12;
+/// Conjunctival vessels: from this many iris radii out (the white next to
+/// the limbus is near vessel-free) to full density at the second.
+const VESSELS: (f64, f64) = (1.4, 2.6);
+/// A vessel's color over the white: blood absorbs green and blue.
+const VESSEL_TINT: [f64; 3] = [0.75, 0.35, 0.33];
+/// A full-density vessel's share of its texel.
+const VESSEL_SHARE: f64 = 0.5;
+
+/// The white at `rho` iris radii from the axis, `a` turns around it: the
+/// measured white, greyed by the limbus at the iris and veined by
+/// conjunctival vessels toward the corners (most in the exposed horizontal
+/// sectors, fine and wandering, mostly radial).
+fn sclera_at(white: [f64; 3], rho: f64, a: f64, seed: u64) -> [f64; 3] {
+    let smooth = |e0: f64, e1: f64, x: f64| {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let limbus = 1.0 - LIMBUS_SHADE * (1.0 - smooth(1.0, 1.0 + LIMBUS, rho));
+    let wander = 0.004 * (rho * 9.0 + seed as f64).sin();
+    let line = smooth(0.88, 0.95, ring_noise(a + wander, 240, seed * 7 + 6));
+    let horizontal = (std::f64::consts::TAU * a).cos().powi(2);
+    let vessel = VESSEL_SHARE * line * horizontal * smooth(VESSELS.0, VESSELS.1, rho);
+    std::array::from_fn(|k| white[k] * limbus * (1.0 - vessel + vessel * VESSEL_TINT[k]))
+}
+
+/// An eye's texture square: the pooled iris color (linear) drawn about the
+/// tile's center (the eyeball's axis) with fibers, crypts, collarette,
+/// limbal ring and a soft pupil (`pupil_share` of the iris's radius); the
+/// shared white elsewhere in the disk.
 fn draw_eye(
     n: usize,
     radius: f64,
-    profile: &[[f64; 3]],
+    pupil_share: f64,
+    base: [f64; 3],
     white: [u8; 3],
     seed: u64,
 ) -> Vec<Option<[u8; 3]>> {
@@ -302,7 +373,6 @@ fn draw_eye(
         let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     };
-    let lo = PUPIL * 1.1;
     (0..n * n)
         .map(|o| {
             let (fx, fy) = (
@@ -314,12 +384,6 @@ fn draw_eye(
             }
             let rho = fx.hypot(fy) / radius;
             let a = fy.atan2(fx) / std::f64::consts::TAU;
-            // Radial profile (linear interpolation between bins).
-            let x = ((rho - lo) / (0.97 - lo) * BINS as f64 - 0.5).clamp(0.0, (BINS - 1) as f64);
-            let (b, t) = (x.floor() as usize, x.fract());
-            let base: [f64; 3] = std::array::from_fn(|c| {
-                profile[b][c] * (1.0 - t) + profile[(b + 1).min(BINS - 1)][c] * t
-            });
             // Fibers: streaks around the iris, finer toward the pupil.
             let fib = 0.55 * ring_noise(a, 90, seed * 7 + 1)
                 + 0.3 * ring_noise(a, 210, seed * 7 + 2)
@@ -339,11 +403,12 @@ fn draw_eye(
             g *= 1.0 - 0.55 * smooth(0.82, 1.0, rho);
             let iris: [f64; 3] = base.map(|v| v * g);
             // Pupil and iris edge, both soft.
-            let pupil = 1.0 - smooth(PUPIL - 0.03, PUPIL + 0.02, rho);
+            let pupil = 1.0 - smooth(pupil_share - 0.03, pupil_share + 0.02, rho);
             let edge = smooth(0.98, 1.04, rho);
+            let white = sclera_at(white_lin, rho, a, seed);
             let c: [f64; 3] = std::array::from_fn(|k| {
                 let in_iris = iris[k] * (1.0 - pupil) + 0.012 * pupil;
-                in_iris * (1.0 - edge) + white_lin[k] * edge
+                in_iris * (1.0 - edge) + white[k] * edge
             });
             Some(c.map(|v| (to_gamma(v) * 255.0).round() as u8))
         })

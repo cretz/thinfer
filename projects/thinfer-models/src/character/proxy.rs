@@ -207,6 +207,7 @@ impl Proxy {
             })
             .collect();
         let mut layer = Layer {
+            motion: None,
             name: self.name.clone(),
             positions: Vec::new(),
             uvs: Vec::new(),

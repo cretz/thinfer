@@ -17,6 +17,15 @@ pub struct Viewer {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     ch: Option<Character>,
+    /// The loaded file (its rig and bind data pose `ch`), the clip shown and
+    /// its time (s), and whether it plays.
+    model: Option<glb::Model>,
+    clip: Option<usize>,
+    clip_t: f32,
+    playing: bool,
+    /// How far the clip has carried the character across the floor from
+    /// where it stood as loaded: the camera follows it.
+    follow: Vec3,
     /// Orbit about `target`: yaw/pitch (rad) and distance (m).
     yaw: f32,
     pitch: f32,
@@ -25,10 +34,18 @@ pub struct Viewer {
     forward: Vec3,
     /// The framing `load` chose (`reset` returns to it).
     home: (Vec3, f32),
+    /// The studio as set, and the yaw it is turned to now (the lights turn
+    /// with the camera: [`Studio::turned`]).
+    studio: Studio,
+    lit_yaw: f32,
     /// The device's first uncaptured error (a rejected shader, a bad
     /// binding), for the page to show.
     error: Arc<Mutex<Option<String>>>,
 }
+
+/// Camera distance over the body's height that frames it whole (16 degree
+/// field of view, a margin around it).
+const WHOLE_BODY: f32 = 4.6;
 
 fn err(e: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&e.to_string())
@@ -97,14 +114,93 @@ impl Viewer {
             surface,
             config,
             ch: None,
+            model: None,
+            clip: None,
+            clip_t: 0.0,
+            playing: false,
+            follow: Vec3::ZERO,
             yaw: 0.0,
             pitch: 0.0,
             dist: 1.05,
             target: Vec3::ZERO,
             forward: Vec3::Z,
             home: (Vec3::ZERO, 1.05),
+            studio: Studio::portrait(),
+            lit_yaw: 0.0,
             error,
         })
+    }
+
+    /// Rebuild the shown character from its GLB at the current quality
+    /// (`set_quality`), keeping the camera where it is.
+    pub fn reload(&mut self, glb_bytes: &[u8]) -> Result<(), JsValue> {
+        let model = glb::load(glb_bytes, glb::Pose::default()).map_err(err)?;
+        self.ch = Some(self.r.upload(&model));
+        self.model = Some(model);
+        self.pose();
+        self.r.reset_accumulation();
+        Ok(())
+    }
+
+    /// The clips' names, in file order.
+    pub fn clip_names(&self) -> Vec<String> {
+        self.model
+            .as_ref()
+            .and_then(|m| m.rig.as_ref())
+            .map_or_else(Vec::new, |r| {
+                r.clips.iter().map(|c| c.name.clone()).collect()
+            })
+    }
+
+    /// Show clip `index` from its start (-1: standing at ease, no clip).
+    pub fn set_clip(&mut self, index: i32) {
+        self.clip = usize::try_from(index)
+            .ok()
+            .filter(|&i| i < self.clip_names().len());
+        self.clip_t = 0.0;
+        self.pose();
+    }
+
+    pub fn set_playing(&mut self, on: bool) {
+        self.playing = on;
+    }
+
+    /// Put the clip at `t` seconds (looping) and pose it: an outside clock
+    /// (the clip's voice playing) drives it.
+    pub fn set_time(&mut self, t: f32) {
+        let Some(len) = self.clip_len() else { return };
+        self.clip_t = t.rem_euclid(len.max(1e-3));
+        self.pose();
+    }
+
+    /// Move the playing clip on by `dt` seconds (looping) and pose it.
+    pub fn advance(&mut self, dt: f32) {
+        let Some(len) = self.clip_len() else { return };
+        if !self.playing {
+            return;
+        }
+        self.clip_t = (self.clip_t + dt).rem_euclid(len.max(1e-3));
+        self.pose();
+    }
+
+    fn clip_len(&self) -> Option<f32> {
+        let c = self.clip?;
+        Some(self.model.as_ref()?.rig.as_ref()?.clips.get(c)?.duration)
+    }
+
+    /// Pose the character by the clip at its time (or as loaded).
+    fn pose(&mut self) {
+        let (Some(model), Some(ch)) = (&self.model, &mut self.ch) else {
+            return;
+        };
+        let Some(rig) = &model.rig else { return };
+        let clip = self.clip.map(|c| (c, self.clip_t));
+        let world = match clip {
+            Some(c) => rig.world(Some(c)),
+            None => rig.posed.clone(),
+        };
+        self.r.pose(ch, model, &world, &rig.weights(clip));
+        self.follow = rig.travel(&world);
     }
 
     /// Show a GLB character, framed on its face.
@@ -122,10 +218,23 @@ impl Viewer {
             self.target = mid - Vec3::Y * 0.035;
             self.dist = 1.05;
         }
+        // A file with clips plays its first one, framed whole (a face
+        // framing loses the body to the motion).
+        let clips = model.rig.as_ref().map_or(0, |r| r.clips.len());
+        if clips > 0 {
+            self.target = 0.5 * (lo + hi);
+            self.dist = (hi.y - lo.y) * WHOLE_BODY;
+        }
         self.yaw = 0.0;
         self.pitch = 0.0;
         self.home = (self.target, self.dist);
+        self.follow = Vec3::ZERO;
         self.ch = Some(ch);
+        self.model = Some(model);
+        self.clip = (clips > 0).then_some(0);
+        self.clip_t = 0.0;
+        self.playing = clips > 0;
+        self.pose();
         self.r.reset_accumulation();
         Ok(())
     }
@@ -174,20 +283,19 @@ impl Viewer {
         self.r.reset_accumulation();
     }
 
-    /// Low quality (phones, weak GPUs: see `Settings::low`) or full. Takes
-    /// effect for the next `load` (tessellation and hair are built there).
-    pub fn set_low_quality(&mut self, low: bool) {
-        let s = if low {
-            crate::Settings::low()
-        } else {
-            crate::Settings::default()
-        };
+    /// Quality tier: "high", "low" or "lowest" (phones, weak GPUs: see
+    /// `Settings::tier`). Takes effect for the next `load` (tessellation and
+    /// hair are built there).
+    pub fn set_quality(&mut self, tier: &str) -> Result<(), JsValue> {
+        let s = crate::Settings::tier(tier)
+            .ok_or_else(|| JsValue::from_str(&format!("unknown quality {tier:?}")))?;
         self.r.settings = crate::Settings {
             exposure: self.r.settings.exposure,
             sss_scale: self.r.settings.sss_scale,
             ..s
         };
         self.r.reset_accumulation();
+        Ok(())
     }
 
     /// Lighting and look from JSON (see `Studio::with_json` and `Settings`).
@@ -198,8 +306,10 @@ impl Viewer {
         s.exposure = f("exposure", s.exposure);
         s.sss_scale = f("sss_scale", s.sss_scale);
         if let Some(st) = v.get("studio") {
-            let studio = Studio::portrait().with_json(st);
-            self.r.set_studio(studio, &self.shaders);
+            self.studio = Studio::portrait().with_json(st);
+            self.r
+                .set_studio(self.studio.turned(self.yaw), &self.shaders);
+            self.lit_yaw = self.yaw;
         }
         self.r.reset_accumulation();
         Ok(())
@@ -214,13 +324,21 @@ impl Viewer {
     /// page may stop calling until the next input).
     pub fn frame(&mut self) -> Result<bool, JsValue> {
         let Some(ch) = &self.ch else { return Ok(false) };
-        if self.r.accumulated() >= self.r.settings.samples {
+        // A playing clip redraws every frame; a still view settles.
+        let moving = self.playing && self.clip.is_some();
+        if !moving && self.r.accumulated() >= self.r.settings.samples {
             return Ok(false);
         }
+        if self.yaw != self.lit_yaw {
+            self.r
+                .set_studio(self.studio.turned(self.yaw), &self.shaders);
+            self.lit_yaw = self.yaw;
+        }
         let rot = self.rotation();
+        let target = self.target + self.follow;
         let cam = Camera {
-            eye: self.target + rot * self.forward * self.dist,
-            target: self.target,
+            eye: target + rot * self.forward * self.dist,
+            target,
             up: Vec3::Y,
             fov_y: 16f32.to_radians(),
         };

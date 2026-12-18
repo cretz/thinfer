@@ -18,6 +18,10 @@ publish.workspace = true
 thinfer-core = { path = "../thinfer-core" }
 thinfer-native = { path = "../thinfer-native" }
 thinfer-models = { path = "../thinfer-models" }
+# The character renderer: the bake renders its hair to solve the fibers'
+# color against the photos' (`character::hair_color`).
+thinfer-render = { path = "../thinfer-render" }
+glam = "0.30"
 # Optional native CUDA hot-op interop (runtime-loaded driver; no toolkit needed).
 thinfer-cuda = { path = "../thinfer-cuda" }
 # The wire types, model ids and per-job encryption (and, `remote`, its HTTP

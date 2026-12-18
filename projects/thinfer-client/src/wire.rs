@@ -16,9 +16,10 @@ use crate::model::{
 use crate::progress::Stage;
 
 /// What a client submits to `POST /jobs`: a [`JobSpec`] JSON sealed under a
-/// per-job key the server does not have yet (`crate::jobkey` layout, base64).
-/// The server queues only this ciphertext; when a worker is ready it emits
-/// [`JobEvent::KeyRequired`] and the client answers with [`JobKeyDelivery`].
+/// per-job key (`crate::jobkey` layout, base64), and the key. The server holds
+/// the key in RAM only, decrypts the spec only when a worker runs the job, and
+/// zeroes the key when the job ends, so the job runs without the client there.
+/// Never logged (no `Debug`).
 #[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
@@ -34,11 +35,10 @@ pub struct SealedJob {
     /// one level per `queue_aging_secs`, so low-priority work never starves.
     #[serde(default)]
     pub priority: i32,
-    /// Base64 SHA-256 of the job key (reveals nothing about it). When set,
-    /// managing the job (cancel, `PATCH`, `DELETE`) requires it in the
-    /// `x-job-key-sha256` header, and the key delivered later must match it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_proof: Option<String>,
+    /// The base64 job key. Managing the job (cancel, pause, `PATCH`,
+    /// `DELETE`) and fetching its result take its SHA-256 in the
+    /// `x-job-key-sha256` header.
+    pub key: String,
     /// Run next, ahead of the queue: when no worker is free, the
     /// lowest-priority running job that can pause pauses this way and goes
     /// back in the queue, resuming after this job. Any job may preempt: a
@@ -98,15 +98,6 @@ pub struct JobPatch {
     pub priority: i32,
 }
 
-/// `POST /jobs/{id}/key` body: the base64 job key, sent only in answer to
-/// [`JobEvent::KeyRequired`]. Never logged (no `Debug`).
-#[derive(Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct JobKeyDelivery {
-    pub key: String,
-}
-
 /// A job request from a client, as sealed inside [`SealedJob`]. Internally tagged by `kind`. Carries only what a
 /// caller chooses; the server assigns the artifact path and pulls budgets from
 /// its config.
@@ -120,7 +111,8 @@ pub enum JobSpec {
     Music(MusicSpec),
     Video(VideoSpec),
     FaceSwap(FaceSwapSpec),
-    Character(CharacterSpec),
+    /// Boxed: the largest spec by far.
+    Character(Box<CharacterSpec>),
 }
 
 impl JobSpec {
@@ -128,11 +120,8 @@ impl JobSpec {
     /// the sealed spec; see [`SealedJob::uploads`]).
     pub fn upload_ids(&self) -> Vec<String> {
         let ids = match self {
-            JobSpec::Image(_)
-            | JobSpec::Text(_)
-            | JobSpec::Audio(_)
-            | JobSpec::Video(_)
-            | JobSpec::Character(_) => vec![],
+            JobSpec::Image(_) | JobSpec::Text(_) | JobSpec::Audio(_) | JobSpec::Video(_) => vec![],
+            JobSpec::Character(s) => vec![s.character_upload.as_ref()],
             JobSpec::Music(s) => vec![
                 s.reference_audio_upload.as_ref(),
                 s.source_audio_upload.as_ref(),
@@ -315,6 +304,18 @@ pub struct Waypoint {
     pub z: f32,
 }
 
+/// A steady wind for a character's hair and clothing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct CharacterWind {
+    /// Speed (m/s): 3 a light breeze, 6 a moderate one, 10 a strong one.
+    pub speed: f64,
+    /// Where it blows from (degrees about up from the character's front:
+    /// 0 in the face, 90 from its left, 180 from behind).
+    #[serde(default)]
+    pub from: f64,
+}
+
 /// A file a character job writes instead of the character GLB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
@@ -324,6 +325,12 @@ pub enum CharacterExport {
     /// One motion clip of `character` (`clipName`, default the last) as BVH
     /// on the SOMA skeleton (Kimodo's export). No generation, no GPU.
     Bvh,
+    /// An item file (JSON) to add to a character later: the outfit (or its
+    /// garment `itemName`), the motion clip `clipName` (default the last),
+    /// or the worn asset `itemName` (its vault bytes stay in the vault).
+    Outfit,
+    Clip,
+    Asset,
 }
 
 /// A 3D character part (`GET /models`, kind `character`). The result is
@@ -345,6 +352,11 @@ pub struct CharacterSpec {
     /// Base64 character GLB (a previous result) to build on.
     #[serde(default)]
     pub character: Option<String>,
+    /// The same as an id from `POST /uploads` (sealed under the job key; a
+    /// character of tens of MB as base64 passed the JSON body's cap). Wins
+    /// over `character`.
+    #[serde(default)]
+    pub character_upload: Option<String>,
     /// Base64 reference photos of the person (body part).
     #[serde(default)]
     pub ref_images: Option<Vec<String>>,
@@ -366,6 +378,11 @@ pub struct CharacterSpec {
     /// `{"garments": [GarmentReading]}`), no character is built.
     #[serde(default)]
     pub describe_only: Option<bool>,
+    /// Body part with photos: only make the `faceViews` views of the first
+    /// photo, all in this one job; the result is each view as `[u32 LE byte
+    /// length][PNG]`, in order. No character is built.
+    #[serde(default)]
+    pub views_only: Option<bool>,
     /// The text model that interprets descriptions (default: the default
     /// text model).
     #[serde(default)]
@@ -417,6 +434,12 @@ pub struct CharacterSpec {
     /// 60 in all).
     #[serde(default)]
     pub seconds: Option<Seconds>,
+    /// Motion: base64 speech (wav, flac, mp3, m4a, ogg) the face says
+    /// through the clip (lips, jaw, brows, blinks; LAM Audio2Expression).
+    /// Without `seconds`, the clip is as long as the speech, shared by the
+    /// sentences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
     /// Motion: denoising steps (default 100).
     #[serde(default)]
     pub steps: Option<u32>,
@@ -430,6 +453,9 @@ pub struct CharacterSpec {
     /// to export (default the last).
     #[serde(default)]
     pub clip_name: Option<String>,
+    /// Motion of a pair: a second character moving with this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<Box<PairSpec>>,
     pub seed: Option<u64>,
     /// Write this file from `character` instead of making a part.
     #[serde(default)]
@@ -437,9 +463,26 @@ pub struct CharacterSpec {
     /// Asset part: vault assets (`mh-asset` entries) to add to the body.
     #[serde(default)]
     pub assets: Option<Vec<AssetSpec>>,
-    /// Asset part: assets to take off (by name or vault id).
+    /// Asset part: items to take off, by name: a garment, a worn asset (or
+    /// its vault id) or a motion clip.
     #[serde(default)]
     pub remove_assets: Option<Vec<String>>,
+    /// Asset part: item files to add (the JSON text of an outfit, a worn
+    /// asset or a motion clip exported from a character).
+    #[serde(default)]
+    pub items: Option<Vec<String>>,
+    /// With `export` `outfit` (one garment) or `asset`: the item's name.
+    #[serde(default)]
+    pub item_name: Option<String>,
+    /// Any part: the wind the hair and clothing move in from now on
+    /// (speed 0: still air); absent keeps the character's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wind: Option<CharacterWind>,
+    /// Any part: skirts and dresses hang as simulated cloth (true: soft
+    /// folds over the hips) or as cut (false: a smooth flared shape) from now
+    /// on; absent keeps the character's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloth: Option<bool>,
     /// Vault password: required whenever the character uses vault assets
     /// (every part re-fits them). Transient: decrypts this request's assets
     /// only, never stored or logged.
@@ -456,6 +499,18 @@ pub struct AssetSpec {
     pub id: String,
     #[serde(default)]
     pub item: Option<String>,
+    /// A held object that works the ground (a hoe, a rake, a shovel): its
+    /// end goes on the ground ahead. Otherwise it follows the motion's hands.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ground: bool,
+    /// A one-handed held object held as a matching pair, one in each hand
+    /// (dumbbells, drumsticks, ski poles).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pair: bool,
+    /// A dye over the asset's own colors (sRGB 0..255; multiplies its base
+    /// color, as glTF's base color factor does).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tint: Option<[u8; 3]>,
 }
 
 /// One chat turn of a [`TextSpec`]. No `Debug`: content is never logged.
@@ -1207,9 +1262,6 @@ pub enum JobEvent {
     Queued {
         position: usize,
     },
-    /// A worker is ready: deliver the job key now (`POST /jobs/{id}/key`).
-    /// The job decrypts and runs only after it arrives.
-    KeyRequired,
     Started,
     Progress {
         stage: ProgressStage,
@@ -1231,8 +1283,7 @@ pub enum JobEvent {
     },
     Cancelled,
     /// The job paused (see [`PauseMode`]) and gave up its worker. It resumes
-    /// from its last finished step, asking for its key again
-    /// ([`JobEvent::KeyRequired`]). `held`: it waits for `POST
+    /// from its last finished step. `held`: it waits for `POST
     /// /jobs/{id}/resume`; else it is back in the queue (a `queued` event
     /// follows).
     Paused {
@@ -1244,7 +1295,6 @@ impl JobEvent {
     pub fn kind(&self) -> &'static str {
         match self {
             JobEvent::Queued { .. } => "queued",
-            JobEvent::KeyRequired => "keyRequired",
             JobEvent::Started => "started",
             JobEvent::Progress { .. } => "progress",
             JobEvent::Log { .. } => "log",
@@ -1389,7 +1439,8 @@ pub struct BodyReading {
     pub eye_color: Option<[u8; 3]>,
     #[serde(default)]
     pub hair_color: Option<[u8; 3]>,
-    /// `bald`, `buzz`, `short`, `medium`, `long`, `curly`, `ponytail`, `bun`.
+    /// `bald`, `buzz`, `short`, `medium`, `long`, `curly`, `ponytail`,
+    /// `high ponytail`, `bun`, `high bun`, `two buns`.
     #[serde(default)]
     pub hair_style: Option<String>,
     /// 0 straight .. 1 tight coils.
@@ -1398,6 +1449,10 @@ pub struct BodyReading {
     /// A beard or moustache (`Some(false)`: clean-shaven).
     #[serde(default)]
     pub facial_hair: Option<bool>,
+    /// Loose hair falls behind the ears (tucked back, or ears the
+    /// description features, such as pointed elf ears).
+    #[serde(default)]
+    pub hair_behind_ears: Option<bool>,
     /// Local body-shape changes (the body model's targets, `-1..1`).
     #[serde(default)]
     pub body_shape: Vec<ShapeChange>,
@@ -1413,6 +1468,34 @@ pub struct ShapeChange {
     pub amount: f32,
 }
 
+/// A pair's motion: a second character moving with the first.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PairSpec {
+    /// The second character (base64 GLB): the pair's clip is made for both
+    /// (`partnerPrompt` its motion), the partner facing the first, and the
+    /// result holds both. A character already paired keeps its partner
+    /// without this.
+    #[serde(default)]
+    pub partner: Option<String>,
+    /// The partner's motion, in words (the prompt is the first's).
+    #[serde(default)]
+    pub partner_prompt: Option<String>,
+    /// Where the two touch over the new clip, `LEAD:PARTNER[@START-END]`,
+    /// each place `PART/FACE[/ALONG]`: a part (`head`, `neck`, `chest`,
+    /// `belly`, `waist`, `hips`, `shoulder-l`, `upper-arm-l`, `forearm-l`,
+    /// `hand-l`, `thigh-l`, `shin-l`, `foot-l`, and their `-r`), a side
+    /// (`front`, `back`, `left`, `right`, `top`, `bottom`, `inner`, `outer`,
+    /// `palm`) and how far along the part (0..1, default 0.5); the times are
+    /// shares of the clip (default all of it). E.g.
+    /// `hand-r/palm:chest/back/0.6@0.2-0.9`. Absent or empty: the text model
+    /// reads them from the two motions' descriptions (a description-only
+    /// job returns that reading, `{"contacts": [...]}`, to see and edit).
+    #[serde(default)]
+    pub contacts: Option<Vec<String>>,
+}
+
 /// One garment as the text model reads it: its kind, the cut parameters
 /// that kind uses (the rest are ignored), its thickness and fabric.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1420,7 +1503,8 @@ pub struct ShapeChange {
 #[serde(rename_all = "camelCase")]
 pub struct GarmentReading {
     pub name: String,
-    /// `top`, `bottom`, `skirt`, `bodysuit`, `socks` or `shoes`.
+    /// `top`, `bottom`, `skirt`, `dress`, `bodysuit`, `leotard`, `overalls`,
+    /// `bra`, `socks` or `shoes`.
     pub kind: String,
     /// Top: 0 sleeveless .. 0.3 short .. 0.55 elbow .. 1 wrist.
     pub sleeve: f32,
@@ -1429,21 +1513,62 @@ pub struct GarmentReading {
     pub length: f32,
     /// Top: 0 crew .. 1 deep scoop.
     pub neck: f32,
-    /// Bottom: 0.12 briefs .. 0.35 shorts .. 0.6 knee .. 1 ankle.
+    /// Sleeveless top, dress or leotard: its shoulder straps, 0 spaghetti ..
+    /// 1 wide tank (unset: from the neckline).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strap: Option<f32>,
+    /// Bottom: 0 high-cut briefs (a bikini's) .. 0.12 boy shorts .. 0.35
+    /// shorts .. 0.6 knee .. 1 ankle .. 1.1 to the floor (a break) .. 1.2
+    /// stacked (as cloth: the length past the ankle falls over the feet).
     pub leg: f32,
-    /// Bottom: 0 skin-tight .. 0.6 jeans .. 1 straight .. 1.5 baggy.
+    /// Bottom: 0 skin-tight .. 0.6 jeans .. 1 straight .. 1.5 baggy. Top:
+    /// 0 skin-tight .. 1 regular .. 2 oversized.
     pub ease: f32,
+    /// Bottom: how far below the waist the top edge sits, 0 at the waist ..
+    /// 0.25 low-rise .. 0.5 low on the hips (a bikini's).
+    #[serde(default)]
+    pub low: f32,
     /// Skirt: 0 straight .. 1 full.
     pub flare: f32,
-    /// Socks / shoes: 0 ankle .. 1 knee.
+    /// Bra: how far up the breast its cups reach, 0 demi (level with the
+    /// apex) .. 1 full.
+    #[serde(default)]
+    pub cup: f32,
+    /// Bra: its cups' shape, 0 round .. 1 triangles.
+    #[serde(default)]
+    pub shape: f32,
+    /// Bra: its band, 0 a string .. 1 a bra's band (unset: a band).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub band: Option<f32>,
+    /// Bra: straps around the back of the neck.
+    #[serde(default)]
+    pub halter: bool,
+    /// Briefs: the sides' height, 0 strings .. 1 full (unset: full).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<f32>,
+    /// Briefs: the seat's cover, 0 a thong .. 1 full (unset: full).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub back: Option<f32>,
+    /// Socks / shoes: 0 ankle .. 1 knee; socks .. 1.75 thigh-high
+    /// (stockings).
     pub height: f32,
     /// 0 thin (a tee) .. 1 heavy (a winter coat).
     pub thickness: f32,
+    /// How much light the cloth lets through, seen square on: 0 opaque
+    /// (most cloth) .. 0.3 thin (voile, a thin white tee) .. 0.6 sheer
+    /// (chiffon, organza, sheer stockings) .. 0.85 open (tulle, fishnet).
+    #[serde(default)]
+    pub sheer: f32,
     pub color: [u8; 3],
     /// Stripe / plaid second color.
     pub accent: [u8; 3],
-    /// `plain`, `denim`, `knit`, `leather`, `satin`, `stripes`, `plaid`.
+    /// `plain`, `denim`, `knit`, `leather`, `satin`, `stripes`, `plaid`,
+    /// `floral`, `fur`.
     pub pattern: String,
+    /// A front panel in the accent color down the chest and belly (an
+    /// animal costume's belly patch).
+    #[serde(default)]
+    pub panel: bool,
 }
 
 /// How a body job's face views are made: image jobs on `model`, `size`

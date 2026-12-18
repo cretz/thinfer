@@ -250,13 +250,23 @@ impl LocalExecutor {
             req.face_views = req.face_views.min(crate::character::views::AFTER_PORTRAIT);
         }
         let views = req.view_requests();
+        let mut made = Vec::with_capacity(views.len());
         for (i, v) in views.iter().enumerate() {
             sink.note(&format!("face view {} of {}", i + 1, views.len()));
             let capture = crate::progress::Capture::new(sink);
             self.run_image(v, &capture).await?;
-            let png = capture.take().ok_or("the face view made no image")?;
-            req.refs.push(crate::request::ImageBytes(png));
+            made.push(capture.take().ok_or("the face view made no image")?);
         }
+        if req.views_only {
+            let packed = crate::character::views::pack(&made);
+            crate::progress::write_artifact(sink, &req.output, packed)?;
+            return Ok(JobSummary {
+                output: req.output.clone(),
+                ..Default::default()
+            });
+        }
+        req.refs
+            .extend(made.into_iter().map(crate::request::ImageBytes));
         // Views made (and reviewed) beforehand: extra photos after the real
         // ones. Moved only now: `view_requests` makes none while they are set.
         if !req.views.is_empty() {
@@ -1889,7 +1899,7 @@ fn largest_4k_plus_1(n: usize) -> usize {
 /// An upload's bytes (a target video, a reference recording): a RAM upload
 /// borrowed as is, or a decrypted spill (page-locked on a server, zeroized
 /// on drop).
-pub(crate) enum VideoBytes<'a> {
+pub enum VideoBytes<'a> {
     Ram(&'a [u8]),
     #[cfg(feature = "vault")]
     Decrypted(thinfer_core::secmem::Locked<u8>),
@@ -1908,7 +1918,7 @@ impl AsRef<[u8]> for VideoBytes<'_> {
 /// Materialize a target video's bytes in RAM. A `Ram` upload is borrowed
 /// directly; an `Encrypted` spill is read + decrypted with its RAM-held ephemeral
 /// key (the plaintext lives only for the decode, and is never logged).
-pub(crate) fn resolve_video_bytes(input: &VideoInput) -> Result<VideoBytes<'_>, String> {
+pub fn resolve_video_bytes(input: &VideoInput) -> Result<VideoBytes<'_>, String> {
     match input {
         VideoInput::Ram(b) => Ok(VideoBytes::Ram(b)),
         VideoInput::Encrypted { path, key, nonce } => {

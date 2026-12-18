@@ -388,7 +388,12 @@ fn character_glb() {
             let per = steps.len() / 100;
             let last: Vec<f32> = steps[99 * per..].iter().map(|&x| x as f32).collect();
             let m = decode(&stats, &last);
-            clips.push((case.to_string(), m.fps, r.retarget(&m)));
+            clips.push(thinfer_models::character::ClipFrames {
+                name: case.to_string(),
+                fps: m.fps,
+                frames: r.retarget(&m),
+                face: Vec::new(),
+            });
         }
         let flat = |c: [f32; 4]| Look {
             material: Material {
@@ -414,6 +419,7 @@ fn character_glb() {
             &[],
             &clips,
             None,
+            &[],
             serde_json::json!({"test": name}),
         );
         let p = out.join(format!("{name}.glb"));
@@ -701,6 +707,7 @@ async fn views_parity() {
         &photo,
         Noise::Given(draws),
         Some(&mut trace),
+        &|| false,
     )
     .await
     .unwrap();

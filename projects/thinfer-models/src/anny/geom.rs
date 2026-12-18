@@ -53,6 +53,22 @@ pub fn mat_vec(a: &M3, v: V3) -> V3 {
 pub fn det(a: &M3) -> f64 {
     dot(a[0], cross(a[1], a[2]))
 }
+/// Inverse of a 3x3 (the identity when singular).
+pub fn inverse(m: &M3) -> M3 {
+    let c =
+        |r0: usize, c0: usize, r1: usize, c1: usize| m[r0][c0] * m[r1][c1] - m[r0][c1] * m[r1][c0];
+    let det = m[0][0] * c(1, 1, 2, 2) - m[0][1] * c(1, 0, 2, 2) + m[0][2] * c(1, 0, 2, 1);
+    if det.abs() < 1e-12 {
+        return I3;
+    }
+    let adj = [
+        [c(1, 1, 2, 2), -c(0, 1, 2, 2), c(0, 1, 1, 2)],
+        [-c(1, 0, 2, 2), c(0, 0, 2, 2), -c(0, 0, 1, 2)],
+        [c(1, 0, 2, 1), -c(0, 0, 2, 1), c(0, 0, 1, 1)],
+    ];
+    adj.map(|r| r.map(|x| x / det))
+}
+
 pub fn outer(a: V3, b: V3) -> M3 {
     [scale(b, a[0]), scale(b, a[1]), scale(b, a[2])]
 }

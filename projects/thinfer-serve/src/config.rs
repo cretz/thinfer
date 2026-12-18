@@ -53,10 +53,6 @@ pub struct ServeConfig {
     /// Finished jobs (and any unfetched sealed result) are reaped this many
     /// seconds after they end. Default 24h.
     pub retention_secs: u64,
-    /// How long a worker waits for the client to deliver a job's key (after
-    /// the `keyRequired` event) before failing the job without running it.
-    /// Default 600s.
-    pub key_wait_secs: u64,
     /// Max bytes accepted on `POST /jobs` (the JSON spec, which still carries the
     /// small base64 source/reference image). Large videos go through `/uploads`
     /// instead, so this stays modest. Default 32 MiB.
@@ -132,7 +128,6 @@ impl Default for ServeConfig {
             artifact_dir: PathBuf::from("thinfer-artifacts"),
             vault_dir: None,
             retention_secs: 24 * 60 * 60,
-            key_wait_secs: 600,
             max_json_bytes: 32 << 20,
             max_upload_bytes: 2 << 30,
             upload_ttl_secs: 30 * 60,

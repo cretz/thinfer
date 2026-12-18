@@ -20,12 +20,18 @@ struct Frame {
   viewport: vec4f,      // w, h, 1/w, 1/h
   jitter: vec4f,        // ndc jitter xy, frame index, unused
   shadow: vec4f,        // texel (uv), depth range (m), hair density (1/m), blocker search radius (uv)
-  shadow2: vec4f,       // texel (m), unused x3
+  shadow2: vec4f,       // texel (m), what the hair passes on (0..1), unused x2
   env: vec4f,           // spec intensity, prefiltered mip count, diffuse intensity, box count
   background: vec4f,
   boxes: array<Box, 4>,
   sh: array<vec4f, 9>,
+  // Sheen's directional albedo: SHEEN_MU view cosines (0..1) per row, a row
+  // per SHEEN_ROUGH roughness (0..1), four to a vec4.
+  sheen_e: array<vec4f, 32>,
 }
+
+const SHEEN_MU: u32 = 16u;
+const SHEEN_ROUGH: u32 = 8u;
 
 struct Eye {
   center: vec4f,   // xyz, radius
@@ -159,9 +165,34 @@ fn sh_irradiance(n: vec3f) -> vec3f {
   return max(c, vec3f(0.0)) * frame.env.z;
 }
 
-// Perturbed normal from a tangent-space map; tangent frame from the vertex
-// tangent when present, else from screen derivatives.
-fn perturb(n: vec3f, tan: vec4f, p: vec3f, uv: vec2f, tn: vec3f) -> vec3f {
+// KHR_materials_sheen's directional albedo (Charlie distribution, Ashikhmin
+// visibility) at a view cosine and sheen roughness, from the frame's table.
+fn sheen_albedo(nov: f32, rough: f32) -> f32 {
+  let x = clamp(nov, 0.0, 1.0) * f32(SHEEN_MU - 1u);
+  let y = clamp(rough, 0.0, 1.0) * f32(SHEEN_ROUGH - 1u);
+  let i0 = min(u32(x), SHEEN_MU - 2u);
+  let j0 = min(u32(y), SHEEN_ROUGH - 2u);
+  let fx = x - f32(i0);
+  let fy = y - f32(j0);
+  let k00 = j0 * SHEEN_MU + i0;
+  let k10 = k00 + 1u;
+  let k01 = k00 + SHEEN_MU;
+  let k11 = k01 + 1u;
+  let e00 = frame.sheen_e[k00 / 4u][k00 % 4u];
+  let e10 = frame.sheen_e[k10 / 4u][k10 % 4u];
+  let e01 = frame.sheen_e[k01 / 4u][k01 % 4u];
+  let e11 = frame.sheen_e[k11 / 4u][k11 % 4u];
+  return mix(mix(e00, e10, fx), mix(e01, e11, fx), fy);
+}
+
+struct TangentFrame {
+  t: vec3f,
+  b: vec3f,
+}
+
+// The surface's tangent (along UV u) and bitangent: from the vertex tangent
+// when present, else from screen derivatives (call in uniform control flow).
+fn tangent_frame(n: vec3f, tan: vec4f, p: vec3f, uv: vec2f) -> TangentFrame {
   var t: vec3f;
   var b: vec3f;
   let dp1 = dpdx(p);
@@ -180,5 +211,11 @@ fn perturb(n: vec3f, tan: vec4f, p: vec3f, uv: vec2f, tn: vec3f) -> vec3f {
     t *= inv;
     b *= inv;
   }
-  return normalize(t * tn.x + b * tn.y + n * tn.z);
+  return TangentFrame(t, b);
+}
+
+// Perturbed normal from a tangent-space map.
+fn perturb(n: vec3f, tan: vec4f, p: vec3f, uv: vec2f, tn: vec3f) -> vec3f {
+  let f = tangent_frame(n, tan, p, uv);
+  return normalize(f.t * tn.x + f.b * tn.y + n * tn.z);
 }

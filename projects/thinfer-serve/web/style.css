@@ -164,6 +164,20 @@ section.group:not(:has(.field:not([hidden]), .check:not([hidden]), .warn:not([hi
 .check > label {
   cursor: pointer;
 }
+.contact-row {
+  display: flex;
+  gap: 0.5rem;
+  margin-bottom: 0.35rem;
+}
+.contact-row {
+  flex-wrap: wrap;
+}
+.contact-row select {
+  flex: 1 1 8rem;
+}
+.contact-row input[type="number"] {
+  width: 4.5rem;
+}
 .check input[type="checkbox"] {
   width: 1.05rem;
   height: 1.05rem;
@@ -646,14 +660,49 @@ body.kind-music .media-only {
   flex-direction: column;
   gap: 0.3rem;
 }
+/* Two lines per part: name, amount and actions; then the slider between its ends. */
 .part-row {
   display: grid;
-  grid-template-columns: minmax(8rem, 1fr) auto minmax(6rem, 2fr) auto auto;
-  gap: 0.4rem;
+  gap: 0.2rem;
+  padding: 0.3rem 0;
+  border-bottom: 1px solid var(--border);
+}
+.part-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
   align-items: center;
 }
 .part-title {
+  flex: 1;
+  min-width: 8rem;
   overflow-wrap: anywhere;
+}
+.part-source {
+  opacity: 0.7;
+  font-style: italic;
+}
+.part-amount {
+  width: 5rem;
+}
+.part-exaggerate {
+  display: inline-flex;
+  gap: 0.25rem;
+  align-items: center;
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+.part-track {
+  display: grid;
+  grid-template-columns: minmax(3rem, max-content) minmax(6rem, 1fr) minmax(3rem, max-content);
+  gap: 0.5rem;
+  align-items: center;
+}
+.part-track small:last-child {
+  text-align: right;
+}
+.part-track input[type="range"] {
+  width: 100%;
 }
 .parts-tree details {
   margin: 0.2rem 0;
@@ -663,11 +712,74 @@ body.kind-music .media-only {
   font-size: 0.8rem;
   padding: 0.2rem 0.5rem;
 }
-@media (max-width: 600px) {
-  .part-row {
-    grid-template-columns: 1fr auto;
-  }
-  .part-row input[type="range"] {
-    grid-column: 1 / -1;
-  }
+
+/* Garments: one card per piece. */
+.garments {
+  display: grid;
+  gap: 0.6rem;
+}
+.reading.garment {
+  padding: 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+/* Character design areas: one tab each (character, outfit, props, motion);
+   the area below shows only its own fields. */
+.char-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: var(--gap);
+}
+.char-tabs > button {
+  background: none;
+  color: var(--muted);
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  padding: 0.55rem 0.9rem;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.char-tabs > button:hover {
+  color: var(--text);
+}
+.char-tabs > button[aria-selected="true"] {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+}
+
+/* The shown character's items (outfit, props, motions). */
+.char-items {
+  display: grid;
+  gap: 0.35rem;
+  margin: 0.6rem 0;
+}
+.char-items-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 600;
+  margin-top: 0.4rem;
+}
+.char-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.2rem 0 0.2rem 0.6rem;
+  border-left: 2px solid var(--border);
+}
+
+/* A tab's rarely changed options, folded away. */
+details.more > summary {
+  cursor: pointer;
+  color: var(--muted, inherit);
+  margin: 0.2rem 0;
+}
+details.more > .grid {
+  margin-top: 0.4rem;
 }

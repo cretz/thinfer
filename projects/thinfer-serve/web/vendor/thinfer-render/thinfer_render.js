@@ -16,6 +16,23 @@ export class Viewer {
         wasm.__wbg_viewer_free(ptr, 0);
     }
     /**
+     * Move the playing clip on by `dt` seconds (looping) and pose it.
+     * @param {number} dt
+     */
+    advance(dt) {
+        wasm.viewer_advance(this.__wbg_ptr, dt);
+    }
+    /**
+     * The clips' names, in file order.
+     * @returns {string[]}
+     */
+    clip_names() {
+        const ret = wasm.viewer_clip_names(this.__wbg_ptr);
+        var v1 = getArrayJsValueFromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
      * A viewer drawing into `canvas` (its current pixel size).
      * @param {HTMLCanvasElement} canvas
      * @returns {Promise<Viewer>}
@@ -78,6 +95,19 @@ export class Viewer {
         wasm.viewer_pan(this.__wbg_ptr, dx, dy);
     }
     /**
+     * Rebuild the shown character from its GLB at the current quality
+     * (`set_quality`), keeping the camera where it is.
+     * @param {Uint8Array} glb_bytes
+     */
+    reload(glb_bytes) {
+        const ptr0 = passArray8ToWasm0(glb_bytes, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.viewer_reload(this.__wbg_ptr, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * Back to the framing the character was loaded with.
      */
     reset() {
@@ -92,6 +122,13 @@ export class Viewer {
         wasm.viewer_resize(this.__wbg_ptr, width, height);
     }
     /**
+     * Show clip `index` from its start (-1: standing at ease, no clip).
+     * @param {number} index
+     */
+    set_clip(index) {
+        wasm.viewer_set_clip(this.__wbg_ptr, index);
+    }
+    /**
      * Lighting and look from JSON (see `Studio::with_json` and `Settings`).
      * @param {string} json
      */
@@ -104,12 +141,32 @@ export class Viewer {
         }
     }
     /**
-     * Low quality (phones, weak GPUs: see `Settings::low`) or full. Takes
-     * effect for the next `load` (tessellation and hair are built there).
-     * @param {boolean} low
+     * @param {boolean} on
      */
-    set_low_quality(low) {
-        wasm.viewer_set_low_quality(this.__wbg_ptr, low);
+    set_playing(on) {
+        wasm.viewer_set_playing(this.__wbg_ptr, on);
+    }
+    /**
+     * Quality tier: "high", "low" or "lowest" (phones, weak GPUs: see
+     * `Settings::tier`). Takes effect for the next `load` (tessellation and
+     * hair are built there).
+     * @param {string} tier
+     */
+    set_quality(tier) {
+        const ptr0 = passStringToWasm0(tier, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.viewer_set_quality(this.__wbg_ptr, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * Put the clip at `t` seconds (looping) and pose it: an outside clock
+     * (the clip's voice playing) drives it.
+     * @param {number} t
+     */
+    set_time(t) {
+        wasm.viewer_set_time(this.__wbg_ptr, t);
     }
     /**
      * Move closer (< 1) or farther (> 1).
@@ -1042,17 +1099,17 @@ function __wbg_get_imports() {
             arg0.writeTexture(arg1, getArrayU8FromWasm0(arg2, arg3), arg4, arg5);
         }, arguments); },
         __wbindgen_cast_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 323, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 221, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h46371667c54fea8d);
             return ret;
         },
         __wbindgen_cast_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 380, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 278, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__hec7e235e9876838c);
             return ret;
         },
         __wbindgen_cast_0000000000000003: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("GPUUncapturedErrorEvent")], shim_idx: 323, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("GPUUncapturedErrorEvent")], shim_idx: 221, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h46371667c54fea8d_2);
             return ret;
         },
@@ -1257,6 +1314,17 @@ function debugString(val) {
     }
     // TODO we could test for more things here, like `Set`s and `Map`s.
     return className;
+}
+
+function getArrayJsValueFromWasm0(ptr, len) {
+    ptr = ptr >>> 0;
+    const mem = getDataViewMemory0();
+    const result = [];
+    for (let i = ptr; i < ptr + 4 * len; i += 4) {
+        result.push(wasm.__wbindgen_externrefs.get(mem.getUint32(i, true)));
+    }
+    wasm.__externref_drop_slice(ptr, len);
+    return result;
 }
 
 function getArrayU32FromWasm0(ptr, len) {

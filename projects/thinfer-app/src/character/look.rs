@@ -7,8 +7,9 @@
 use image::{GrayImage, ImageBuffer, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 use thinfer_models::anny::AnnyData;
-use thinfer_models::anny::geom::{TriBvh, V3, sub};
+use thinfer_models::anny::geom::{TriBvh, V3, norm, sub};
 use thinfer_models::character::atlas::{BODY_SIZE, Sheet, SkinAtlas};
+use thinfer_models::character::eye_tissue::LID_MARGIN;
 use thinfer_models::character::surface::{Eye, Texel, texel_ao};
 
 use super::asset::Skin;
@@ -35,6 +36,25 @@ pub struct Look {
     /// strand is `hair`.
     #[serde(default)]
     pub hair_palette: Vec<[u8; 3]>,
+    /// The hair's locks' brightness against the hair around them (from
+    /// photos, dark to light): each lock of the cards takes one. Empty:
+    /// locks vary as painted.
+    #[serde(default)]
+    pub hair_locks: Vec<f32>,
+    /// The hair fiber's color against how the hair looks (`hair`), solved
+    /// by rendering the hair ([`super::hair_color`]). `None`: not solved yet
+    /// (the fiber takes `hair` as is).
+    #[serde(default)]
+    pub hair_gain: Option<HairGain>,
+}
+
+/// A fiber gain and the hair it was solved for.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct HairGain {
+    /// Per linear channel.
+    pub gain: [f32; 3],
+    /// [`super::hair_color::key`] of the hair it was solved on.
+    pub key: u64,
 }
 
 impl Look {
@@ -60,6 +80,8 @@ impl Default for Look {
             brow_color: None,
             lash_color: None,
             hair_palette: Vec::new(),
+            hair_locks: Vec::new(),
+            hair_gain: None,
         }
     }
 }
@@ -124,6 +146,13 @@ fn mul(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 
 fn rgb(c: [u8; 3]) -> [f32; 3] {
     c.map(|x| x as f32 / 255.0)
+}
+
+/// The lips' color (sRGB, 0..1): measured, or derived from the skin.
+pub fn lip_color(look: &Look) -> [f32; 3] {
+    look.lips
+        .map(rgb)
+        .unwrap_or_else(|| mul(rgb(look.skin), [0.86, 0.58, 0.58]))
 }
 
 fn px(c: [f32; 3]) -> Rgb<u8> {
@@ -208,8 +237,11 @@ impl Face<'_> {
 
 /// Paint the skin sheets (body and head, from their texels on the shaped
 /// body) and the eyes; a photo `face` goes over the head sheet (its brows
-/// replace painted ones); `scalp` is the hair's coverage (0..1) per body
-/// vertex.
+/// replace painted ones); `scalp` is the hair's coverage (0..1) at a texel,
+/// `streak` the length (m) of the hairs painted along its line;
+/// `fat` per vertex the fat (m) over an average body's (the body relief map
+/// blurs under it); `rims` the points of the lids' rims (their inner margins are
+/// painted as wet mucosa).
 #[allow(clippy::too_many_arguments)]
 pub fn paint(
     wheel: &[u8],
@@ -219,20 +251,20 @@ pub fn paint(
     texels: &[Texel],
     eyes: &[Eye],
     face: Option<Face>,
-    scalp: Option<&[f64]>,
+    scalp: Option<&dyn Fn(&Texel) -> f64>,
+    streak: f64,
     worn: Option<&Skin>,
     relief: Option<&RgbImage>,
+    fat: &[f64],
     occluder: &TriBvh,
+    rims: &[V3],
 ) -> Result<Textures, String> {
     // The skin's own normal map, or the body relief map: the latter not on
     // the face (generic folds over a fitted face would not be the person's).
     let own_normal = worn.and_then(|w| w.normal.as_ref());
     let normal_src = own_normal.or(relief);
     let tone = rgb(look.skin);
-    let lips = look
-        .lips
-        .map(rgb)
-        .unwrap_or_else(|| mul(tone, [0.86, 0.58, 0.58]));
+    let lips = lip_color(look);
     // Only the detail map's local variation: its UV islands differ in mean
     // level, which would show as seams (head vs neck) on the body.
     let detail = Map::load(wheel, "mpfb2/textures/sss.png")?;
@@ -308,6 +340,11 @@ pub fn paint(
             1.0 - (y as f64 + 0.5) / size as f64,
         ]))
     });
+    // The worn skin's UV islands differ in broad color where they meet (a
+    // hand's island paler than the forearm's at the wrist): level them.
+    if worn.is_some() {
+        level_seams(&mut skin, texels, Sheet::Body);
+    }
     let (hw, hh) = atlas.size(Sheet::Head);
     let mut head = RgbImage::new(hw, hh);
     let mut painted = vec![false; (hw * hh) as usize];
@@ -319,7 +356,15 @@ pub fn paint(
     let mut under_hair = vec![0.0f32; (hw * hh) as usize];
     for t in texels.iter().filter(|t| t.sheet == Sheet::Head) {
         let uv = texel_uv(data, t);
-        head.put_pixel(t.x, t.y, px(base(uv)));
+        // The lids' inner margin (no photo sees it; the stock lid texture
+        // there drew orange lash stripes along the opening): wet mucosa
+        // toward the rim.
+        let to_rim = rims
+            .iter()
+            .map(|r| norm(sub(t.p, *r)))
+            .fold(f64::MAX, f64::min);
+        let margin = (1.0 - to_rim / LID_MARGIN).max(0.0) as f32;
+        head.put_pixel(t.x, t.y, px(mix(base(uv), lips, margin)));
         if let Some(n) = normal_src {
             let keep = if own_normal.is_some() {
                 1.0
@@ -359,8 +404,7 @@ pub fn paint(
             // Skin under the hair takes its color (short streaks), so gaps
             // between strands read as hair and the hairline blends. A photo
             // face goes over it (its own hairline fades into this).
-            let tri = data.tris[t.tri as usize];
-            let cov = (0..3).map(|c| t.w[c] * scalp[tri[c] as usize]).sum::<f64>() as f32;
+            let cov = scalp(t) as f32;
             if t.sheet == Sheet::Head {
                 under_hair[(t.y * hw + t.x) as usize] = cov;
             }
@@ -369,17 +413,24 @@ pub fn paint(
                 // take the hair (short streaks), the skin between them its
                 // own, so the edge thins out instead of fading as a tint.
                 // Streaks shaped like hairs at the hairline: thin across
-                // (side to side), long up and back (the way front hair
-                // runs), from the texel's own position (texture rows run
-                // every way on the head sheet).
+                // (side to side), `streak` long up and back (the way front
+                // hair runs; the face looks along -y), from the texel's own
+                // position (texture rows run every way on the head sheet).
+                // Cells indexed along up-and-front (z - y) instead ran
+                // unbounded up and back: the forehead's hairline curves that
+                // way, so every hairline became long comb teeth.
                 let streak = hash(
-                    (t.p[0] / HAIR_STREAK.0).floor() as i64,
-                    ((t.p[2] - t.p[1]) / HAIR_STREAK.1).floor() as i64,
+                    (t.p[0] / HAIR_STREAK).floor() as i64,
+                    ((t.p[1] + t.p[2]) * std::f64::consts::FRAC_1_SQRT_2 / streak).floor() as i64,
                 );
                 // The sparse streaks past the hairline are its fine hairs
                 // (painting only from mid coverage left a hard edge).
                 let s = cov * cov * (3.0 - 2.0 * cov);
-                let a = if streak < s { 0.85 } else { 0.1 * s };
+                // A fade, the streaks only varying it: a texel taking the
+                // hair or not drew blocks where the head sheet's texels are
+                // coarse (comb teeth at the temples). The cards' sparse
+                // roots are the hairline's single hairs.
+                let a = 0.85 * s * (0.75 + 0.25 * streak);
                 // Streaks vary only toward the hairline: under full cover the
                 // scalp is one root color (the streaks' blocks showed
                 // between the strands as a checkered patch).
@@ -420,17 +471,32 @@ pub fn paint(
         let c = head.get_pixel(t.x, t.y).0.map(|v| v as f32 / 255.0);
         head.put_pixel(t.x, t.y, px(c.map(|v| v * (1.0 + PORE_SHADE * h))));
     }
+    // The neck and scalp's generic relief under this body's fat, too (the
+    // pores, the skin's own, stay sharp).
+    if own_normal.is_none() {
+        head_normal = under_fat(&head_normal, data, texels, fat, Sheet::Head);
+    }
     add_relief(&mut head_normal, &pore, &painted, PORE_DEPTH);
     bleed(&mut head_normal, &mut painted.clone(), 12);
     // Roughness by region, on both sheets.
     let (bw, bh) = skin.dimensions();
     let mut rough = [GrayImage::new(bw, bh), GrayImage::new(hw, hh)];
     for t in texels {
-        let lip = masks[0].0.at(texel_uv(data, t));
-        let mut r = roughness(t.p, t.n, eyes, lip);
+        let mut lip = masks[0].0.at(texel_uv(data, t));
         // Where the photos showed the skin glossy (dewy makeup, an oily
         // T-zone), smoother: the highlight the photo had comes back in light.
-        if let (Some(f), Sheet::Head) = (&face, t.sheet) {
+        // The photo measured the lips' gloss too, so their glossy prior
+        // gives way under it (both: matte lips rendered 1.48x their photo's
+        // brightness, greyed by the sheen).
+        let photo = match (&face, t.sheet) {
+            (Some(f), Sheet::Head) => Some(f),
+            _ => None,
+        };
+        if let Some(f) = photo {
+            lip *= 1.0 - f.alpha_at(t.x, t.y);
+        }
+        let mut r = roughness(t.p, t.n, eyes, lip);
+        if let Some(f) = photo {
             r -= GLOSS_SMOOTHER * f.gloss_at(t.x, t.y);
         }
         let i = (t.sheet == Sheet::Head) as usize;
@@ -448,12 +514,12 @@ pub fn paint(
     bleed(&mut head, &mut painted, 12);
     let skin_normal = normal_src
         .map(|n| {
-            jpeg(&image::imageops::resize(
-                n,
-                size,
-                size,
-                image::imageops::FilterType::Triangle,
-            ))
+            let n = image::imageops::resize(n, size, size, image::imageops::FilterType::Triangle);
+            let n = match own_normal {
+                Some(_) => n,
+                None => under_fat(&n, data, texels, fat, Sheet::Body),
+            };
+            jpeg(&n)
         })
         .transpose()?;
     Ok(Textures {
@@ -575,6 +641,184 @@ fn seam_gains(head: &RgbImage, face: &Face, texels: &[Texel]) -> Vec<(u32, u32, 
         .collect()
 }
 
+/// Level a sheet's UV seams (seam leveling): where texels lie side by side
+/// on the body ([`SEAM_PAIR`]) but apart on the sheet, a seam runs between
+/// them. At each seam point each side moves halfway to the other's color
+/// there (each side's mean over [`SEAM_SIDE`] about it, so the skin's own
+/// detail does not count), and a texel takes the corrections of the seam
+/// points on its own side (near it on the sheet as on the body), the nearer
+/// the more, fading to none over [`SEAM_REACH`]. Color away from the seams
+/// stays.
+fn level_seams(img: &mut RgbImage, texels: &[Texel], sheet: Sheet) {
+    use std::collections::HashMap;
+    let on: Vec<&Texel> = texels.iter().filter(|t| t.sheet == sheet).collect();
+    if on.is_empty() {
+        return;
+    }
+    let colors: Vec<[f64; 3]> = on
+        .iter()
+        .map(|t| {
+            img.get_pixel(t.x, t.y)
+                .0
+                .map(|v| ((v as f64 + 1.0) / 256.0).ln())
+        })
+        .collect();
+    let grid = |size: f64| {
+        let mut g: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+        for (i, t) in on.iter().enumerate() {
+            g.entry(t.p.map(|x| (x / size).floor() as i64))
+                .or_default()
+                .push(i);
+        }
+        g
+    };
+    let near = |g: &HashMap<[i64; 3], Vec<usize>>, size: f64, p: V3, r: f64| -> Vec<usize> {
+        let k = p.map(|x| (x / size).floor() as i64);
+        let n = (r / size).ceil() as i64;
+        let mut out = Vec::new();
+        for dx in -n..=n {
+            for dy in -n..=n {
+                for dz in -n..=n {
+                    if let Some(v) = g.get(&[k[0] + dx, k[1] + dy, k[2] + dz]) {
+                        out.extend(v.iter().copied().filter(|&j| norm(sub(on[j].p, p)) <= r));
+                    }
+                }
+            }
+        }
+        out
+    };
+    let px = |i: usize, j: usize| {
+        let (a, b) = (on[i], on[j]);
+        ((a.x as f64 - b.x as f64).powi(2) + (a.y as f64 - b.y as f64).powi(2)).sqrt()
+    };
+    // The sheet's scale (m per texel): side-by-side texels' distance.
+    let fine = grid(SEAM_PAIR);
+    let mut steps: Vec<f64> = on
+        .iter()
+        .enumerate()
+        .step_by(97)
+        .filter_map(|(i, t)| {
+            near(&fine, SEAM_PAIR, t.p, SEAM_PAIR)
+                .into_iter()
+                .filter(|&j| px(i, j) > 0.5 && px(i, j) < 1.5)
+                .map(|j| norm(sub(on[j].p, t.p)) / px(i, j))
+                .reduce(f64::min)
+        })
+        .collect();
+    steps.sort_by(f64::total_cmp);
+    let Some(&scale) = steps.get(steps.len() / 2) else {
+        return;
+    };
+    // On one side: as near on the sheet as on the body (with slack).
+    let same_side =
+        |i: usize, j: usize| px(i, j) * scale <= 2.0 * norm(sub(on[i].p, on[j].p)) + SEAM_PAIR;
+    // Seam points: texels with a texel of another side beside them, one per
+    // SEAM_PAIR cell and side.
+    use thinfer_models::anny::build::parallel_map;
+    let across: Vec<Option<usize>> = parallel_map(on.len(), |i| {
+        near(&fine, SEAM_PAIR, on[i].p, SEAM_PAIR)
+            .into_iter()
+            .find(|&j| !same_side(i, j))
+    });
+    // One point per cell and side (the side told by its sheet region).
+    let mut seen: HashMap<([i64; 3], u32, u32), ()> = HashMap::new();
+    let mut seams: Vec<(usize, usize)> = Vec::new();
+    for (i, o) in across.iter().enumerate() {
+        let Some(o) = *o else { continue };
+        let t = on[i];
+        let key = (
+            t.p.map(|x| (x / SEAM_PAIR).floor() as i64),
+            t.x / 64,
+            t.y / 64,
+        );
+        if seen.insert(key, ()).is_none() {
+            seams.push((i, o));
+        }
+    }
+    let wide = grid(SEAM_SIDE);
+    let measured: Vec<Option<(usize, [f64; 3])>> = parallel_map(seams.len(), |n| {
+        let (i, o) = seams[n];
+        let t = on[i];
+        let around = near(&wide, SEAM_SIDE, t.p, SEAM_SIDE);
+        let (mut mine, mut nm, mut other, mut no) = ([0.0; 3], 0.0, [0.0; 3], 0.0);
+        for j in around {
+            let c = colors[j];
+            if same_side(i, j) {
+                mine = [0, 1, 2].map(|k| mine[k] + c[k]);
+                nm += 1.0;
+            } else if same_side(o, j) {
+                other = [0, 1, 2].map(|k| other[k] + c[k]);
+                no += 1.0;
+            }
+        }
+        if nm < SEAM_SAMPLES || no < SEAM_SAMPLES {
+            return None;
+        }
+        Some((i, [0, 1, 2].map(|k| 0.5 * (other[k] / no - mine[k] / nm))))
+    });
+    let points: Vec<(usize, [f64; 3])> = measured.into_iter().flatten().collect();
+    if points.is_empty() {
+        return;
+    }
+    let mut by_cell: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+    for (n, (i, _)) in points.iter().enumerate() {
+        by_cell
+            .entry(on[*i].p.map(|x| (x / SEAM_REACH).floor() as i64))
+            .or_default()
+            .push(n);
+    }
+    let gains: Vec<Option<[f64; 3]>> = parallel_map(on.len(), |i| {
+        let t = on[i];
+        let k = t.p.map(|x| (x / SEAM_REACH).floor() as i64);
+        let (mut sum, mut wsum, mut nearest) = ([0.0; 3], 0.0, f64::INFINITY);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let Some(v) = by_cell.get(&[k[0] + dx, k[1] + dy, k[2] + dz]) else {
+                        continue;
+                    };
+                    for &n in v {
+                        let (s, c) = points[n];
+                        let d = norm(sub(on[s].p, t.p));
+                        if d > SEAM_REACH || !same_side(i, s) {
+                            continue;
+                        }
+                        nearest = nearest.min(d);
+                        let w = 1.0 / (d * d + SEAM_PAIR * SEAM_PAIR);
+                        sum = [0, 1, 2].map(|j| sum[j] + w * c[j]);
+                        wsum += w;
+                    }
+                }
+            }
+        }
+        if wsum <= 0.0 {
+            return None;
+        }
+        let f = (1.0 - nearest / SEAM_REACH).clamp(0.0, 1.0);
+        let fade = f * f * (3.0 - 2.0 * f);
+        Some([0, 1, 2].map(|j| (fade * sum[j] / wsum).exp()))
+    });
+    let mut most = 0.0f64;
+    for (t, g) in on.iter().zip(gains) {
+        let Some(g) = g else { continue };
+        most = most.max(g.iter().map(|v| v.ln().abs()).fold(0.0, f64::max));
+        let c = img.get_pixel(t.x, t.y).0;
+        img.put_pixel(
+            t.x,
+            t.y,
+            Rgb([0, 1, 2].map(|j| (c[j] as f64 * g[j]).round().clamp(0.0, 255.0) as u8)),
+        );
+    }
+    tracing::info!(target: thinfer_core::trace::DIAG, scale, points = points.len(), most, "look: seams leveled");
+}
+
+/// Texels this near (m) on the body are side by side: apart on the sheet,
+/// a seam runs between them.
+const SEAM_PAIR: f64 = 0.003;
+/// How far (m) about a seam point each side's color is measured.
+const SEAM_SIDE: f64 = 0.01;
+/// The fewest texels of each side a seam point is measured from.
+const SEAM_SAMPLES: f64 = 4.0;
 /// [`seam_gains`]' grid (m) and how far past the face its color carries.
 const SEAM_CELL: f64 = 0.01;
 const SEAM_REACH: f64 = 0.06;
@@ -658,8 +902,9 @@ const SKIN_ROUGHNESS: f32 = 0.58;
 const PORE_DEPTH: f32 = 0.5;
 /// How much a pore's pit darkens the skin color.
 const PORE_SHADE: f32 = 0.05;
-/// A painted hair streak's width and length (m) on the scalp.
-const HAIR_STREAK: (f64, f64) = (0.00035, 0.008);
+/// A painted hair streak's width (m) on the scalp (its length: `paint`'s
+/// `streak`).
+const HAIR_STREAK: f64 = 0.00035;
 /// Scalp coverage over which the photo face gives way to the hair's paint.
 const PHOTO_YIELD: (f64, f64) = (0.3, 0.9);
 
@@ -817,6 +1062,108 @@ fn texel_uv(data: &AnnyData, t: &Texel) -> [f64; 2] {
 }
 
 /// Bilinear RGB (0..1) at `uv` (v up).
+/// The generic body relief `n` (on `sheet`) under this body's fat:
+/// per texel, blurred by the fat over an average body's there (`fat`, per
+/// vertex). A muscle or tendon buried that much deeper shows through as a
+/// broader, fainter swell: a heavy neck took the average body's tendons as
+/// sharp straps (sE).
+fn under_fat(
+    n: &RgbImage,
+    data: &AnnyData,
+    texels: &[Texel],
+    fat: &[f64],
+    sheet: Sheet,
+) -> RgbImage {
+    let (w, h) = n.dimensions();
+    if fat.is_empty() {
+        return n.clone();
+    }
+    let body: Vec<&Texel> = texels.iter().filter(|t| t.sheet == sheet).collect();
+    // Texel size (m): the distance to the next texel on the row.
+    let mut at = vec![None; (w * h) as usize];
+    for t in &body {
+        if t.x < w && t.y < h {
+            at[(t.y * w + t.x) as usize] = Some(t.p);
+        }
+    }
+    let texel_m = |t: &Texel| {
+        let i = (t.y * w + t.x) as usize;
+        let next = (t.x + 1 < w).then(|| at[i + 1]).flatten();
+        let prev = (t.x > 0).then(|| at[i - 1]).flatten();
+        next.or(prev).map(|q| norm(sub(q, t.p)))
+    };
+    // Blur levels: sigma 0, 1, 2, 4, .. 64 texels.
+    let levels: Vec<RgbImage> = std::iter::once(n.clone())
+        .chain((0..7).map(|k| image::imageops::blur(n, (1u32 << k) as f32)))
+        .collect();
+    let mut out = n.clone();
+    let mut sigmas: Vec<f64> = Vec::new();
+    for t in body {
+        let tri = data.tris[t.tri as usize];
+        let excess: f64 = (0..3).map(|c| t.w[c] * fat[tri[c] as usize]).sum();
+        let Some(m) = texel_m(t).filter(|&m| m > 1e-6) else {
+            continue;
+        };
+        let sigma = excess / m;
+        sigmas.push(sigma);
+        if sigma < 0.5 || t.x >= w || t.y >= h {
+            continue;
+        }
+        // Level k blurs by 2^(k-1) texels (level 0: none).
+        let l = (sigma.log2() + 1.0).clamp(0.0, (levels.len() - 1) as f64);
+        let (k0, f) = (l.floor() as usize, (l - l.floor()) as f32);
+        let k1 = (k0 + 1).min(levels.len() - 1);
+        let a = levels[k0].get_pixel(t.x, t.y).0;
+        let b = levels[k1].get_pixel(t.x, t.y).0;
+        out.put_pixel(
+            t.x,
+            t.y,
+            Rgb([0, 1, 2].map(|c| (a[c] as f32 * (1.0 - f) + b[c] as f32 * f).round() as u8)),
+        );
+    }
+    sigmas.sort_by(f64::total_cmp);
+    let pct = |p: usize| sigmas.get(sigmas.len() * p / 100).copied().unwrap_or(0.0);
+    tracing::info!(
+        target: "thinfer::diag",
+        sheet = ?sheet,
+        texels = sigmas.len(),
+        fat_max_mm = fat.iter().copied().fold(0.0, f64::max) * 1000.0,
+        p50 = pct(50),
+        p90 = pct(90),
+        p99 = pct(99),
+        "relief under fat (blur texels)"
+    );
+    out
+}
+
+/// The scale (share of the texture's width) past which a stock skin's own
+/// color variation is its painting, not the skin's: MakeHuman's body sheet
+/// holds a 1.2 m torso in ~0.7 of its height, so 2.5% is ~4 cm, an
+/// areola's width. Finer stays (pores, creases, nails, veins).
+const STOCK_TONE_SCALE: f32 = 0.025;
+
+/// A stock skin's texture at one even tone: each texel's color over its
+/// neighborhood's ([`STOCK_TONE_SCALE`]) times the sheet's median color.
+/// MakeHuman's stock skins are painted photos: their broad tone wanders
+/// (a yellow torso, pink legs, a darker back, blotches), which a photo's
+/// single color match carried onto the body as splotches.
+pub fn even_tone(img: &RgbImage) -> RgbImage {
+    let broad = image::imageops::blur(img, img.width() as f32 * STOCK_TONE_SCALE);
+    let median: [f32; 3] = [0, 1, 2].map(|k| {
+        let mut v: Vec<u8> = img.pixels().map(|p| p.0[k]).collect();
+        let mid = v.len() / 2;
+        *v.select_nth_unstable(mid).1 as f32
+    });
+    ImageBuffer::from_fn(img.width(), img.height(), |x, y| {
+        let (c, b) = (img.get_pixel(x, y).0, broad.get_pixel(x, y).0);
+        Rgb([0, 1, 2].map(|k| {
+            (c[k] as f32 / (b[k] as f32).max(1.0) * median[k])
+                .round()
+                .clamp(0.0, 255.0) as u8
+        }))
+    })
+}
+
 fn sample_rgb(img: &RgbImage, uv: [f64; 2]) -> [f32; 3] {
     let (w, h) = img.dimensions();
     let x = (uv[0] * w as f64 - 0.5).clamp(0.0, w as f64 - 1.0);

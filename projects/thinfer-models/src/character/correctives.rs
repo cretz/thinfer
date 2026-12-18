@@ -19,7 +19,7 @@
 use thinfer_core::format::pytorch::{PtTensor, PtValue, load_tree};
 
 use crate::anny::AnnyData;
-use crate::anny::geom::{M3, TriBvh, V3, mat_mul, mat_vec, transpose};
+use crate::anny::geom::{M3, TriBvh, V3, inverse, mat_mul, mat_vec, transpose};
 use crate::anny::mesh::parse_obj;
 use crate::anny::model::{Body, Rigid, pose};
 
@@ -313,7 +313,7 @@ impl Correctives {
                         }
                     }
                 }
-                inverse3(&m)
+                inverse(&m)
             })
         };
         self.shapes
@@ -491,25 +491,9 @@ impl Correctives {
     }
 }
 
-/// Inverse of a 3x3 (the identity when singular).
-fn inverse3(m: &M3) -> M3 {
-    let c =
-        |r0: usize, c0: usize, r1: usize, c1: usize| m[r0][c0] * m[r1][c1] - m[r0][c1] * m[r1][c0];
-    let det = m[0][0] * c(1, 1, 2, 2) - m[0][1] * c(1, 0, 2, 2) + m[0][2] * c(1, 0, 2, 1);
-    if det.abs() < 1e-12 {
-        return crate::anny::geom::I3;
-    }
-    let adj = [
-        [c(1, 1, 2, 2), -c(0, 1, 2, 2), c(0, 1, 1, 2)],
-        [-c(1, 0, 2, 2), c(0, 0, 2, 2), -c(0, 0, 1, 2)],
-        [c(1, 0, 2, 1), -c(0, 0, 2, 1), c(0, 0, 1, 1)],
-    ];
-    adj.map(|r| r.map(|x| x / det))
-}
-
 /// Eigen-decomposition of a symmetric `n x n` matrix (cyclic Jacobi):
 /// eigenvalues descending, eigenvectors as columns (`v[i * n + k]`).
-fn sym_eigen(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+pub(crate) fn sym_eigen(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     let mut m = a.to_vec();
     let mut v = vec![0.0; n * n];
     for i in 0..n {

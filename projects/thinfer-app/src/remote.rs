@@ -90,24 +90,26 @@ impl RemoteExecutor {
         spec: &JobSpec,
         key: &JobKey,
     ) -> Result<Option<JobSpec>, String> {
-        let JobSpec::Music(m) = spec else {
-            return Ok(None);
-        };
         use base64::Engine;
-        let mut out = m.clone();
+        let mut out = spec.clone();
+        let slots: Vec<(&str, &mut Option<String>, &mut Option<String>)> = match &mut out {
+            JobSpec::Music(m) => vec![
+                (
+                    "reference audio",
+                    &mut m.reference_audio,
+                    &mut m.reference_audio_upload,
+                ),
+                (
+                    "source audio",
+                    &mut m.source_audio,
+                    &mut m.source_audio_upload,
+                ),
+            ],
+            JobSpec::Character(c) => vec![("character", &mut c.character, &mut c.character_upload)],
+            _ => return Ok(None),
+        };
         let mut moved = false;
-        for (what, inline, upload) in [
-            (
-                "reference audio",
-                &mut out.reference_audio,
-                &mut out.reference_audio_upload,
-            ),
-            (
-                "source audio",
-                &mut out.source_audio,
-                &mut out.source_audio_upload,
-            ),
-        ] {
+        for (what, inline, upload) in slots {
             let Some(b64) = inline.take_if(|b| b.len() > INLINE_MEDIA_MAX) else {
                 continue;
             };
@@ -120,7 +122,7 @@ impl RemoteExecutor {
             *upload = Some(self.client.upload(key, &bytes).await?.id);
             moved = true;
         }
-        Ok(moved.then_some(JobSpec::Music(out)))
+        Ok(moved.then_some(out))
     }
 
     async fn run_inner(

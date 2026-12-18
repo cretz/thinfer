@@ -26,6 +26,15 @@ pub trait ProgressSink {
     fn cancelled(&self) -> bool {
         false
     }
+    /// [`Self::cancelled`] as an error, for jobs made of long steps rather
+    /// than a step loop: call it between steps.
+    fn check_cancel(&self) -> Result<(), String> {
+        if self.cancelled() {
+            Err("cancelled".into())
+        } else {
+            Ok(())
+        }
+    }
     /// A pause the job's owner asked for (the server; see
     /// [`crate::checkpoint`]). Default none: the run goes to the end.
     fn pause(&self) -> Option<crate::checkpoint::PauseMode> {

@@ -10,7 +10,9 @@ use thinfer_app::config::ResidencyBudget;
 use thinfer_app::model::{
     CHARACTER_DEFAULT_RAM, CHARACTER_DEFAULT_VRAM, CharacterModelId, CharacterPart,
 };
-use thinfer_app::wire::{AssetSpec, CharacterExport, CharacterSpec, JobSpec, Seconds, Waypoint};
+use thinfer_app::wire::{
+    AssetSpec, CharacterExport, CharacterSpec, JobSpec, PairSpec, Seconds, Waypoint,
+};
 use thinfer_app::{JobRequest, parse_budget};
 
 #[derive(Args)]
@@ -48,6 +50,11 @@ pub struct GenerateCharacter {
     /// with --reading (body) or --garments (outfit).
     #[arg(long)]
     pub describe_only: bool,
+    /// Body part with photos: only make the --face-views views of the first
+    /// photo and write them as <output stem>.view<N>.png (review them, then
+    /// build with --face-view-image).
+    #[arg(long)]
+    pub views_only: bool,
     /// Body part: a reading (JSON, as --describe-only writes it) to build
     /// from instead of reading the description again.
     #[arg(long)]
@@ -103,10 +110,34 @@ pub struct GenerateCharacter {
     /// 10, 60 in all).
     #[arg(long)]
     pub seconds: Option<String>,
+    /// Motion: speech (wav, flac, mp3, m4a, ogg) the face says through the
+    /// clip: lips, jaw, brows and blinks. Without `--seconds` the clip is as
+    /// long as the speech, shared by the sentences.
+    #[arg(long)]
+    pub voice: Option<PathBuf>,
     /// Motion: a ground point the hips pass over, `SECONDS:X,Z` (meters; the
     /// clip starts at the origin facing +Z, x to its left). Repeatable.
     #[arg(long = "waypoint")]
     pub waypoints: Vec<String>,
+    /// Motion: a second character (GLB) moving with this one: the clip is
+    /// made for both (`--partner-prompt` its motion), the partner facing
+    /// this character, and the output holds both. A character already
+    /// paired keeps its partner without this.
+    #[arg(long)]
+    pub partner: Option<PathBuf>,
+    /// Motion of a pair: the partner's motion, in words.
+    #[arg(long)]
+    pub partner_prompt: Option<String>,
+    /// Motion of a pair: where the two touch, `LEAD:PARTNER[@START-END]`,
+    /// each place `PART/FACE[/ALONG]` (parts `head`, `neck`, `chest`, `belly`,
+    /// `waist`, `hips`, `shoulder-l`, `upper-arm-l`, `forearm-l`, `hand-l`,
+    /// `thigh-l`, `shin-l`, `foot-l` and their `-r`; faces `front`, `back`,
+    /// `left`, `right`, `top`, `bottom`, `inner`, `outer`, `palm`; along 0..1;
+    /// times as shares of the clip), e.g. `hand-r/palm:chest/back/0.6@0.2-0.9`.
+    /// Repeatable; none: the text model reads them from the two motions'
+    /// descriptions (`--describe-only` prints that reading).
+    #[arg(long = "contact")]
+    pub contacts: Vec<String>,
     /// Motion: denoising steps (default 100).
     #[arg(long)]
     pub steps: Option<u32>,
@@ -127,9 +158,44 @@ pub struct GenerateCharacter {
     /// ENTRY is a name or id from `vault list --model mh-asset`. Repeatable.
     #[arg(long = "asset")]
     pub assets: Vec<String>,
-    /// Asset part: take off a worn asset (its name or vault id). Repeatable.
-    #[arg(long = "remove-asset")]
+    /// A held `--asset` works the ground (a hoe, a rake, a shovel): its end
+    /// goes on the ground ahead. Without it, it follows the motion's hands.
+    #[arg(long)]
+    pub held_ground: bool,
+    /// A one-handed held `--asset` is held as a matching pair, one in each
+    /// hand (dumbbells, drumsticks, ski poles).
+    #[arg(long)]
+    pub held_pair: bool,
+    /// A dye over the `--asset`s' own colors, `R,G,B` (0..255): it
+    /// multiplies their base color (a grey tail dyed black).
+    #[arg(long, value_parser = parse_rgb)]
+    pub asset_tint: Option<[u8; 3]>,
+    /// Asset part: take off an item by name: a garment, a worn asset (or its
+    /// vault id) or a motion clip. Repeatable.
+    #[arg(long = "remove-asset", alias = "remove")]
     pub remove_assets: Vec<String>,
+    /// Asset part: add an item file (an outfit, worn asset or motion clip
+    /// written by `--export outfit|asset|clip`). Repeatable.
+    #[arg(long = "item")]
+    pub items: Vec<std::path::PathBuf>,
+    /// With `--export outfit` (one garment) or `--export asset`: the item's
+    /// name.
+    #[arg(long)]
+    pub item_name: Option<String>,
+    /// Any part: the wind (m/s) the hair and clothing move in from now on,
+    /// kept with the character: 3 a light breeze, 6 moderate, 10 strong;
+    /// 0 back to still air.
+    #[arg(long)]
+    pub wind: Option<f64>,
+    /// With `--wind`: where it blows from, degrees about up from the
+    /// character's front (0 in the face, 90 from its left, 180 behind).
+    #[arg(long, default_value_t = 0.0, requires = "wind")]
+    pub wind_from: f64,
+    /// Any part: skirts and dresses hang as simulated cloth (`true`: soft
+    /// folds over the hips) or as cut (`false`) from now on, kept with the
+    /// character.
+    #[arg(long)]
+    pub cloth: Option<bool>,
     /// Vault directory for `--asset` (and for characters wearing vault
     /// assets). Defaults to the shared location.
     #[arg(long)]
@@ -178,11 +244,31 @@ fn parse_waypoint(s: &str) -> Result<Waypoint, String> {
     })
 }
 
+/// How a held `--asset` is held.
+#[derive(Clone)]
+struct Holding {
+    ground: bool,
+    pair: bool,
+    tint: Option<[u8; 3]>,
+}
+
+/// `R,G,B` (0..255).
+fn parse_rgb(s: &str) -> Result<[u8; 3], String> {
+    let v: Vec<u8> = s
+        .split(',')
+        .map(|p| p.trim().parse::<u8>().map_err(|e| format!("{p}: {e}")))
+        .collect::<Result<_, _>>()?;
+    v.try_into().map_err(|_| "three numbers, R,G,B".to_string())
+}
+
 /// `ENTRY[:ITEM]` with `ENTRY` taken as the vault id `id`.
-fn asset_spec(arg: &str, id: &str) -> AssetSpec {
+fn asset_spec(arg: &str, id: &str, held: &Holding) -> AssetSpec {
     AssetSpec {
         id: id.split_once(':').map_or(id, |(e, _)| e).to_string(),
         item: arg.split_once(':').map(|(_, i)| i.to_string()),
+        ground: held.ground,
+        pair: held.pair,
+        tint: held.tint,
     }
 }
 
@@ -191,6 +277,7 @@ fn resolve_assets(
     vault_dir: Option<&std::path::Path>,
     args: &[String],
     password: &thinfer_app::request::Secret,
+    held: &Holding,
 ) -> Result<Vec<AssetSpec>, String> {
     use thinfer_app::vault::{self, Vault};
     let model = CharacterModelId::MhAsset.to_string();
@@ -206,7 +293,7 @@ fn resolve_assets(
                 .ok_or_else(|| {
                     format!("no vault asset '{key}' (see `thinfer vault list --model {model}`)")
                 })?;
-            Ok(asset_spec(a, &e.id))
+            Ok(asset_spec(a, &e.id, held))
         })
         .collect()
 }
@@ -233,19 +320,37 @@ pub async fn run_character(args: GenerateCharacter) -> Result<(), String> {
         Some(p) if args.export.is_none() => {
             let glb = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
             thinfer_app::character::Doc::from_glb(&glb)
-                .map(|d| !d.assets.is_empty())
+                .map(|d| {
+                    !d.assets.is_empty() || d.partner.is_some_and(|p| !p.doc.assets.is_empty())
+                })
                 .unwrap_or(false)
         }
         _ => false,
+    } || match &args.partner {
+        Some(p) => {
+            let glb = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            thinfer_app::character::Doc::from_glb(&glb)
+                .map(|d| !d.assets.is_empty())
+                .unwrap_or(false)
+        }
+        None => false,
     };
     let (assets, password) = if args.assets.is_empty() && !wears_assets {
         (Vec::new(), None)
     } else {
         let password = crate::cmd::vault::read_password(false)?;
+        let holding = Holding {
+            ground: args.held_ground,
+            pair: args.held_pair,
+            tint: args.asset_tint,
+        };
         let assets = if args.remote.remote.is_some() {
-            args.assets.iter().map(|a| asset_spec(a, a)).collect()
+            args.assets
+                .iter()
+                .map(|a| asset_spec(a, a, &holding))
+                .collect()
         } else {
-            resolve_assets(args.vault_dir.as_deref(), &args.assets, &password)?
+            resolve_assets(args.vault_dir.as_deref(), &args.assets, &password, &holding)?
         };
         (assets, Some(password.expose().to_string()))
     };
@@ -258,6 +363,7 @@ pub async fn run_character(args: GenerateCharacter) -> Result<(), String> {
             .as_deref()
             .map(super::video::base64_file)
             .transpose()?,
+        character_upload: None,
         ref_images: (!args.ref_images.is_empty())
             .then(|| {
                 args.ref_images
@@ -268,6 +374,7 @@ pub async fn run_character(args: GenerateCharacter) -> Result<(), String> {
             .transpose()?,
         face_views: args.face_views,
         describe_only: args.describe_only.then_some(true),
+        views_only: args.views_only.then_some(true),
         describe_model: args.describe_model,
         reading: args
             .reading
@@ -288,10 +395,13 @@ pub async fn run_character(args: GenerateCharacter) -> Result<(), String> {
                     std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
                 let mut v: serde_json::Value =
                     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?;
-                serde_json::from_value::<Vec<thinfer_client::wire::GarmentReading>>(
-                    v["garments"].take(),
-                )
-                .map_err(|e| format!("{}: garments: {e}", p.display()))
+                // `{"garments": [..]}` (an outfit reading) or the list alone.
+                let list = match v.get_mut("garments") {
+                    Some(g) => g.take(),
+                    None => v,
+                };
+                serde_json::from_value::<Vec<thinfer_client::wire::GarmentReading>>(list)
+                    .map_err(|e| format!("{}: garments: {e}", p.display()))
             })
             .transpose()?,
         view_images: (!args.view_images.is_empty())
@@ -315,9 +425,29 @@ pub async fn run_character(args: GenerateCharacter) -> Result<(), String> {
         controls: (!controls.is_empty()).then_some(controls),
         replace: args.replace.then_some(true),
         seconds: args.seconds.as_deref().map(parse_seconds).transpose()?,
+        voice: args
+            .voice
+            .as_deref()
+            .map(super::video::base64_file)
+            .transpose()?,
         waypoints: (!args.waypoints.is_empty())
             .then(|| args.waypoints.iter().map(|w| parse_waypoint(w)).collect())
             .transpose()?,
+        pair: (args.partner.is_some()
+            || args.partner_prompt.is_some()
+            || !args.contacts.is_empty())
+        .then(|| {
+            Ok::<_, String>(Box::new(PairSpec {
+                partner: args
+                    .partner
+                    .as_deref()
+                    .map(super::video::base64_file)
+                    .transpose()?,
+                partner_prompt: args.partner_prompt,
+                contacts: (!args.contacts.is_empty()).then_some(args.contacts),
+            }))
+        })
+        .transpose()?,
         steps: args.steps,
         guidance: args.guidance,
         clip_name: args.clip_name,
@@ -325,12 +455,35 @@ pub async fn run_character(args: GenerateCharacter) -> Result<(), String> {
         export: args.export,
         assets: (!assets.is_empty()).then_some(assets),
         remove_assets: (!args.remove_assets.is_empty()).then_some(args.remove_assets),
+        items: (!args.items.is_empty())
+            .then(|| {
+                args.items
+                    .iter()
+                    .map(|p| {
+                        std::fs::read_to_string(p)
+                            .map_err(|e| format!("item file {}: {e}", p.display()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?,
+        item_name: args.item_name,
+        wind: args.wind.map(|speed| thinfer_client::wire::CharacterWind {
+            speed,
+            from: args.wind_from,
+        }),
+        cloth: args.cloth,
         password,
     };
+    let views_only = args.views_only;
+    let output = args.output.clone();
     if args.remote.remote.is_some() {
-        return super::run_remote(&args.remote, JobSpec::Character(spec), args.output)
-            .await
-            .map(drop);
+        super::run_remote(
+            &args.remote,
+            JobSpec::Character(Box::new(spec)),
+            args.output,
+        )
+        .await?;
+        return split_views(views_only, &output);
     }
     let ram = parse_budget(
         "--ram-budget",
@@ -368,6 +521,23 @@ pub async fn run_character(args: GenerateCharacter) -> Result<(), String> {
         ram,
         vram,
     )
-    .await
-    .map(drop)
+    .await?;
+    split_views(views_only, &output)
+}
+
+/// A views-only result: each view written as `<output stem>.view<N>.png`.
+fn split_views(views_only: bool, output: &std::path::Path) -> Result<(), String> {
+    if !views_only {
+        return Ok(());
+    }
+    let packed = std::fs::read(output).map_err(|e| format!("{}: {e}", output.display()))?;
+    for (i, png) in thinfer_app::character::views::unpack(&packed)?
+        .into_iter()
+        .enumerate()
+    {
+        let path = output.with_extension(format!("view{i}.png"));
+        std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
+        eprintln!("wrote {}", path.display());
+    }
+    std::fs::remove_file(output).map_err(|e| format!("{}: {e}", output.display()))
 }

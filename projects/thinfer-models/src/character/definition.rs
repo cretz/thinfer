@@ -8,7 +8,7 @@
 //! the definition the average lost.
 
 use crate::anny::AnnyData;
-use crate::anny::geom::{V3, add, scale, sub};
+use crate::anny::geom::{V3, add, dot, scale, sub};
 use crate::anny::model::{Shape, coefficients, rest};
 
 /// The lean, muscular extreme the relief is read from.
@@ -86,4 +86,47 @@ pub fn offsets(data: &AnnyData, shape: &Shape, amount: f64) -> Result<Vec<(u32, 
         tracing::info!(target: "thinfer::diag", vertices = mm.len(), median_mm = format!("{:.2}", mm[mm.len() / 2]), p95_mm = format!("{:.2}", mm[mm.len() * 95 / 100]), max_mm = format!("{max:.2}"), "anatomical definition");
     }
     Ok(out)
+}
+
+/// Per vertex, how much more fat (m) covers this body than the same body at
+/// average weight: how far its surface stands out along the normal past
+/// that body's (0 where it does not). Generic relief (a skin's normal map,
+/// sculpted on an average body) lies that much deeper under it: a feature
+/// buried deeper spreads its relief by about its depth.
+pub fn fat_excess(data: &AnnyData, shape: &Shape) -> Result<Vec<f64>, String> {
+    let eval = |s: &Shape| -> Result<Vec<V3>, String> {
+        Ok(rest(data, &coefficients(data, s).map_err(|e| e.to_string())?).vertices)
+    };
+    let mut average = shape.clone();
+    average
+        .set("weight", AVERAGE_WEIGHT)
+        .map_err(|e| e.to_string())?;
+    let (base, average) = (eval(shape)?, eval(&average)?);
+    let normals = super::vertex_normals(&base, &data.tris);
+    Ok((0..base.len())
+        .map(|v| dot(sub(base[v], average[v]), normals[v]).max(0.0))
+        .collect())
+}
+
+/// The weight phenotype of an average body (MakeHuman's middle).
+const AVERAGE_WEIGHT: f64 = 0.5;
+
+/// Per vertex, the skinning weight of the bones whose label contains `part`
+/// (any case; 0..1): how much of it that part moves.
+pub fn bone_share(data: &AnnyData, part: &str) -> Vec<f64> {
+    let part = part.to_lowercase();
+    let on: Vec<bool> = data
+        .bone_labels
+        .iter()
+        .map(|l| l.to_lowercase().contains(&part))
+        .collect();
+    data.skin
+        .iter()
+        .map(|w| {
+            w.iter()
+                .filter(|(b, _)| on[*b as usize])
+                .map(|(_, x)| *x as f64)
+                .sum()
+        })
+        .collect()
 }

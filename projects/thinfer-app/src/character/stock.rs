@@ -77,10 +77,21 @@ pub fn relief(
 /// The relief map's working size (the body sheet's).
 const RELIEF_SIZE: u32 = thinfer_models::character::atlas::BODY_SIZE;
 
-/// The files of the stock assets `items` (their folders).
+/// The mouth every character has, worn unless an asset replaces it:
+/// MakeHuman's sculpted teeth and tongue (the body's own are a smooth
+/// ribbon and a plain lump). Not in a character's document: older ones get
+/// them too.
+pub const MOUTH: [&str; 2] = [
+    "teeth/teeth_base/teeth_base.mhclo",
+    "tongue/tongue01/tongue01.mhclo",
+];
+
+/// The files of the stock assets `items` (their folders), and the mouth's.
 pub fn files_of<'a>(items: impl IntoIterator<Item = &'a String>) -> Vec<FileRef> {
     let dirs: Vec<&str> = items
         .into_iter()
+        .map(String::as_str)
+        .chain(MOUTH)
         .map(|i| i.rsplit_once('/').map_or("", |(d, _)| d))
         .collect();
     MANIFEST
@@ -191,6 +202,9 @@ mod tests {
                     skin(&p, tone)
                 );
             }
+        }
+        for m in MOUTH {
+            assert!(MANIFEST.get(m).is_some(), "{m}");
         }
         for f in [false, true] {
             assert!(MANIFEST.get(&brows(f)).is_some());

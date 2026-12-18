@@ -10,25 +10,37 @@
 
 pub mod atlas;
 pub mod beard;
+pub mod cloth;
+pub mod cords;
 pub mod correctives;
 pub mod definition;
 pub mod difflocks;
 pub mod dinov2;
 pub mod drape;
+pub mod duet;
+pub mod eye_tissue;
 pub mod face;
 pub mod garment;
 pub mod gltf;
 pub mod graph;
 pub mod groom;
 pub mod hair;
+pub mod held;
+pub mod jiggle;
+pub mod locks;
 pub mod proxy;
 pub mod safehair;
 pub mod safehair_refine;
+pub mod skirt;
 pub mod stock;
 pub mod strand_curl;
+pub mod straps;
 pub mod subdiv;
 pub mod surface;
+pub mod tail;
+pub mod talk;
 pub mod views;
+pub mod wind;
 
 use crate::anny::geom::{I3, M3, V3, add, cross, dot, mat_mul, mat_vec, norm, quat, scale, sub};
 use crate::anny::model::{Body, Rigid, pose};
@@ -45,6 +57,9 @@ pub struct Rest<'a> {
     pub body: Body,
     /// Anny-frame height (z) of the soles: the ground plane.
     pub ground: f64,
+    /// The body's skin weights as exported: Anny's, plus any rig of the
+    /// character's own (a bust's soft tissue).
+    pub skin: Vec<Vec<(u32, f32)>>,
 }
 
 impl<'a> Rest<'a> {
@@ -54,7 +69,12 @@ impl<'a> Rest<'a> {
             .iter()
             .map(|&v| body.vertices[v as usize][2])
             .fold(f64::INFINITY, f64::min);
-        Self { data, body, ground }
+        Self {
+            data,
+            body,
+            ground,
+            skin: data.skin.clone(),
+        }
     }
 
     fn bone(&self, name: &str) -> usize {
@@ -206,6 +226,20 @@ pub struct Part {
     pub sheet: Sheet,
 }
 
+/// Template vertices fixed to the skull (the upper teeth): no face unit
+/// moves them, nor what is fitted to them. (The face unit targets carry the
+/// upper teeth partway with the jaw: open, they sank into the mouth as one
+/// wall.)
+fn skull_vertices(data: &AnnyData) -> std::collections::HashSet<u32> {
+    BODY_PARTS
+        .iter()
+        .filter(|p| p.rigid == Some("Head"))
+        .flat_map(|p| p.groups.iter())
+        .filter_map(|g| data.base.group(g))
+        .flat_map(|g| g.faces.iter().flatten().copied())
+        .collect()
+}
+
 /// The body parts every character has.
 pub const BODY_PARTS: [Part; 8] = [
     Part {
@@ -315,6 +349,26 @@ pub struct Layer {
     /// Body triangles (into [`AnnyData::tris`]) this layer covers.
     pub hides: Vec<usize>,
     pub look: Look,
+    /// Its own motion beyond its skinning; `None`: skinned only.
+    pub motion: Option<LayerMotion>,
+}
+
+/// A layer's own motion in the clips beyond its skinning (cloth simulated
+/// through them): morph targets, per vertex rest-space (Anny frame)
+/// position and normal deltas, and per clip, per frame, their weights.
+#[derive(Clone)]
+pub struct LayerMotion {
+    pub targets: Vec<(Vec<V3>, Vec<V3>)>,
+    pub weights: Vec<Vec<Vec<f32>>>,
+}
+
+/// A layer mesh's animated morph weights: its face units (left at rest),
+/// correctives and own motion, in that order.
+struct LayerMorphs<'a> {
+    node: usize,
+    face: usize,
+    correctives: usize,
+    motion: Option<&'a LayerMotion>,
 }
 
 impl Layer {
@@ -386,6 +440,8 @@ impl Layer {
             normals: Vec::new(),
             tangents: Vec::new(),
             anchor,
+            // Its motion's targets are per vertex of the old mesh.
+            motion: None,
             ..self
         }
     }
@@ -461,6 +517,9 @@ impl LayerSmoother {
 /// Skin whose cloth is this close to an opening (m) stays in [`covered`].
 const NEAR_OPENING: f64 = 0.03;
 
+/// Cloth this close to the skin (m) touches it: no gap to see skin down.
+const TOUCHING: f64 = 0.002;
+
 /// The skin a clothing layer hides: the body's rendered skin triangles
 /// whose corners all have the layer just outside them (within `gap`, out
 /// along their normal), plus the layer's own `hides` (its cut's rule, which
@@ -522,10 +581,14 @@ pub fn covered(data: &AnnyData, body: &Body, layer: &Layer, gap: f64) -> Vec<usi
             let d = sub(q, p);
             let n = normals[v as usize];
             let (l, along) = (norm(d), d[0] * n[0] + d[1] * n[1] + d[2] * n[2]);
-            let at_rim = rim_points.iter().any(|r| norm(sub(*r, q)) < NEAR_OPENING);
-            // Skin by an opening (collar, cuff, hem) stays: the cloth stands
-            // off it, so it is seen down the gap.
-            let under = !at_rim && (l < 0.002 || (l < gap && along > -0.2 * l));
+            let touching = l < TOUCHING;
+            // Skin by an opening (collar, cuff, hem) stays where the cloth
+            // stands off it: it is seen down the gap. Skin the cloth touches
+            // shows no gap; kept, it poked through near the edge wherever
+            // the pose moved cloth and skin apart (a leotard's back edge
+            // in teeth along the skin's triangles, arms overhead).
+            let at_rim = !touching && rim_points.iter().any(|r| norm(sub(*r, q)) < NEAR_OPENING);
+            let under = !at_rim && (touching || (l < gap && along > -0.2 * l));
             (under, at_rim)
         })
     };
@@ -539,20 +602,68 @@ pub fn covered(data: &AnnyData, body: &Body, layer: &Layer, gap: f64) -> Vec<usi
         .collect()
 }
 
+/// A joint added to Anny's skeleton (a skirt's hinge): its parent bone, its
+/// rest pose (Anny frame) and, per clip in order, its posed world pose per
+/// frame ([`pose`]'s space). Layers skin to it as bone `bone_count() + i`
+/// for the `i`th added joint.
+pub struct AddedJoint {
+    pub name: String,
+    pub parent: usize,
+    pub rest: Rigid,
+    pub frames: Vec<Vec<Rigid>>,
+}
+
+/// The ground a clip stands on ([`pose`]'s space, Y up): the lowest the
+/// toes reach over the whole clip. (Each frame's lower toe was no floor: a
+/// cartwheel lifts both feet above the head, and what kept off that floor
+/// was flung up past the feet.)
+pub fn clip_ground(data: &AnnyData, body: &Body, frames: &[Vec<Rigid>]) -> f64 {
+    let toes: Vec<usize> = ["LeftToeBase", "RightToeBase"]
+        .iter()
+        .filter_map(|n| data.bone_labels.iter().position(|b| b == n))
+        .collect();
+    frames
+        .iter()
+        .flat_map(|d| {
+            let (world, _) = pose(data, body, d);
+            toes.iter().map(move |&t| world[t].t[1]).collect::<Vec<_>>()
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// A clip as exported: the skeleton's posed frames and, per frame, the
+/// face's ARKit units ([`FACIAL_ACTIONS`] order; empty: the face at rest).
+#[derive(Clone, Debug)]
+pub struct ClipFrames {
+    pub name: String,
+    pub fps: f32,
+    pub frames: Vec<Vec<Rigid>>,
+    pub face: Vec<[f32; talk::UNITS]>,
+}
+
+impl ClipFrames {
+    /// The face's units at frame `t` (rest past the track's end).
+    pub fn face_at(&self, t: usize) -> [f32; talk::UNITS] {
+        self.face.get(t).copied().unwrap_or([0.0; talk::UNITS])
+    }
+}
+
 /// Export the character (and optional retargeted clips) as GLB. With
 /// `correctives` (baked for `clips`, in their order), the body and every
 /// layer carry the corrective morph targets and each clip animates their
-/// weights.
+/// weights. `added` joints extend the skeleton.
 pub fn export_glb(
     rest: &Rest,
     looks: &[(&str, Look)],
     layers: &[Layer],
-    clips: &[(String, f32, Vec<Vec<Rigid>>)],
+    clips: &[ClipFrames],
     correctives: Option<&correctives::Baked>,
+    added: &[AddedJoint],
     extras: serde_json::Value,
 ) -> Vec<u8> {
     let data = rest.data;
     let nb = data.bone_count();
+    let talking = clips.iter().any(|c| !c.face.is_empty());
     let mut g = gltf::Gltf::default();
 
     // Skeleton: joint nodes with constant local translations; the root
@@ -578,14 +689,31 @@ pub fn export_glb(
             q.map(|x| x as f32),
         ));
     }
+    let added_g: Vec<Rigid> = added.iter().map(|a| rest.rigid_to_gltf(&a.rest)).collect();
+    for (a, ag) in added.iter().zip(&added_g) {
+        let local = rest_g[a.parent].inverse().then(ag);
+        let q = quat(&local.r);
+        joints.push(g.node(&a.name, local.t.map(|x| x as f32), q.map(|x| x as f32)));
+    }
     for b in 0..nb {
         let kids: Vec<usize> = (0..nb)
             .filter(|&c| parent(c) == b as i32)
             .map(|c| joints[c])
+            .chain(
+                added
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| a.parent == b)
+                    .map(|(i, _)| joints[nb + i]),
+            )
             .collect();
         g.set_children(joints[b], &kids);
     }
-    let inv: Vec<[f32; 16]> = rest_g.iter().map(|x| mat4(&x.inverse())).collect();
+    let inv: Vec<[f32; 16]> = rest_g
+        .iter()
+        .chain(&added_g)
+        .map(|x| mat4(&x.inverse()))
+        .collect();
     let skin = g.skin(&joints, &inv, joints[0]);
 
     // Materials.
@@ -644,6 +772,7 @@ pub fn export_glb(
     let mut out_j: Vec<[u16; 4]> = Vec::new();
     let mut out_w: Vec<f32> = Vec::new();
     let mut src: Vec<u32> = Vec::new();
+    let skull = skull_vertices(data);
     let mut prims = Vec::new();
     for part in &BODY_PARTS {
         let Some(&mat) = mat_of.get(part.name) else {
@@ -685,7 +814,7 @@ pub fn export_glb(
                         out_nrm.extend(mat_vec(&ANNY_TO_SOMA, normals[p]).map(|x| x as f32));
                         let uv = uvs[ut[c] as usize];
                         out_uv.extend([uv[0] as f32, (1.0 - uv[1]) as f32]);
-                        let (j, w) = top4(&subdiv::mix_skin(&sd.points[p], &data.skin), rigid);
+                        let (j, w) = top4(&subdiv::mix_skin(&sd.points[p], &rest.skin), rigid);
                         out_j.push(j);
                         out_w.extend(w);
                         src.push(p as u32);
@@ -718,6 +847,9 @@ pub fn export_glb(
         let mut idx = Vec::new();
         let mut val = Vec::new();
         for (o, &p) in src.iter().enumerate() {
+            if skull.contains(&p) {
+                continue;
+            }
             let d = subdiv::mix(&sd.points[p as usize], |v| {
                 [0, 1, 2].map(|k| row[v * 3 + k] as f64)
             });
@@ -726,7 +858,7 @@ pub fn export_glb(
                 val.push(mat_vec(&ANNY_TO_SOMA, d).map(|x| x as f32));
             }
         }
-        targets.push(g.sparse_vec3(nvo, &idx, &val));
+        targets.push(gltf::Target::positions(g.sparse_vec3(nvo, &idx, &val)));
     }
     let mut target_names: Vec<String> = FACIAL_ACTIONS.iter().map(|s| s.to_string()).collect();
     // Pose correctives: rest-space Anny vertex offsets, dense per target so
@@ -755,7 +887,7 @@ pub fn export_glb(
                 val.push(mat_vec(&ANNY_TO_SOMA, d).map(|x| x as f32));
             }
         }
-        targets.push(g.sparse_vec3(nvo, &idx, &val));
+        targets.push(gltf::Target::positions(g.sparse_vec3(nvo, &idx, &val)));
         target_names.push(format!("corrective {i}"));
     }
     let primitives: Vec<gltf::Primitive> = prims
@@ -818,7 +950,7 @@ pub fn export_glb(
                 let mut lv = Vec::new();
                 for (o, anchor) in layer.anchor.iter().enumerate() {
                     let mut d = [0.0; 3];
-                    for &(v, w) in anchor {
+                    for &(v, w) in anchor.iter().filter(|(v, _)| !skull.contains(v)) {
                         for a in 0..3 {
                             d[a] += w * row[v as usize * 3 + a] as f64;
                         }
@@ -828,7 +960,7 @@ pub fn export_glb(
                         lv.push(mat_vec(&ANNY_TO_SOMA, d).map(|x| x as f32));
                     }
                 }
-                ltargets.push(g.sparse_vec3(nl, &li, &lv));
+                ltargets.push(gltf::Target::positions(g.sparse_vec3(nl, &li, &lv)));
                 names.push(name.to_string());
             }
         }
@@ -860,18 +992,61 @@ pub fn export_glb(
                         lv.push(mat_vec(&ANNY_TO_SOMA, d).map(|x| x as f32));
                     }
                 }
-                ltargets.push(g.sparse_vec3(nl, &li, &lv));
+                ltargets.push(gltf::Target::positions(g.sparse_vec3(nl, &li, &lv)));
             }
         }
+        // Its own motion beyond its skinning (cloth simulated through the
+        // clips): position and normal deltas. Normals given for one target
+        // are given for all (zero for the others).
+        let own_from = ltargets.len();
+        if let Some(m) = &layer.motion {
+            let nl = layer.positions.len();
+            for (k, (dp, dn)) in m.targets.iter().enumerate() {
+                let mut li = Vec::new();
+                let mut lp = Vec::new();
+                let mut lq = Vec::new();
+                for (o, (p, n)) in dp.iter().zip(dn).enumerate() {
+                    if p.iter().chain(n).any(|x| x.abs() > 1e-7) {
+                        li.push(o as u32);
+                        lp.push(mat_vec(&ANNY_TO_SOMA, *p).map(|x| x as f32));
+                        lq.push(mat_vec(&ANNY_TO_SOMA, *n).map(|x| x as f32));
+                    }
+                }
+                let position = g.sparse_vec3(nl, &li, &lp);
+                let normal = g.sparse_vec3(nl, &li, &lq);
+                ltargets.push(gltf::Target {
+                    position,
+                    normal: Some(normal),
+                });
+                names.push(format!("cloth {k}"));
+            }
+            if own_from > 0 {
+                let zero = g.sparse_vec3(nl, &[], &[]);
+                for t in &mut ltargets[..own_from] {
+                    t.normal = Some(zero);
+                }
+            }
+        }
+        // An anisotropic material's highlight runs by the tangent: one
+        // along its UV u, smooth across the mesh (renderers otherwise take
+        // it per triangle, and the highlight breaks into facets).
+        let tangents = if layer.tangents.len() == layer.positions.len() {
+            layer.tangents.clone()
+        } else if layer.look.material.anisotropy.is_some()
+            && layer.uvs.len() == layer.positions.len()
+        {
+            uv_tangents(&layer.positions, &layer.uvs, &layer.tris)
+        } else {
+            Vec::new()
+        };
         let prim = gltf::Primitive {
             positions: g.floats(&pos, 3, true, true),
             normals: Some(g.floats(&nrm, 3, true, false)),
             uvs: (!uv.is_empty()).then(|| g.floats(&uv, 2, true, false)),
-            tangents: (layer.tangents.len() == layer.positions.len()).then(|| {
+            tangents: (tangents.len() == layer.positions.len()).then(|| {
                 // glTF TANGENT: xyz unit and orthogonal to the normal, w the
                 // bitangent's handedness.
-                let t: Vec<f32> = layer
-                    .tangents
+                let t: Vec<f32> = tangents
                     .iter()
                     .zip(&ln)
                     .flat_map(|(&t, &n)| {
@@ -911,18 +1086,32 @@ pub fn export_glb(
         let mesh = g.mesh(&layer.name, &[prim], &names);
         let node = g.mesh_node(&layer.name, mesh, Some(skin));
         layer_nodes.push(node);
-        if !ltargets.is_empty() {
-            layer_morphs.push(node);
+        // Animated: the face units (a talking clip's), its correctives'
+        // weights and its own motion's.
+        let corrected = anchored && !corrective_fields.is_empty();
+        if corrected || (anchored && talking) || layer.motion.is_some() {
+            layer_morphs.push(LayerMorphs {
+                node,
+                face: if anchored { FACIAL_ACTIONS.len() } else { 0 },
+                correctives: if corrected {
+                    corrective_fields.len()
+                } else {
+                    0
+                },
+                motion: layer.motion.as_ref(),
+            });
         }
     }
 
     // Animations: local rotations of every joint, root translation too, and
-    // the corrective weights.
-    for (ci, (name, fps, frames)) in clips.iter().enumerate() {
+    // the face's and the correctives' weights.
+    for (ci, clip) in clips.iter().enumerate() {
+        let (name, fps, frames) = (&clip.name, clip.fps, &clip.frames);
         let times: Vec<f32> = (0..frames.len()).map(|t| t as f32 / fps).collect();
-        let mut rot = vec![Vec::with_capacity(frames.len() * 4); nb];
+        let mut rot = vec![Vec::with_capacity(frames.len() * 4); nb + added.len()];
         let mut root_t = Vec::with_capacity(frames.len() * 3);
-        let mut prev = vec![[0.0f64; 4]; nb];
+        let mut added_t = vec![Vec::with_capacity(frames.len() * 3); added.len()];
+        let mut prev = vec![[0.0f64; 4]; nb + added.len()];
         for (t, d) in frames.iter().enumerate() {
             // The rig poses straight into SOMA's (= glTF's) frame.
             let (wg, _) = pose(data, &rest.body, d);
@@ -943,27 +1132,69 @@ pub fn export_glb(
                     root_t.extend(local.t.map(|x| x as f32));
                 }
             }
+            for (i, a) in added.iter().enumerate() {
+                let Some(w) = a.frames.get(ci).and_then(|f| f.get(t)) else {
+                    continue;
+                };
+                let local = wg[a.parent].inverse().then(w);
+                let mut q = quat(&local.r);
+                let b = nb + i;
+                if t > 0 && q.iter().zip(&prev[b]).map(|(a, b)| a * b).sum::<f64>() < 0.0 {
+                    q = q.map(|x| -x);
+                }
+                prev[b] = q;
+                rot[b].extend(q.map(|x| x as f32));
+                added_t[i].extend(local.t.map(|x| x as f32));
+            }
         }
         let mut channels: Vec<(usize, &str, Vec<f32>)> = Vec::with_capacity(nb + 2);
         channels.push((joints[0], "translation", root_t));
         for (b, r) in rot.into_iter().enumerate() {
-            channels.push((joints[b], "rotation", r));
+            if r.len() == frames.len() * 4 {
+                channels.push((joints[b], "rotation", r));
+            }
         }
-        if let Some(w) = correctives.and_then(|c| c.weights.get(ci)) {
+        for (i, t) in added_t.into_iter().enumerate() {
+            if t.len() == frames.len() * 3 {
+                channels.push((joints[nb + i], "translation", t));
+            }
+        }
+        let corr = correctives.and_then(|c| c.weights.get(ci));
+        if corr.is_some() || talking {
             let n = corrective_fields.len();
             let mut body_w = Vec::with_capacity(frames.len() * (FACIAL_ACTIONS.len() + n));
-            let mut layer_w = Vec::with_capacity(frames.len() * n);
-            for wt in w.iter().take(frames.len()) {
-                body_w.extend(std::iter::repeat_n(0.0f32, FACIAL_ACTIONS.len()));
-                body_w.extend(wt);
-                // Anchored layers carry the face units first, like the body.
-                layer_w.extend(std::iter::repeat_n(0.0f32, FACIAL_ACTIONS.len()));
-                layer_w.extend(wt);
+            for t in 0..frames.len() {
+                body_w.extend(clip.face_at(t));
+                match corr.and_then(|c| c.get(t)) {
+                    Some(wt) => body_w.extend(wt),
+                    None => body_w.extend(std::iter::repeat_n(0.0f32, n)),
+                }
             }
             channels.push((body_node, "weights", body_w));
-            for &node in &layer_morphs {
-                channels.push((node, "weights", layer_w.clone()));
+        }
+        for m in &layer_morphs {
+            let own = m.motion.map_or(0, |o| o.targets.len());
+            let mut w = Vec::with_capacity(frames.len() * (m.face + m.correctives + own));
+            for t in 0..frames.len() {
+                w.extend(&clip.face_at(t)[..m.face]);
+                let corr = correctives
+                    .and_then(|c| c.weights.get(ci))
+                    .and_then(|c| c.get(t))
+                    .filter(|_| m.correctives > 0);
+                match corr {
+                    Some(c) => w.extend(c),
+                    None => w.extend(std::iter::repeat_n(0.0f32, m.correctives)),
+                }
+                match m
+                    .motion
+                    .and_then(|o| o.weights.get(ci))
+                    .and_then(|c| c.get(t))
+                {
+                    Some(o) => w.extend(o),
+                    None => w.extend(std::iter::repeat_n(0.0f32, own)),
+                }
             }
+            channels.push((m.node, "weights", w));
         }
         g.animation(name, &times, &channels);
     }
@@ -978,7 +1209,7 @@ pub fn export_glb(
 }
 
 /// The four strongest influences, renormalized; `rigid` overrides with one bone.
-fn top4(s: &[(u32, f32)], rigid: Option<u32>) -> ([u16; 4], [f32; 4]) {
+pub fn top4(s: &[(u32, f32)], rigid: Option<u32>) -> ([u16; 4], [f32; 4]) {
     if let Some(b) = rigid {
         return ([b as u16, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]);
     }
@@ -996,6 +1227,32 @@ fn top4(s: &[(u32, f32)], rigid: Option<u32>) -> ([u16; 4], [f32; 4]) {
 }
 
 /// Area-weighted vertex normals.
+/// Per-vertex tangents along UV u (the direction u grows in on the
+/// surface), each triangle's weighted by its UV area.
+pub fn uv_tangents(verts: &[V3], uvs: &[[f64; 2]], tris: &[[u32; 3]]) -> Vec<V3> {
+    let mut t = vec![[0.0; 3]; verts.len()];
+    for tri in tris {
+        let [a, b, c] = tri.map(|i| verts[i as usize]);
+        let [ua, ub, uc] = tri.map(|i| uvs[i as usize]);
+        let (e1, e2) = (sub(b, a), sub(c, a));
+        let (d1, d2) = (
+            [ub[0] - ua[0], ub[1] - ua[1]],
+            [uc[0] - ua[0], uc[1] - ua[1]],
+        );
+        let det = d1[0] * d2[1] - d2[0] * d1[1];
+        if det.abs() < 1e-14 {
+            continue;
+        }
+        // dP/du times the UV area (det): sign(det) keeps it pointing along u.
+        let f = sub(scale(e1, d2[1]), scale(e2, d1[1]));
+        let f = scale(f, det.signum());
+        for &i in tri {
+            t[i as usize] = add(t[i as usize], f);
+        }
+    }
+    t
+}
+
 pub fn vertex_normals(verts: &[V3], tris: &[[u32; 3]]) -> Vec<V3> {
     let mut n = vec![[0.0; 3]; verts.len()];
     for t in tris {

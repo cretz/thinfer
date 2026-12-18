@@ -10,9 +10,9 @@ use crate::model::TextModelId;
 use crate::progress::Stage;
 use crate::tools::{FinishReason, ToolCall};
 use crate::wire::{
-    Capabilities, CreateResponse, CreateSession, JobEvent, JobKeyDelivery, JobList, JobPatch,
-    JobPause, JobResult, JobResume, JobSpec, JobStatus, ModelList, PauseMode, SealedJob,
-    SessionInfo, SessionPatch, TextSessionRef, UploadResponse,
+    Capabilities, CreateResponse, CreateSession, JobEvent, JobList, JobPatch, JobPause, JobResult,
+    JobResume, JobSpec, JobStatus, ModelList, PauseMode, SealedJob, SessionInfo, SessionPatch,
+    TextSessionRef, UploadResponse,
 };
 use crate::{Error, sse};
 
@@ -343,8 +343,8 @@ impl Client {
         .await
     }
 
-    /// Seal `spec` under `key` and queue it. The key stays here until the
-    /// worker asks for it ([`Self::follow`] delivers it).
+    /// Seal `spec` under `key` and queue it with the key (the server holds it
+    /// in RAM until the job ends, so the job runs without this client).
     pub async fn submit(
         &self,
         spec: &JobSpec,
@@ -354,15 +354,16 @@ impl Client {
         let json = Zeroizing::new(
             serde_json::to_vec(spec).map_err(|e| Error::Protocol(format!("encode spec: {e}")))?,
         );
-        let sealed = SealedJob {
+        let mut sealed = SealedJob {
             sealed: jobkey::seal_b64(&key, &json),
             uploads: spec.upload_ids(),
             priority: opts.priority,
-            key_proof: Some(key.proof_b64()),
+            key: key.to_b64().to_string(),
             preempt: opts.preempt,
         };
-        let created: CreateResponse =
-            Self::json(self.req(reqwest::Method::POST, "/jobs").json(&sealed)).await?;
+        let created = Self::json(self.req(reqwest::Method::POST, "/jobs").json(&sealed)).await;
+        zeroize::Zeroize::zeroize(&mut sealed.key);
+        let created: CreateResponse = created?;
         Ok(Job {
             id: created.id,
             queue_position: created.queue_position,
@@ -440,7 +441,6 @@ impl Client {
                 }
                 match frame.event {
                     JobEvent::Queued { position } => on(Update::Queued { position }),
-                    JobEvent::KeyRequired => self.deliver_key(job).await?,
                     JobEvent::Started => on(Update::Started),
                     JobEvent::Progress { stage } => on(Update::Progress(stage.into())),
                     JobEvent::Log { message } => on(Update::Log(&message)),
@@ -460,20 +460,6 @@ impl Client {
             }
         }
         Ok(None)
-    }
-
-    async fn deliver_key(&self, job: &Job) -> Result<(), Error> {
-        let body = JobKeyDelivery {
-            key: job.key.to_b64().to_string(),
-        };
-        let sent = Self::send(
-            self.req(reqwest::Method::POST, &format!("/jobs/{}/key", job.id))
-                .json(&body),
-        )
-        .await;
-        let mut key = body.key;
-        zeroize::Zeroize::zeroize(&mut key);
-        sent.map(drop)
     }
 
     /// Fetch and open a finished job's artifact. The server deletes the job

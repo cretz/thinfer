@@ -67,6 +67,9 @@ pub struct Material {
     /// Anisotropic highlight (KHR_materials_anisotropy): strength (0..1) and
     /// the direction's rotation (rad) from the primitive's tangent.
     pub anisotropy: Option<(f32, f32)>,
+    /// Application data in the material's `extras` (other importers ignore
+    /// it), e.g. a hair's curl for renderers that grow fibers.
+    pub extras: Option<Value>,
 }
 
 /// Subsurface hint for skin.
@@ -98,6 +101,7 @@ impl Default for Material {
             sheen: None,
             scatter: None,
             anisotropy: None,
+            extras: None,
         }
     }
 }
@@ -115,8 +119,26 @@ pub struct Primitive {
     pub weights: Option<usize>,
     pub indices: usize,
     pub material: usize,
-    /// Morph target position deltas, one accessor per target.
-    pub targets: Vec<usize>,
+    /// Morph targets, one per target.
+    pub targets: Vec<Target>,
+}
+
+/// One morph target of a primitive: its position deltas' accessor and,
+/// optionally, its normal deltas'.
+#[derive(Clone, Copy)]
+pub struct Target {
+    pub position: usize,
+    pub normal: Option<usize>,
+}
+
+impl Target {
+    /// A target that moves the positions only.
+    pub fn positions(position: usize) -> Target {
+        Target {
+            position,
+            normal: None,
+        }
+    }
 }
 
 impl Gltf {
@@ -310,6 +332,9 @@ impl Gltf {
                 json!({"anisotropyStrength": s, "anisotropyRotation": r}),
             ));
         }
+        if let Some(x) = &m.extras {
+            v["extras"] = x.clone();
+        }
         if !ext.is_empty() {
             self.extensions.extend(ext.iter().map(|(k, _)| *k));
             v["extensions"] =
@@ -342,7 +367,10 @@ impl Gltf {
                     o["targets"] = json!(
                         p.targets
                             .iter()
-                            .map(|t| json!({"POSITION": t}))
+                            .map(|t| match t.normal {
+                                Some(n) => json!({"POSITION": t.position, "NORMAL": n}),
+                                None => json!({"POSITION": t.position}),
+                            })
                             .collect::<Vec<_>>()
                     );
                 }

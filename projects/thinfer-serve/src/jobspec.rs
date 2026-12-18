@@ -194,14 +194,25 @@ pub fn spec_into_request(
             req.validate()?;
             Ok(Built::new(JobRequest::Audio(req), disable_coopmat))
         }
-        JobSpec::Character(s) => {
-            let req = thinfer_app::character::request_from_spec(
-                s,
+        JobSpec::Character(mut s) => {
+            // The character to build on, sent as a sealed upload (it wins over
+            // an inline one), kept sealed until the job reads it.
+            let upload = s.character_upload.take();
+            let mut req = thinfer_app::character::request_from_spec(
+                *s,
                 b64_decode,
                 config.budget()?,
                 config.resolved_vault_dir(),
                 dir.join("character.glb"),
             )?;
+            if let Some(uid) = upload {
+                let input = uploads.consume(&uid, job_id, dir, key)?;
+                req.base = Some(
+                    thinfer_app::executor::resolve_video_bytes(&input)?
+                        .as_ref()
+                        .to_vec(),
+                );
+            }
             Ok(Built::new(
                 JobRequest::Character(Box::new(req)),
                 disable_coopmat,

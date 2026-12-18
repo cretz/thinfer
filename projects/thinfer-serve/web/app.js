@@ -5,10 +5,10 @@
 //
 // Privacy: every job gets a fresh AES-256-GCM key generated here. The job spec
 // (prompts, images) and any uploaded video are sealed with it BEFORE they leave
-// the browser, so the server queues only ciphertext. The key itself is sent
-// only when the server's worker is ready to run the job (`keyRequired`); the
-// server decrypts right before the model uses the data, seals the result with
-// the same key, and forgets the key. The result is fetched as ciphertext (with
+// the browser. The key goes with the submit and the server holds it in RAM
+// only, so the job runs while this page sleeps or is closed; the server
+// decrypts right before the model uses the data, seals the result with the
+// same key, and forgets the key when the job ends. The result is fetched as ciphertext (with
 // a SHA-256-of-key proof), opened here, and shown from an in-memory blob; the
 // raw key is wiped after the job. WebCrypto needs a secure context (https or
 // localhost); without one, generation is refused rather than sent in the clear.
@@ -23,16 +23,30 @@ const setLabeledHidden = (id, hidden) => {
   const field = el?.closest(".field") ?? el;
   if (field) field.hidden = hidden;
 };
-// Set when a generation starts; log lines are then prefixed with elapsed-from-
-// start, mirroring the CLI's stamped stderr sink (`[  12.3s] ...`, width-6 like
-// the CLI's `{:6.1}`). Null before/after a run, so pre-gen warnings are unstamped.
+// Set while any job runs (Generate, a description interpretation, face
+// views); log lines are then prefixed with elapsed-from-start, mirroring the
+// CLI's stamped stderr sink (`[  12.3s] ...`, width-6 like the CLI's
+// `{:6.1}`). Jobs that overlap share one clock, started by the first; it stops
+// when the last ends. Generate restarts it at its own submit.
 let genStart = null;
+let clockJobs = 0;
 const stamp = () => (genStart === null ? "" : `[${((performance.now() - genStart) / 1000).toFixed(1).padStart(6)}s] `);
+const clockOn = (restart = false) => {
+  clockJobs += 1;
+  if (restart || genStart === null) genStart = performance.now();
+};
+const clockOff = () => {
+  clockJobs = Math.max(clockJobs - 1, 0);
+  if (!clockJobs) genStart = null;
+};
 const log = (line) => {
   const el = $("log");
   el.value += `${stamp()}${line}\n`;
   el.scrollTop = el.scrollHeight;
 };
+// A job's log line, named by what it is when several run at once (a
+// description read alongside face views interleaved unlabeled).
+const jobLog = (tag, line) => log(tag ? `[${tag}] ${line}` : line);
 
 const MODELS = {
   image: ["zimage-turbo-q4", "zimage-turbo-q8", "zimage-turbo-bf16", "ideogram4-q8", "qwen-image-rapid", "qwen-image-edit-rapid", "krea-2-turbo", "qwen-image-2.1-turbo"],
@@ -70,11 +84,17 @@ const CHARACTER_PART = {
   "kimodo-q8": "motion",
   "mh-asset": "asset",
 };
-const CHARACTER_PROMPT = {
-  body: "Describe the person",
-  outfit: "Describe the clothing",
-  motion: "Describe the motion",
-  asset: "Notes (unused: pick assets in the vault section)",
+// Each part is its own design area (a tab): its own description box, and
+// the model it runs (motion: the area's own model picker).
+const charModel = (part) => ({ body: "anny", outfit: "anny-outfit", asset: "mh-asset" })[part] ?? $("char-motion-model").value;
+// The description of `part`, from its own box (none for assets).
+const charText = (part) => $(`char-desc-${part}`)?.value.trim() ?? "";
+// What the job does to the character it starts from, per part.
+const CHARACTER_ROLE = {
+  body: ["reshape it", "Character to reshape (.glb)"],
+  outfit: ["dress it", "Character to dress (.glb)"],
+  motion: ["animate it", "Character to animate (.glb)"],
+  asset: ["add the assets to it", "Character to add assets to (.glb)"],
 };
 // Character vault entries (MakeHuman asset zips) live under this model id,
 // whatever part a job makes: a character wearing them needs the password.
@@ -693,8 +713,13 @@ function downloadName(ext) {
 // server stores only this ciphertext and cannot read it until the job's key
 // arrives.
 async function uploadMedia(file, jobKey, what) {
+  return uploadBytes(new Uint8Array(await file.arrayBuffer()), jobKey, what);
+}
+
+// The same for bytes already in memory (the character shown).
+async function uploadBytes(bytes, jobKey, what) {
   setStatus(`Encrypting + uploading ${what}…`);
-  const sealed = await seal(jobKey, new Uint8Array(await file.arrayBuffer()));
+  const sealed = await seal(jobKey, bytes);
   const resp = await fetch("uploads", {
     method: "POST",
     headers: authHeaders({ "content-type": "application/octet-stream" }),
@@ -745,16 +770,6 @@ async function openSealed(jobKey, blob) {
 // Base64 SHA-256 of the raw key: the result-fetch proof (reveals nothing of it).
 async function keyProof(jobKey) {
   return bytesToBase64(new Uint8Array(await subtle.digest("SHA-256", jobKey.raw)));
-}
-
-async function deliverKey(id, jobKey) {
-  const resp = await fetch(`jobs/${id}/key`, {
-    method: "POST",
-    headers: authHeaders({ "content-type": "application/json" }),
-    body: JSON.stringify({ key: bytesToBase64(jobKey.raw) }),
-  });
-  if (!resp.ok) throw new Error(await errorText(resp));
-  log("Job key delivered; the server can now decrypt and run it");
 }
 
 // --- per-type form wiring -----------------------------------------------------
@@ -909,24 +924,45 @@ let currentCharacterBytes = null;
 // Parts whose description a text model reads (see readDescription), and the
 // description last read: { part, prompt, data }.
 const READ_PARTS = ["body", "outfit"];
-let reading = null;
+// The body's controls always show (set by hand, or filled in by reading a
+// description); an outfit's reading only moves its garments into the list.
+const readings = { body: { part: "body", prompt: "", data: {} } };
 let viewer = null;
 function applyCharacter(model) {
   const part = CHARACTER_PART[model];
   for (const p of ["body", "outfit", "motion", "asset"]) {
     for (const el of document.querySelectorAll(`.char-${p}-only`)) el.hidden = p !== part;
   }
-  $("prompt-label").textContent = CHARACTER_PROMPT[part];
+  for (const b of document.querySelectorAll(".char-tabs [data-part]")) {
+    b.setAttribute("aria-selected", String(b.dataset.part === part));
+  }
+  if (part === "motion") $("char-motion-model").value = model;
+  const [verb, baseLabel] = CHARACTER_ROLE[part];
+  $("char-chain-label").textContent = `Use the character shown (${verb})`;
+  $("char-base-label").textContent = baseLabel;
   const chained = currentCharacterBytes !== null;
   $("char-chain-row").hidden = !chained;
   $("char-reading-row").hidden = !READ_PARTS.includes(part);
   $("char-base-row").hidden = chained && $("char-chain").checked;
+  renderReading();
 }
 $("char-chain").addEventListener("change", () => applyCharacter($("model").value));
-// Low quality by default on phones and touch-first devices (the full look
-// can bring a phone to a halt); anyone can toggle it.
-$("char-low").checked =
-  navigator.userAgentData?.mobile ?? (/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) || matchMedia("(pointer: coarse)").matches);
+for (const b of document.querySelectorAll(".char-tabs [data-part]")) {
+  b.addEventListener("click", () => {
+    $("model").value = charModel(b.dataset.part);
+    applyModel();
+  });
+}
+$("char-motion-model").addEventListener("change", () => {
+  $("model").value = $("char-motion-model").value;
+  applyModel();
+});
+// Lowest quality by default on phones and touch-first devices (even low
+// brought a phone to a halt); anyone can change it.
+$("char-quality").value =
+  (navigator.userAgentData?.mobile ?? (/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) || matchMedia("(pointer: coarse)").matches))
+    ? "lowest"
+    : "high";
 // View a local GLB: straight into the viewer, no job (it also becomes the
 // character the next part builds on, as a result would).
 $("char-view").addEventListener("change", async () => {
@@ -943,18 +979,24 @@ $("char-view").addEventListener("change", async () => {
 // Before any job: whether the full-quality viewer can run here. Feature
 // checks only: WebGPU, an adapter, and a device with the limits the renderer
 // asks for (thinfer-render web.rs). Without them a character job asks first.
-const viewerReady = (async () => {
-  try {
-    const adapter = await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" });
-    if (!adapter) return false;
-    const device = await adapter.requestDevice({ requiredLimits: { maxTextureDimension2D: 8192 } });
-    device.destroy();
-    return true;
-  } catch {
-    return false;
-  }
-})();
-viewerReady.then((ok) => ($("char-viewer-note").hidden = ok));
+// Bounded: a phone's GPU request can hang, and Generate waits on this (it
+// waited forever, silently). No answer in 5 s is unknown (null): Generate goes
+// on without the no-WebGPU warning, which is only for a known `false`.
+const viewerReady = Promise.race([
+  (async () => {
+    try {
+      const adapter = await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" });
+      if (!adapter) return false;
+      const device = await adapter.requestDevice({ requiredLimits: { maxTextureDimension2D: 8192 } });
+      device.destroy();
+      return true;
+    } catch {
+      return false;
+    }
+  })(),
+  new Promise((resolve) => setTimeout(() => resolve(null), 5000)),
+]);
+viewerReady.then((ok) => ($("char-viewer-note").hidden = ok !== false));
 const MAX_CHARACTER_PHOTOS = 4;
 const charPhotos = [];
 function renderCharPhotos() {
@@ -1029,18 +1071,19 @@ function renderFaceViews() {
 // One sealed job (any kind): submit, follow, open its result (bytes).
 async function runSealedJob(spec, what) {
   const jobKey = await newJobKey();
+  clockOn();
   try {
     const sealed = await seal(jobKey, new TextEncoder().encode(JSON.stringify(spec)));
     const proof = await keyProof(jobKey);
     const resp = await fetch("jobs", {
       method: "POST",
       headers: authHeaders({ "content-type": "application/json" }),
-      body: JSON.stringify({ sealed: bytesToBase64(sealed), uploads: [], priority: 0, keyProof: proof }),
+      body: JSON.stringify({ sealed: bytesToBase64(sealed), uploads: [], priority: 0, key: bytesToBase64(jobKey.raw) }),
     });
     if (!resp.ok) throw new Error(await errorText(resp));
     const { id } = await resp.json();
-    log(`Submitted ${what} job ${id} (sealed)`);
-    const result = await streamEvents(id, jobKey);
+    jobLog(what, `Submitted job ${id} (sealed)`);
+    const result = await streamEvents(id, jobKey, what);
     const r = await fetch(result.resultUrl.replace(/^\//, ""), {
       headers: authHeaders({ "x-job-key-sha256": proof }),
       cache: "no-store",
@@ -1048,6 +1091,7 @@ async function runSealedJob(spec, what) {
     if (!r.ok) throw new Error(await errorText(r));
     return await openSealed(jobKey, new Uint8Array(await r.arrayBuffer()));
   } finally {
+    clockOff();
     jobKey.raw.fill(0);
   }
 }
@@ -1068,7 +1112,7 @@ async function makeFaceView(i) {
       height: recipe.size,
       inputImages: [await fileToBase64(photo)],
       keepSize: true,
-    }, "face view");
+    }, `face view ${i + 1}`);
     if (v.url) URL.revokeObjectURL(v.url);
     v.bytes = png;
     v.url = URL.createObjectURL(new Blob([png], { type: "image/png" }));
@@ -1092,9 +1136,40 @@ $("char-views-make").addEventListener("click", async () => {
     clearFaceViews();
     faceViewsPhoto = charPhotos[0];
     faceViews = recipe.prompts.slice(0, Math.max(count, 1)).map((prompt) => ({ prompt, bytes: null, url: null, use: true, busy: false }));
+    for (const v of faceViews) v.busy = true;
     renderFaceViews();
-    for (let i = 0; i < faceViews.length; i++) await makeFaceView(i);
+    // One job for all of them: they run back to back on the server, without
+    // this page (each view's redo button is its own job).
+    setStatus(`Making ${faceViews.length} face view(s)…`);
+    let packed;
+    try {
+      packed = await runSealedJob({
+        kind: "character",
+        model: "anny",
+        part: "body",
+        prompt: "",
+        refImages: [await fileToBase64(charPhotos[0])],
+        faceViews: faceViews.length,
+        viewsOnly: true,
+      }, "face views");
+    } finally {
+      for (const v of faceViews) v.busy = false;
+    }
+    // The result: each view as [u32 LE byte length][PNG], in order.
+    const dv = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
+    let at = 0;
+    for (const v of faceViews) {
+      if (at + 4 > packed.byteLength) throw new Error("the face views came back short");
+      const len = dv.getUint32(at, true);
+      v.bytes = packed.slice(at + 4, at + 4 + len);
+      v.url = URL.createObjectURL(new Blob([v.bytes], { type: "image/png" }));
+      v.use = true;
+      at += 4 + len;
+    }
+    renderFaceViews();
+    setStatus("Face views ready.");
   } catch (e) {
+    renderFaceViews();
     setStatus(`Failed: ${e.message ?? e}`);
   } finally {
     btn.disabled = false;
@@ -1106,18 +1181,21 @@ $("char-views-clear").addEventListener("click", clearFaceViews);
 // shown here as editable controls and sent with Generate while the
 // description is unchanged. Generate reads a description that has not been.
 function readingFresh(part) {
-  return !!reading && reading.part === part && reading.prompt === $("prompt").value.trim();
+  const r = readings[part];
+  return !!r && r.prompt === charText(part);
 }
 async function readDescription() {
   const model = $("model").value;
   const part = CHARACTER_PART[model];
-  const prompt = $("prompt").value.trim();
+  const prompt = charText(part);
   if (!READ_PARTS.includes(part) || !prompt) return;
-  setStatus("Reading the description…");
+  setStatus("Interpreting the description…");
   const bytes = await runSealedJob({ kind: "character", model, part, prompt, describeOnly: true }, "description");
-  reading = { part, prompt, data: JSON.parse(new TextDecoder().decode(bytes)) };
+  readings[part] = { part, prompt, data: JSON.parse(new TextDecoder().decode(bytes)) };
+  if (part === "body") takeDescribedParts(readings.body.data);
+  else takeDescribedGarments(readings[part].data);
   renderReading();
-  setStatus("Description read: check what the model understood below.");
+  setStatus("Description interpreted: check what the model understood below.");
 }
 const toHex = (c) => "#" + c.map((v) => v.toString(16).padStart(2, "0")).join("");
 const fromHex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
@@ -1129,11 +1207,13 @@ function readingItem(label, input) {
   row.append(span, input);
   return row;
 }
-function numberInput(value, min, max, step, set) {
+// Any decimal in range is valid (a step would make the browser refuse 0.11,
+// and a model's f32 0.3 arrives as 0.30000001192092896); shown to 2 places.
+function numberInput(value, min, max, set) {
   const el = document.createElement("input");
   el.type = "number";
-  Object.assign(el, { min, max, step });
-  el.value = value ?? "";
+  Object.assign(el, { min, max, step: "any" });
+  el.value = value == null ? "" : String(Math.round(value * 100) / 100);
   el.placeholder = "not said";
   el.addEventListener("change", () => set(el.value === "" ? null : Math.min(max, Math.max(min, Number(el.value)))));
   return el;
@@ -1172,35 +1252,47 @@ function colorInput(value, set, optional) {
   return wrap;
 }
 const BODY_FIELDS = [
-  ["gender", "Gender (0 male, 1 female)", 0, 1, 0.05],
-  ["ageYears", "Age (years)", 1, 100, 1],
-  ["heightCm", "Height (cm)", 50, 230, 1],
-  ["muscle", "Muscle (0 frail, 0.5 average, 1 bodybuilder)", 0, 1, 0.05],
-  ["weight", "Weight (0 very thin, 0.5 average, 1 heavy)", 0, 1, 0.05],
-  ["proportions", "Proportions (0.5 average, 1 idealized)", 0, 1, 0.05],
-  ["cupsize", "Bust size (0 small, 0.5 average, 1 large)", 0, 1, 0.05],
-  ["firmness", "Bust firmness (0 soft, 1 lifted)", 0, 1, 0.05],
-  ["african", "Ancestry: African", 0, 1, 0.05],
-  ["asian", "Ancestry: Asian", 0, 1, 0.05],
-  ["caucasian", "Ancestry: European", 0, 1, 0.05],
-  ["hairCurl", "Hair curl (0 straight)", 0, 1, 0.05],
+  ["gender", "Gender (0 male, 1 female)", 0, 1],
+  ["ageYears", "Age (years)", 1, 100],
+  ["heightCm", "Height (cm)", 50, 230],
+  ["muscle", "Muscle (0 frail, 0.5 average, 1 bodybuilder)", 0, 1],
+  ["weight", "Weight (0 very thin, 0.5 average, 1 heavy)", 0, 1],
+  ["proportions", "Proportions (0.5 average, 1 idealized)", 0, 1],
+  ["cupsize", "Bust size (0 small, 0.5 average, 1 large)", 0, 1],
+  ["firmness", "Bust firmness (0 soft, 1 lifted)", 0, 1],
+  ["african", "Ancestry: African", 0, 1],
+  ["asian", "Ancestry: Asian", 0, 1],
+  ["caucasian", "Ancestry: European", 0, 1],
+  ["hairCurl", "Hair curl (0 straight)", 0, 1],
 ];
-const HAIR_STYLES = ["bald", "buzz", "short", "medium", "long", "curly", "ponytail", "bun"];
-const GARMENT_KINDS = ["top", "bottom", "skirt", "bodysuit", "socks", "shoes"];
-const PATTERNS = ["plain", "denim", "knit", "leather", "satin", "stripes", "plaid"];
-const GARMENT_NUMBERS = [
-  ["sleeve", "Sleeve", 0, 1],
-  ["length", "Length", 0, 1.4],
-  ["neck", "Neckline", 0, 1],
-  ["leg", "Leg length", 0, 1],
-  ["ease", "Fit (0 tight)", 0, 1.5],
-  ["flare", "Flare", 0, 1],
-  ["height", "Height", 0, 1],
-  ["thickness", "Thickness", 0, 1],
+const HAIR_STYLES = ["bald", "buzz", "short", "medium", "long", "curly", "ponytail", "high ponytail", "bun", "high bun", "two buns"];
+const GARMENT_KINDS = ["top", "bottom", "skirt", "dress", "bodysuit", "leotard", "overalls", "bra", "socks", "shoes"];
+const PATTERNS = ["plain", "denim", "knit", "leather", "satin", "spandex", "stripes", "plaid", "floral", "fur", "fishnet", "lace"];
+// Each kind's own measures (the server reads only these for it, with these
+// ranges: a bottom's leg starts at 0.12, a skirt's length at 0.25), then
+// what every kind has.
+const GARMENT_FIELDS = {
+  top: [["sleeve", "Sleeve (0 sleeveless, 1 wrist)", 0, 1], ["length", "Length (0 cropped, 1 hips, 1.4 thigh)", 0, 1.4], ["neck", "Neckline (0 crew, 1 deep scoop)", 0, 1], ["strap", "Straps if sleeveless (0 spaghetti, 1 wide)", 0, 1], ["ease", "Fit (0 skin-tight, 1 regular, 2 oversized)", 0, 2]],
+  bottom: [["leg", "Leg length (0 high-cut briefs, 0.12 boy shorts, 1 ankle, 1.1 floor, 1.2 stacked)", 0, 1.2], ["ease", "Fit (0 skin-tight, 1.5 baggy)", 0, 1.5], ["low", "Top edge below the waist (0 waist, 0.5 low on the hips)", 0, 1], ["side", "Briefs' sides (0 strings, 1 full)", 0, 1], ["back", "Briefs' seat (0 thong, 0.5 cheeky, 1 full)", 0, 1]],
+  skirt: [["length", "Length (0.25 mini, 1 ankle)", 0.25, 1], ["flare", "Flare (0 straight, 1 full)", 0, 1]],
+  dress: [["sleeve", "Sleeve (0 straps, 1 wrist)", 0, 1], ["neck", "Neckline (0 crew, 1 deep scoop)", 0, 1], ["strap", "Straps if sleeveless (0 spaghetti, 1 wide)", 0, 1], ["length", "Length (0.25 mini, 0.5 knee, 1 ankle)", 0.25, 1], ["flare", "Flare (0 straight, 1 full)", 0, 1]],
+  bodysuit: [],
+  leotard: [["sleeve", "Sleeve (0 sleeveless, 1 wrist)", 0, 1], ["neck", "Neckline (0 crew, 1 deep scoop)", 0, 1], ["strap", "Straps if sleeveless (0 spaghetti, 1 wide)", 0, 1]],
+  overalls: [["leg", "Leg length (0.12 briefs, 1 ankle)", 0.12, 1], ["ease", "Fit (0 skin-tight, 1.5 baggy)", 0, 1.5]],
+  bra: [["cup", "Cup (0 demi, 1 full)", 0, 1], ["shape", "Cups (0 round, 1 triangles)", 0, 1], ["strap", "Straps (0 string, 1 wide)", 0, 1], ["band", "Band (0 string, 1 band)", 0, 1], ["halter", "Straps around the neck (halter)", "bool"]],
+  socks: [["height", "Height (0 ankle, 1 knee, 1.75 thigh-high)", 0, 1.75]],
+  shoes: [["height", "Height (0 ankle, 1 knee)", 0, 1]],
+};
+const GARMENT_COMMON = [
+  ["thickness", "Thickness (0 thin, 1 heavy)", 0, 1],
+  ["sheer", "See-through (0 opaque, 0.6 chiffon, 0.85 tulle)", 0, 0.95],
 ];
 function renderReading() {
   const box = $("char-reading");
   box.replaceChildren();
+  // Only the part on screen: a body reading under an outfit description read
+  // as the outfit's form (it is kept, and comes back with the body model).
+  const reading = readings[CHARACTER_PART[$("model").value]];
   if (!reading) return;
   const d = reading.data;
   const group = (text) => {
@@ -1209,16 +1301,18 @@ function renderReading() {
     g.textContent = text;
     box.append(g);
   };
-  if (reading.prompt !== $("prompt").value.trim()) {
+  if (reading.prompt !== charText(reading.part)) {
     const s = document.createElement("div");
     s.className = "stale";
-    s.textContent = "The description changed since it was read: Generate reads it again (or press Read description).";
+    s.textContent = reading.prompt
+      ? "The description changed since it was read: Generate reads it again (or press Interpret description)."
+      : "Generate reads the description into these controls first (Interpret description to see it now); clear the description to build from the controls as set.";
     box.append(s);
   }
   if (reading.part === "body") {
     group("Body");
-    for (const [k, label, min, max, step] of BODY_FIELDS) {
-      box.append(readingItem(label, numberInput(d[k], min, max, step, (v) => (d[k] = v))));
+    for (const [k, label, min, max] of BODY_FIELDS) {
+      box.append(readingItem(label, numberInput(d[k], min, max, (v) => (d[k] = v))));
     }
     box.append(readingItem("Hair style", selectInput([["", "not said"], ...HAIR_STYLES.map((h) => [h, h])], d.hairStyle ?? "", (v) => (d.hairStyle = v || null))));
     box.append(
@@ -1227,51 +1321,137 @@ function renderReading() {
         selectInput([["", "not said"], ["true", "yes"], ["false", "clean-shaven"]], d.facialHair == null ? "" : String(d.facialHair), (v) => (d.facialHair = v === "" ? null : v === "true")),
       ),
     );
+    box.append(
+      readingItem(
+        "Hair behind the ears",
+        selectInput([["", "not said"], ["true", "yes"], ["false", "no"]], d.hairBehindEars == null ? "" : String(d.hairBehindEars), (v) => (d.hairBehindEars = v === "" ? null : v === "true")),
+      ),
+    );
     for (const [k, label] of [["skinColor", "Skin color"], ["eyeColor", "Eye color"], ["hairColor", "Hair color"]]) {
       box.append(readingItem(label, colorInput(d[k], (v) => (d[k] = v), true)));
     }
-    group(d.bodyShape?.length ? "Body parts" : "Body parts: none named");
-    (d.bodyShape ?? []).forEach((c, i) => {
-      const amount = numberInput(c.amount, -1, 1, 0.05, (v) => (c.amount = v ?? 0));
-      const del = document.createElement("button");
-      del.type = "button";
-      del.className = "secondary";
-      del.textContent = "✕";
-      del.title = "Remove";
-      del.addEventListener("click", () => {
-        d.bodyShape.splice(i, 1);
-        renderReading();
-      });
-      const row = readingItem(c.name, amount);
-      row.append(del);
-      box.append(row);
-    });
+    const named = [...describedParts].length;
+    group(named ? `Body parts: ${named} named, in Adjust body parts below` : "Body parts: none named");
   } else {
-    (d.garments ?? []).forEach((g, i) => {
-      group(g.name || `Garment ${i + 1}`);
-      const name = document.createElement("input");
-      name.value = g.name;
-      name.addEventListener("change", () => (g.name = name.value));
-      box.append(readingItem("Name", name));
-      box.append(readingItem("Kind", selectInput(GARMENT_KINDS.map((k) => [k, k]), g.kind, (v) => (g.kind = v))));
-      for (const [k, label, min, max] of GARMENT_NUMBERS) {
-        box.append(readingItem(label, numberInput(g[k], min, max, 0.05, (v) => (g[k] = v ?? 0))));
-      }
-      box.append(readingItem("Color", colorInput(g.color, (v) => (g.color = v), false)));
-      box.append(readingItem("Second color", colorInput(g.accent, (v) => (g.accent = v), false)));
-      box.append(readingItem("Pattern", selectInput(PATTERNS.map((p) => [p, p]), g.pattern, (v) => (g.pattern = v))));
-      const del = document.createElement("button");
-      del.type = "button";
-      del.className = "secondary";
-      del.textContent = "Remove garment";
-      del.addEventListener("click", () => {
-        d.garments.splice(i, 1);
-        renderReading();
-      });
-      box.append(del);
-    });
+    const named = garments.filter((g) => g.described).length;
+    group(named ? `Garments: ${named} read, in Garments below` : "Garments: none read");
   }
 }
+
+// --- Garments: the outfit's pieces in one list ---------------------------------
+// Added by hand or read from the description (Interpret description moves the
+// reading's pieces in, marked `described` until you edit them; a re-read
+// replaces only those). What the list holds is what the job wears.
+const garments = [];
+const GARMENT_DEFAULTS = {
+  top: { sleeve: 0.3, length: 0.8, neck: 0.2, strap: 0.5, ease: 1 },
+  bottom: { leg: 1, ease: 0.6, side: 1, back: 1 },
+  skirt: { length: 0.5, flare: 0.3 },
+  dress: { sleeve: 0, neck: 0.4, length: 0.5, flare: 0.5, strap: 0.3 },
+  bodysuit: {},
+  leotard: { sleeve: 0, neck: 0.3, strap: 0.8 },
+  overalls: { leg: 1, ease: 0.8 },
+  bra: { cup: 0.5, strap: 0.3, shape: 0, band: 1, halter: false },
+  socks: { height: 0.2 },
+  shoes: { height: 0 },
+};
+function newGarment(kind) {
+  return {
+    name: "",
+    kind,
+    ...{ sleeve: 0, length: 0, neck: 0, leg: 0, ease: 0, low: 0, flare: 0, height: 0, cup: 0 },
+    ...GARMENT_DEFAULTS[kind],
+    thickness: 0.3,
+    sheer: 0,
+    color: [200, 200, 200],
+    accent: [200, 200, 200],
+    pattern: "plain",
+    panel: false,
+  };
+}
+function takeDescribedGarments(data) {
+  for (let i = garments.length - 1; i >= 0; i--) if (garments[i].described) garments.splice(i, 1);
+  for (const g of data.garments ?? []) garments.push({ ...g, described: true });
+  data.garments = [];
+  renderGarments();
+}
+function renderGarments() {
+  const box = $("char-garments");
+  box.replaceChildren();
+  garments.forEach((g, i) => {
+    const card = document.createElement("div");
+    card.className = "reading garment";
+    const head = document.createElement("div");
+    head.className = "group";
+    head.textContent = (g.name || `Garment ${i + 1}`) + (g.described ? " (from description)" : "");
+    card.append(head);
+    const edited = () => {
+      if (g.described) {
+        g.described = false;
+        renderReading();
+        renderGarments();
+      }
+    };
+    const name = document.createElement("input");
+    name.value = g.name;
+    name.addEventListener("change", () => {
+      g.name = name.value;
+      edited();
+    });
+    card.append(readingItem("Name", name));
+    card.append(
+      readingItem(
+        "Kind",
+        selectInput(GARMENT_KINDS.map((k) => [k, k]), g.kind, (v) => {
+          Object.assign(g, GARMENT_DEFAULTS[v], { kind: v });
+          g.described = false;
+          renderReading();
+          renderGarments();
+        }),
+      ),
+    );
+    for (const [k, label, min, max] of [...GARMENT_FIELDS[g.kind], ...GARMENT_COMMON]) {
+      if (min === "bool") {
+        card.append(readingItem(label, selectInput([["false", "no"], ["true", "yes"]], String(!!g[k]), (v) => ((g[k] = v === "true"), edited()))));
+        continue;
+      }
+      card.append(
+        readingItem(
+          label,
+          numberInput(g[k], min, max, (v) => {
+            g[k] = v ?? min;
+            edited();
+          }),
+        ),
+      );
+    }
+    card.append(readingItem("Color", colorInput(g.color, (v) => ((g.color = v), edited()), false)));
+    card.append(readingItem("Second color", colorInput(g.accent, (v) => ((g.accent = v), edited()), false)));
+    card.append(readingItem("Pattern", selectInput(PATTERNS.map((p) => [p, p]), g.pattern, (v) => ((g.pattern = v), edited()))));
+    card.append(
+      readingItem(
+        "Front panel (second color)",
+        selectInput([["false", "no"], ["true", "yes"]], String(!!g.panel), (v) => ((g.panel = v === "true"), edited())),
+      ),
+    );
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "secondary";
+    del.textContent = "Drop from outfit";
+    del.title = "Leaves this garment out of the outfit you are about to make (nothing runs; the character shown keeps what it wears).";
+    del.addEventListener("click", () => {
+      garments.splice(i, 1);
+      renderReading();
+      renderGarments();
+    });
+    card.append(del);
+    box.append(card);
+  });
+}
+$("char-garment-add").addEventListener("click", () => {
+  garments.push(newGarment($("char-garment-kind").value));
+  renderGarments();
+});
 $("char-read").addEventListener("click", async () => {
   const btn = $("char-read");
   btn.disabled = true;
@@ -1283,9 +1463,11 @@ $("char-read").addEventListener("click", async () => {
     btn.disabled = false;
   }
 });
-$("prompt").addEventListener("input", () => {
-  if (reading) renderReading();
-});
+for (const box of document.querySelectorAll(".char-desc")) {
+  box.addEventListener("input", () => {
+    renderReading();
+  });
+}
 
 // The kept views for the current first photo (base64), or null.
 function keptFaceViews() {
@@ -1304,7 +1486,35 @@ $("char-photos").addEventListener("change", () => {
 // The catalog comes from the server (`character/shapes`: name, region, title,
 // the ends' words); chosen ones are sliders, sent as body controls.
 let shapeCatalog = null;
-const bodyParts = new Map(); // name -> value (-1..1)
+// The one list of body parts shaped for this character: picked here or named
+// by the description (Interpret description moves them in). Sent as controls,
+// 0 included: a row at 0 means unchanged, whatever the description said.
+const bodyParts = new Map(); // name -> value (-1..1; to +-2 when exaggerated)
+const exaggeratedParts = new Set(); // names whose slider reaches past -1..1
+const describedParts = new Set(); // names the latest reading put in the list
+const editedParts = new Set(); // described names you changed since (kept on a re-read)
+
+// Move a body reading's parts into the list: the previous reading's untouched
+// rows give way to this one's; rows you picked or edited stay as you left them.
+function takeDescribedParts(data) {
+  for (const name of describedParts) {
+    if (!editedParts.has(name)) {
+      bodyParts.delete(name);
+      exaggeratedParts.delete(name);
+    }
+  }
+  describedParts.clear();
+  for (const c of data.bodyShape ?? []) {
+    describedParts.add(c.name);
+    if (editedParts.has(c.name)) continue;
+    bodyParts.set(c.name, c.amount);
+    if (Math.abs(c.amount) > 1) exaggeratedParts.add(c.name);
+  }
+  // The list carries them now; the reading would only apply them a second time.
+  data.bodyShape = [];
+  renderParts();
+  loadShapes().then(renderParts, () => {}); // titles for the new rows
+}
 
 async function loadShapes() {
   if (shapeCatalog) return shapeCatalog;
@@ -1351,34 +1561,89 @@ function renderParts() {
   box.replaceChildren();
   for (const [name, value] of bodyParts) {
     const s = shapeCatalog?.find((x) => x.name === name) ?? { title: name, less: "less", more: "more" };
+    // Past MakeHuman's -1..1 only when this part is marked exaggerated
+    // (to the server's EXAGGERATED, 2).
+    const wide = exaggeratedParts.has(name) || Math.abs(value) > 1;
+    const most = wide ? 2 : 1;
     const row = document.createElement("div");
     row.className = "part-row";
+
+    const head = document.createElement("div");
+    head.className = "part-head";
     const label = document.createElement("span");
     label.className = "part-title";
     label.textContent = s.title;
-    const lo = document.createElement("small");
-    lo.textContent = s.less;
-    const slider = document.createElement("input");
-    slider.type = "range";
-    slider.min = "-1";
-    slider.max = "1";
-    slider.step = "0.05";
-    slider.value = String(value);
-    slider.setAttribute("aria-label", s.title);
-    const hi = document.createElement("small");
-    hi.textContent = s.more;
-    slider.addEventListener("input", () => bodyParts.set(name, Number(slider.value)));
+    head.append(label);
+    if (describedParts.has(name) && !editedParts.has(name)) {
+      const tag = document.createElement("small");
+      tag.className = "part-source";
+      tag.textContent = "from description";
+      head.append(tag);
+    }
+    const amount = document.createElement("input");
+    amount.type = "number";
+    amount.className = "part-amount";
+    Object.assign(amount, { min: -most, max: most, step: 0.05 });
+    amount.value = String(value);
+    amount.setAttribute("aria-label", `${s.title} amount`);
+    const exaggerate = document.createElement("label");
+    exaggerate.className = "part-exaggerate";
+    const wideBox = document.createElement("input");
+    wideBox.type = "checkbox";
+    wideBox.checked = wide;
+    exaggerate.append(wideBox, " exaggerate");
     const del = document.createElement("button");
     del.type = "button";
     del.className = "secondary";
     del.textContent = "✕";
-    del.title = "Remove";
+    del.title = "Remove (unchanged)";
+    head.append(amount, exaggerate, del);
+
+    const track = document.createElement("div");
+    track.className = "part-track";
+    const lo = document.createElement("small");
+    lo.textContent = s.less;
+    const slider = document.createElement("input");
+    slider.type = "range";
+    Object.assign(slider, { min: -most, max: most, step: 0.05 });
+    slider.value = String(value);
+    slider.setAttribute("aria-label", s.title);
+    const hi = document.createElement("small");
+    hi.textContent = s.more;
+    track.append(lo, slider, hi);
+
+    const set = (v) => {
+      bodyParts.set(name, v);
+      if (describedParts.has(name)) editedParts.add(name);
+      head.querySelector(".part-source")?.remove();
+    };
+    slider.addEventListener("input", () => {
+      amount.value = slider.value;
+      set(Number(slider.value));
+    });
+    amount.addEventListener("change", () => {
+      const v = Math.max(-most, Math.min(most, Number(amount.value) || 0));
+      amount.value = slider.value = String(v);
+      set(v);
+    });
+    wideBox.addEventListener("change", () => {
+      if (wideBox.checked) exaggeratedParts.add(name);
+      else {
+        exaggeratedParts.delete(name);
+        bodyParts.set(name, Math.max(-1, Math.min(1, bodyParts.get(name))));
+      }
+      renderParts();
+    });
     del.addEventListener("click", () => {
       bodyParts.delete(name);
+      exaggeratedParts.delete(name);
+      describedParts.delete(name);
+      editedParts.delete(name);
       renderParts();
       renderPartsTree();
+      renderReading();
     });
-    row.append(label, lo, slider, hi, del);
+    row.append(head, track);
     box.append(row);
   }
 }
@@ -1394,10 +1659,15 @@ $("char-parts-browse").addEventListener("toggle", async () => {
 });
 $("char-parts-filter").addEventListener("input", renderPartsTree);
 
-// The typed body controls with the chosen body parts (theirs win).
+// Whole-body values the request sets, outside the description (anny PHENOTYPES).
+const OVERALL_BODY = ["gender", "age", "muscle", "weight", "height", "proportions", "cupsize", "firmness", "african", "asian", "caucasian"];
+// The overall values typed with the listed body parts (0 included).
 function bodyControls() {
   const typed = parseControls($("char-controls").value) ?? {};
-  for (const [k, v] of bodyParts) if (v !== 0) typed[k] = v;
+  for (const k of Object.keys(typed)) {
+    if (!OVERALL_BODY.includes(k)) throw new Error(`overall body "${k}": expected one of ${OVERALL_BODY.join(", ")} (body parts go in Adjust body parts)`);
+  }
+  for (const [k, v] of bodyParts) typed[k] = v;
   return Object.keys(typed).length ? typed : null;
 }
 
@@ -1411,6 +1681,18 @@ function parseControls(text) {
   }
   return Object.keys(out).length ? out : null;
 }
+// A voice sets the clip's length: the default seconds give way to it.
+$("char-voice").addEventListener("change", () => {
+  const sec = $("char-seconds");
+  if ($("char-voice").files.length) {
+    if (sec.value.trim() === "5") sec.value = "";
+    sec.placeholder = "(as long as the voice)";
+  } else {
+    sec.placeholder = "";
+    if (!sec.value.trim()) sec.value = "5";
+  }
+});
+
 // Motion seconds: "5" (every sentence) or "3, 2, 4" (one per sentence).
 function parseSeconds(text) {
   const parts = text.split(/[,;\s]+/).filter(Boolean);
@@ -1423,6 +1705,117 @@ function parseSeconds(text) {
   return nums.length === 1 ? nums[0] : nums;
 }
 // Motion path: "seconds: x, z; ..." -> [{seconds, x, z}] (meters).
+// A pair's touches: rows of a place on this character, one on the partner
+// and when (shares of the clip). Read from the two motions' descriptions by
+// the text model and editable; the parts and sides are the solver's own.
+const TOUCH_PARTS = ["head", "neck", "chest", "belly", "waist", "hips", "shoulder-l", "shoulder-r", "upper-arm-l", "upper-arm-r", "forearm-l", "forearm-r", "hand-l", "hand-r", "thigh-l", "thigh-r", "shin-l", "shin-r", "foot-l", "foot-r"];
+const TOUCH_FACES = ["front", "back", "left", "right", "top", "bottom", "inner", "outer", "palm"];
+const partLabel = (p) => p.replace(/-l$/, " (left)").replace(/-r$/, " (right)").replace(/-/g, " ");
+// The descriptions the rows were read for; "edited" once changed by hand.
+let touchKey = null;
+const touchDescriptions = () => `${charText("motion")}\u0000${$("char-partner-prompt").value.trim()}`;
+// `part/face/along` -> {part, face, along}.
+function parsePlace(s) {
+  const [part, face, along] = s.split("/");
+  return { part, face, along: along === undefined ? 0.5 : Number(along) };
+}
+// `LEAD:PARTNER[@START-END]` -> {lead, partner, start, end}.
+function parseTouch(s) {
+  const [places, times] = s.split("@");
+  const [a, b] = places.split(":");
+  const [start, end] = times ? times.split("-").map(Number) : [0, 1];
+  return { lead: parsePlace(a), partner: parsePlace(b), start, end };
+}
+function numberBox(value, label, cls) {
+  const n = document.createElement("input");
+  n.type = "number";
+  n.min = "0";
+  n.max = "1";
+  n.step = "0.05";
+  n.value = String(value);
+  n.className = cls;
+  n.setAttribute("aria-label", label);
+  return n;
+}
+function addTouchRow(t) {
+  const row = document.createElement("div");
+  row.className = "contact-row";
+  for (const who of ["lead", "partner"]) {
+    const name = who === "lead" ? "this" : "partner";
+    const place = t[who];
+    const part = document.createElement("select");
+    part.className = `touch-${who}-part`;
+    part.setAttribute("aria-label", `${name}: part`);
+    for (const p of TOUCH_PARTS) part.append(new Option(`${name}: ${partLabel(p)}`, p));
+    part.value = place.part;
+    const face = document.createElement("select");
+    face.className = `touch-${who}-face`;
+    face.setAttribute("aria-label", `${name}: side`);
+    for (const f of TOUCH_FACES) face.append(new Option(f, f));
+    face.value = place.face;
+    row.append(part, face, numberBox(place.along, `${name}: how far along`, `touch-${who}-along`));
+  }
+  row.append(numberBox(t.start, "starts (share of the clip)", "touch-start"), numberBox(t.end, "ends (share of the clip)", "touch-end"));
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.className = "secondary";
+  remove.textContent = "×";
+  remove.setAttribute("aria-label", "Remove this touch");
+  remove.addEventListener("click", () => {
+    row.remove();
+    touchKey = "edited";
+  });
+  row.append(remove);
+  row.addEventListener("change", () => (touchKey = "edited"));
+  $("char-contacts").append(row);
+}
+function renderContacts(list) {
+  $("char-contacts").replaceChildren();
+  for (const s of list) addTouchRow(parseTouch(s));
+}
+// The rows as `LEAD:PARTNER@START-END` (null when none).
+function pickedContacts() {
+  const out = [...$("char-contacts").querySelectorAll(".contact-row")].map((r) => {
+    const v = (c) => r.querySelector(`.${c}`).value;
+    const place = (who) => `${v(`touch-${who}-part`)}/${v(`touch-${who}-face`)}/${v(`touch-${who}-along`)}`;
+    return `${place("lead")}:${place("partner")}@${v("touch-start")}-${v("touch-end")}`;
+  });
+  return out.length ? out : null;
+}
+async function readTouches() {
+  const prompt = charText("motion");
+  const partnerPrompt = $("char-partner-prompt").value.trim();
+  if (!prompt || !partnerPrompt) throw new Error("describe both motions first");
+  setStatus("Reading where the two touch…");
+  const bytes = await runSealedJob({ kind: "character", model: $("model").value, part: "motion", prompt, describeOnly: true, pair: { partnerPrompt } }, "touches");
+  const r = JSON.parse(new TextDecoder().decode(bytes));
+  renderContacts(r.contacts || []);
+  touchKey = touchDescriptions();
+  setStatus(r.contacts?.length ? "Touches read: check them under Where they touch." : "The descriptions name no touch.");
+}
+$("char-touch-add").addEventListener("click", () => {
+  addTouchRow({ lead: { part: "hand-r", face: "palm", along: 0.5 }, partner: { part: "chest", face: "back", along: 0.5 }, start: 0, end: 1 });
+  touchKey = "edited";
+});
+$("char-touch-read").addEventListener("click", async () => {
+  const btn = $("char-touch-read");
+  btn.disabled = true;
+  try {
+    await readTouches();
+  } catch (e) {
+    setStatus(`Failed: ${e.message ?? e}`);
+  } finally {
+    btn.disabled = false;
+  }
+});
+// The pair spec of a motion job (null when no partner is set up).
+async function pickedPair() {
+  const file = $("char-partner").files[0];
+  const prompt = $("char-partner-prompt").value.trim();
+  const contacts = pickedContacts();
+  if (!file && !prompt && !contacts) return null;
+  return { partner: file ? await fileToBase64(file) : null, partnerPrompt: prompt || null, contacts };
+}
 function parseWaypoints(text) {
   const out = [];
   for (const item of text.split(/[;\n]/).map((s) => s.trim()).filter(Boolean)) {
@@ -1435,6 +1828,224 @@ function parseWaypoints(text) {
   }
   return out.length ? out : null;
 }
+// --- Items: what a character carries, each its own file -------------------------
+// A character GLB keeps its document in the glTF's asset extras: the outfit
+// (garments), the vault assets worn (props, hair, ...) and the motion clips.
+// Each exports alone as an item file (JSON) to add to a character later.
+const ITEM_VERSION = 1;
+function characterDoc(bytes) {
+  if (!isGlb(bytes)) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const len = view.getUint32(12, true);
+  try {
+    const json = JSON.parse(new TextDecoder().decode(bytes.subarray(20, 20 + len)));
+    return json.asset?.extras?.thinferCharacter ?? null;
+  } catch {
+    return null;
+  }
+}
+function saveItem(name, kind, body) {
+  const a = document.createElement("a");
+  const text = JSON.stringify({ thinferItem: ITEM_VERSION, kind, ...body }, null, 1);
+  a.href = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+  a.download = `${name.replace(/[^\w.-]+/g, "_")}.${kind}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+  log(`Exported ${a.download}`);
+}
+function renderItems(bytes) {
+  const box = $("char-items");
+  box.replaceChildren();
+  const doc = characterDoc(bytes);
+  box.hidden = !doc;
+  if (!doc) return;
+  const section = (title, rows, all) => {
+    const h = document.createElement("div");
+    h.className = "char-items-head";
+    h.textContent = title;
+    if (all) h.append(all);
+    box.append(h);
+    if (!rows.length) {
+      const none = document.createElement("div");
+      none.className = "hint";
+      none.textContent = "none";
+      box.append(none);
+    }
+    for (const [label, onExport] of rows) {
+      const row = document.createElement("div");
+      row.className = "char-item";
+      const name = document.createElement("span");
+      name.textContent = label;
+      const button = (text, onClick) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "secondary";
+        b.textContent = text;
+        b.addEventListener("click", onClick);
+        return b;
+      };
+      const actions = document.createElement("span");
+      actions.className = "inline";
+      const off = button("Take off now", () => takeOff(label));
+      off.title = "Runs a job now: the character shown, without this (you stay on this step).";
+      actions.append(button("Export", onExport), off);
+      row.append(name, actions);
+      box.append(row);
+    }
+  };
+  const outfit = doc.outfit ?? [];
+  let whole = null;
+  if (outfit.length > 1) {
+    whole = document.createElement("button");
+    whole.type = "button";
+    whole.className = "secondary";
+    whole.textContent = "Export whole outfit";
+    whole.addEventListener("click", () => saveItem("outfit", "outfit", { outfit }));
+  }
+  section(
+    "Outfit",
+    outfit.map((w) => [w.garment.name, () => saveItem(w.garment.name, "outfit", { outfit: [w] })]),
+    whole,
+  );
+  section(
+    "Props and assets",
+    (doc.assets ?? []).map((a) => [a.name, () => saveItem(a.name, "asset", { asset: a })]),
+  );
+  section(
+    "Motions",
+    (doc.clips ?? []).map((c) => [c.name, () => saveItem(c.name, "clip", { clip: c })]),
+  );
+  box.append(windRow(doc.wind));
+  if (outfit.length) box.append(clothRow(doc.cloth === true));
+}
+// Whether skirts and dresses hang as simulated cloth: shown, and changed by
+// a job on the character shown (like the wind).
+function clothRow(on) {
+  const wrap = document.createElement("div");
+  const head = document.createElement("div");
+  head.className = "char-items-head";
+  head.textContent = "Cloth";
+  const row = document.createElement("div");
+  row.className = "char-item";
+  const label = document.createElement("label");
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  box.checked = on;
+  label.append(box, " Simulated cloth (skirts and dresses hang in folds)");
+  const apply = document.createElement("button");
+  apply.type = "button";
+  apply.className = "secondary";
+  apply.textContent = "Apply";
+  apply.title = "Re-run the character's clothing with cloth on or off (kept with the character).";
+  const changed = () => {
+    apply.disabled = box.checked === on;
+  };
+  box.addEventListener("change", changed);
+  changed();
+  apply.addEventListener("click", () => setCloth(box.checked));
+  const controls = document.createElement("span");
+  controls.className = "inline";
+  controls.append(label, apply);
+  row.append(controls);
+  wrap.append(head, row);
+  return wrap;
+}
+// The wind the hair and clothing move in: shown, and changed by a job that
+// re-runs the character with it (nothing else changes).
+const WIND_SPEEDS = [
+  [0, "Still air"],
+  [3, "Light breeze (3 m/s)"],
+  [6, "Moderate breeze (6 m/s)"],
+  [10, "Strong wind (10 m/s)"],
+];
+const WIND_FROM = [
+  [0, "from the front"],
+  [90, "from the left"],
+  [180, "from behind"],
+  [270, "from the right"],
+];
+function windRow(wind) {
+  const wrap = document.createElement("div");
+  const head = document.createElement("div");
+  head.className = "char-items-head";
+  head.textContent = "Wind";
+  const row = document.createElement("div");
+  row.className = "char-item";
+  const select = (options, value, label) => {
+    const s = document.createElement("select");
+    s.setAttribute("aria-label", label);
+    for (const [v, text] of options) s.add(new Option(text, String(v)));
+    // A wind set elsewhere (the CLI) keeps its own value, listed as is.
+    if (!options.some(([v]) => v === value)) s.add(new Option(`${value}`, String(value)));
+    s.value = String(value);
+    return s;
+  };
+  const speed = select(WIND_SPEEDS, wind?.speed ?? 0, "Wind speed");
+  const from = select(WIND_FROM, wind?.from ?? 0, "Wind direction");
+  const apply = document.createElement("button");
+  apply.type = "button";
+  apply.className = "secondary";
+  apply.textContent = "Apply";
+  apply.title = "Re-run the character's hair and clothing in this wind (kept with the character; Still air turns it off).";
+  const changed = () => {
+    apply.disabled = Number(speed.value) === (wind?.speed ?? 0) && (Number(speed.value) === 0 || Number(from.value) === (wind?.from ?? 0));
+    from.disabled = Number(speed.value) === 0;
+  };
+  speed.addEventListener("change", changed);
+  from.addEventListener("change", changed);
+  changed();
+  apply.addEventListener("click", () => setWind(Number(speed.value), Number(from.value)));
+  const controls = document.createElement("span");
+  controls.className = "inline";
+  controls.append(speed, from, apply);
+  row.append(controls);
+  wrap.append(head, row);
+  return wrap;
+}
+// A one-shot wind change (set here, taken by the next generate()).
+let windRequest = null;
+function setWind(speed, from) {
+  windRequest = { speed, from };
+  onShown("");
+}
+// A one-shot cloth change (set here, taken by the next generate()).
+let clothRequest = null;
+function setCloth(on) {
+  clothRequest = on;
+  onShown("");
+}
+// Take `name` off the shown character: an assets job on it, nothing else.
+function takeOff(name) {
+  onShown(name);
+}
+// Run an assets job on the shown character (taking `remove` off, or a
+// one-shot change set before), then put the page back as it was: the step
+// the user was on and "Use the character shown" as they left it.
+function onShown(remove) {
+  const back = {
+    model: $("model").value,
+    chain: $("char-chain").checked,
+    remove: $("char-remove").value,
+    picks: [...document.querySelectorAll(".asset-pick")].filter((cb) => cb.checked),
+  };
+  $("model").value = charModel("asset");
+  applyModel();
+  $("char-chain").checked = true;
+  applyCharacter($("model").value);
+  $("char-remove").value = remove;
+  $("char-item-files").value = "";
+  for (const cb of document.querySelectorAll(".asset-pick")) cb.checked = false;
+  void generate().finally(() => {
+    $("model").value = back.model;
+    applyModel();
+    $("char-chain").checked = back.chain;
+    applyCharacter(back.model);
+    $("char-remove").value = back.remove;
+    for (const cb of back.picks) cb.checked = true;
+  });
+}
+// A binary glTF: its "glTF" magic and room for the header.
+const isGlb = (b) => b.byteLength >= 20 && b[0] === 0x67 && b[1] === 0x6c && b[2] === 0x54 && b[3] === 0x46;
 async function showCharacter(bytes) {
   currentCharacterBytes = bytes;
   const out = $("character-out");
@@ -1442,8 +2053,9 @@ async function showCharacter(bytes) {
   viewer?.dispose();
   viewer = null;
   const { show } = await import("./viewer.js");
-  viewer = await show(out, bytes, $("char-clips"), $("char-play"), $("char-still"), $("char-low"));
+  viewer = await show(out, bytes, $("char-clips"), $("char-play"), $("char-still"), $("char-quality"));
   $("char-bvh").hidden = $("char-clips").hidden;
+  renderItems(bytes);
   applyCharacter($("model").value);
 }
 
@@ -1528,9 +2140,10 @@ function applyModel() {
   $("bitrate-scale-row").hidden = !hyperswap;
   $("trim-start-row").hidden = !faceSwap;
   $("trim-end-row").hidden = !faceSwap;
-  setLabeledHidden("prompt", faceSwap);
-  // A body may come from photos alone; clothing and motion need words.
-  $("prompt").required = !faceSwap && !(kind === "character" && ["body", "asset"].includes(CHARACTER_PART[model]));
+  // Characters: each design area (tab) has its own description box.
+  setLabeledHidden("prompt", faceSwap || kind === "character");
+  $("prompt").required = !faceSwap && kind !== "character";
+  setLabeledHidden("model", kind === "character");
   if (kind === "character") applyCharacter(model);
   $("guide-scale-row").hidden = !dreamid; // DreamID-V image-CFG guidance scale
   $("cfg-every-row").hidden = !dreamid;
@@ -1644,6 +2257,7 @@ function applyModel() {
   const adapters = supportsAdapters(kind, model) || kind === "character";
   $("adapters-section").hidden = !adapters;
   $("adapters-title").textContent = kind === "character" ? "Vault assets (MakeHuman)" : "Adapters (LoRA)";
+  $("adapters-refresh").textContent = kind === "character" ? "Open vault" : "List adapters";
   if (adapters) {
     $("adapters-list").replaceChildren();
     $("adapters-status").textContent = "";
@@ -1807,8 +2421,27 @@ refreshCapabilities();
 // Checked character assets as wire refs (null when none).
 function pickedAssets() {
   const picks = [...document.querySelectorAll(".asset-pick")].filter((cb) => cb.checked);
-  return picks.length ? picks.map((cb) => ({ id: cb.dataset.id, item: cb.dataset.item })) : null;
+  const ground = $("char-held-ground").checked;
+  const pair = $("char-held-pair").checked;
+  const hex = $("char-asset-tint").value;
+  const tint = $("char-asset-tint-on").checked ? [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)) : null;
+  return picks.length ? picks.map((cb) => ({ id: cb.dataset.id, item: cb.dataset.item, ground, pair, tint })) : null;
 }
+// The asset tab's summary of the vault items ticked (they live in the vault
+// panel further down the page).
+function renderPicks() {
+  const names = [...document.querySelectorAll(".asset-pick")].filter((cb) => cb.checked).map((cb) => cb.labels[0]?.textContent ?? cb.dataset.item);
+  $("char-picks").textContent = names.length ? names.join(", ") : "None picked.";
+}
+document.addEventListener("change", (e) => {
+  if (e.target instanceof HTMLInputElement && e.target.classList.contains("asset-pick")) renderPicks();
+});
+$("char-picks-open").addEventListener("click", () => {
+  const panel = $("adapters-section");
+  panel.open = true;
+  panel.scrollIntoView({ behavior: "smooth", block: "start" });
+  if (!document.querySelector(".asset-pick")) $("vault-password").focus();
+});
 // "a, b" -> ["a", "b"] (null when empty).
 function splitNames(text) {
   const out = text.split(/[,;\n]/).map((s) => s.trim()).filter(Boolean);
@@ -1828,6 +2461,7 @@ function renderAdapters(adapters) {
   }
   if ($("kind").value === "character") {
     renderAssets(box, adapters);
+    renderPicks();
     return;
   }
   for (const a of adapters) {
@@ -1920,14 +2554,17 @@ async function searchLibrary() {
     const words = $("library-query").value.toLowerCase().split(/\s+/).filter(Boolean);
     const kind = $("library-kind").value;
     const license = $("library-license").value;
-    const hits = libraryIndex.filter((e) => {
+    const matching = libraryIndex.filter((e) => {
       if (kind && e.kind !== kind) return false;
-      if (license && e.license.toUpperCase() !== license) return false;
-      const hay = `${e.title} ${e.category} ${e.author}`.toLowerCase();
+      const hay = `${e.title} ${e.category} ${e.author} ${e.description}`.toLowerCase();
       return words.every((w) => hay.includes(w));
     });
+    const hits = license ? matching.filter((e) => e.license.toUpperCase() === license) : matching;
     renderLibrary(hits.slice(0, 48));
-    status.textContent = `${hits.length} match(es)${hits.length > 48 ? ", first 48" : ""}.`;
+    // A license filter hiding every match says so (a bare 0 read as "nothing exists").
+    const others = matching.length - hits.length;
+    const hidden = others > 0 ? ` (${others} more under other licenses: set License to "any")` : "";
+    status.textContent = `${hits.length} match(es)${hits.length > 48 ? ", first 48" : ""}${hidden}.`;
   } catch (e) {
     status.textContent = `Failed: ${e.message ?? e}`;
   }
@@ -2162,13 +2799,13 @@ const floatOrNull = (v) => {
   return Number.isFinite(n) ? n : null;
 };
 
-async function buildSpec(jobKey, exporting) {
+async function buildSpec(jobKey, exporting, wind) {
   const kind = $("kind").value;
   if (exporting) {
     if (!currentCharacterBytes) throw new Error("no character shown to export from");
     return {
       kind: "character",
-      character: bytesToBase64(currentCharacterBytes),
+      characterUpload: await uploadBytes(currentCharacterBytes, jobKey, "character"),
       clipName: exporting.clip,
       export: exporting.format,
     };
@@ -2325,37 +2962,51 @@ async function buildSpec(jobKey, exporting) {
   }
   if (kind === "character") {
     const part = CHARACTER_PART[model];
-    const prompt = $("prompt").value.trim();
-    if (["outfit", "motion"].includes(part) && !prompt) {
-      throw new Error(`describe the ${part === "outfit" ? "clothing" : "motion"}`);
+    const prompt = charText(part);
+    if (part === "motion" && !prompt) throw new Error("describe the motion");
+    if (part === "outfit" && !prompt && !garments.length) {
+      throw new Error("add a garment, or describe the clothing");
     }
-    if (part === "asset" && !pickedAssets() && !splitNames($("char-remove").value)) {
-      throw new Error("pick vault assets to add (List in the vault section) or name assets to take off");
+    const itemFiles = part === "asset" ? [...$("char-item-files").files] : [];
+    if (part === "asset" && !wind && !pickedAssets() && !itemFiles.length && !splitNames($("char-remove").value)) {
+      throw new Error("pick vault assets or item files to add, or name what to take off");
     }
     // Checked vault assets are worn by a new body too (not only the Asset part).
     const wears = ["asset", "body"].includes(part) && pickedAssets();
     if (wears && !vaultPassword()) throw new Error("enter the vault password");
     const file = $("char-base").files[0];
-    const base =
-      currentCharacterBytes && $("char-chain").checked
-        ? bytesToBase64(currentCharacterBytes)
-        : file
-          ? await fileToBase64(file)
-          : null;
+    const chained = currentCharacterBytes && $("char-chain").checked;
+    const baseBytes = chained
+      ? currentCharacterBytes
+      : file
+        ? new Uint8Array(await file.arrayBuffer())
+        : null;
+    // The server reads the character out of the GLB; say here which input
+    // was not one (it failed only as "not a character GLB: no glTF header").
+    if (baseBytes && !isGlb(baseBytes)) {
+      throw new Error(
+        chained
+          ? `the shown character (${baseBytes.byteLength} bytes) is not a GLB: uncheck "Use the character shown" or view a .glb`
+          : `the base character file "${file.name}" is not a GLB`,
+      );
+    }
+    // Sealed and sent raw through /uploads (a character GLB of tens of MB
+    // as base64 in the job's JSON passed its 32 MiB cap: 413).
+    const base = baseBytes ? await uploadBytes(baseBytes, jobKey, "character") : null;
     if (part === "motion" && !base) log("No character given: the motion goes on a default body.");
     return {
       kind: "character",
       model,
       part,
       prompt,
-      character: base,
+      characterUpload: base,
       refImages: part === "body" && charPhotos.length ? await Promise.all(charPhotos.map(fileToBase64)) : null,
       faceViews: part === "body" ? Number($("char-face-views").value) : null,
       // Views made and reviewed in step 1: used instead of generating them.
       viewImages: part === "body" && charPhotos.length ? keptFaceViews() : null,
       // The description as the text model read it (and you edited it).
-      reading: part === "body" && readingFresh("body") ? reading.data : null,
-      garments: part === "outfit" && readingFresh("outfit") ? reading.data.garments : null,
+      reading: part === "body" && readingFresh("body") ? readings.body.data : null,
+      garments: part === "outfit" && garments.length ? garments.map(({ described, ...g }) => g) : null,
       faceShape: part === "body" ? $("char-face-shape").value === "true" : null,
       headViews: part === "body" ? $("char-head-views").value === "true" : null,
       faceRefine: part === "body" ? $("char-face-refine").value === "true" : null,
@@ -2364,14 +3015,19 @@ async function buildSpec(jobKey, exporting) {
       portrait: part === "body" && !charPhotos.length ? $("char-portrait").value === "true" : null,
       controls: part === "body" ? bodyControls() : null,
       replace: part === "outfit" && $("char-replace").checked ? true : null,
+      cloth: part === "outfit" ? $("char-cloth").checked : clothChange,
       seconds: part === "motion" ? parseSeconds($("char-seconds").value) : null,
+      voice: part === "motion" && $("char-voice").files.length ? await fileToBase64($("char-voice").files[0]) : null,
       waypoints: part === "motion" ? parseWaypoints($("char-path").value) : null,
+      pair: part === "motion" ? await pickedPair() : null,
       steps: part === "motion" ? intOrNull($("char-steps").value) : null,
       guidance: part === "motion" ? floatOrNull($("char-guidance").value) : null,
       clipName: part === "motion" ? $("char-clip").value.trim() || null : null,
       seed: intOrNull($("char-seed").value),
       assets: wears || null,
       removeAssets: part === "asset" ? splitNames($("char-remove").value) : null,
+      items: itemFiles.length ? await Promise.all(itemFiles.map((f) => f.text())) : null,
+      wind: wind ?? null,
       // Every part re-fits worn vault assets: send the password when given.
       password: vaultPassword() || null,
     };
@@ -2643,26 +3299,32 @@ const RECONNECT_TRIES = 30;
 // The server sends a keep-alive comment every 15 s, so this much silence is a
 // dead connection the browser has not noticed (common after the tab sleeps).
 const STREAM_SILENCE_MS = 35_000;
-// The open stream's cursor: coming back to the tab (or the network coming
-// back) drops it and reconnects at once instead of waiting to notice.
-let liveStream = null;
+// The open streams' cursors: coming back to the tab (or the network coming
+// back) drops them and reconnects at once instead of waiting to notice. All
+// of them: a description read alongside face views kept only the newest, and
+// the older job's stream (its key with it) sat dead for minutes.
+const liveStreams = new Set();
+const kickStreams = () => liveStreams.forEach((c) => c.kick());
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") liveStream?.kick();
+  if (document.visibilityState === "visible") kickStreams();
 });
-window.addEventListener("online", () => liveStream?.kick());
-async function streamEvents(id, jobKey) {
-  const cursor = { lastId: null, fails: 0, kicked: false, stop: null };
+window.addEventListener("online", kickStreams);
+async function streamEvents(id, jobKey, tag = "") {
+  const cursor = { lastId: null, fails: 0, kicked: false, stop: null, tag };
   cursor.kick = () => {
     cursor.kicked = true;
     cursor.stop?.();
   };
-  liveStream = cursor;
+  liveStreams.add(cursor);
   try {
     for (;;) {
       try {
         return await streamOnce(id, jobKey, cursor);
       } catch (e) {
         if (!(e instanceof StreamDropped)) throw e;
+        // What the page said before the drop: shown again once the stream is
+        // back (a long step sends nothing new to replace "Reconnecting").
+        cursor.resumeStatus ??= $("status").textContent;
         if (cursor.kicked) {
           cursor.kicked = false;
           setStatus("Reconnecting…");
@@ -2682,7 +3344,7 @@ async function streamEvents(id, jobKey) {
       }
     }
   } finally {
-    if (liveStream === cursor) liveStream = null;
+    liveStreams.delete(cursor);
   }
 }
 
@@ -2717,6 +3379,10 @@ async function readStream(id, jobKey, cursor, headers, signal, watch) {
     throw new StreamDropped(e.message ?? String(e));
   }
   if (!resp.ok) throw new Error(await errorText(resp));
+  if (cursor.resumeStatus != null) {
+    setStatus(cursor.resumeStatus);
+    cursor.resumeStatus = null;
+  }
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
@@ -2739,10 +3405,6 @@ async function readStream(id, jobKey, cursor, headers, signal, watch) {
       cursor.lastId = parsed.id ?? cursor.lastId;
       cursor.fails = 0;
       const ev = parsed.event;
-      if (ev.type === "keyRequired") {
-        await deliverKey(id, jobKey);
-        continue;
-      }
       if (ev.type === "text") {
         // A sealed piece of the reply: open it and grow the assistant bubble.
         const piece = await openSealed(jobKey, base64ToBytes(ev.sealed));
@@ -2759,7 +3421,7 @@ async function readStream(id, jobKey, cursor, headers, signal, watch) {
         }
         continue;
       }
-      const result = handleEvent(ev);
+      const result = handleEvent(ev, cursor.tag);
       if (result !== undefined) return result;
     }
   }
@@ -2785,15 +3447,26 @@ function parseFrame(frame) {
   return { id: field("id").at(-1) ?? null, event: JSON.parse(data) };
 }
 
+// Each job's last progress line (by its log tag).
+const lastProgress = new Map();
 // Returns the `done` result to stop streaming, throws on terminal failure, or
 // returns undefined to keep going.
-function handleEvent(ev) {
+function handleEvent(ev, tag) {
   switch (ev.type) {
-    case "queued":
-      setStatus(`Queued at position ${ev.position}`);
-      log(`Queued at position ${ev.position}`);
+    case "queued": {
+      // Position counts the jobs waiting ahead, not the one running: name
+      // this page's other jobs it may be waiting behind.
+      const others = [...liveStreams].map((c) => c.tag).filter((t) => t && t !== tag);
+      const behind = others.length ? ` (this page's ${others.join(", ")} job may be running)` : "";
+      const text = ev.position === 0
+        ? `Queued: next, once the server is free${behind}`
+        : `Queued: ${ev.position} job(s) ahead${behind}`;
+      setStatus(text);
+      jobLog(tag, text);
       return undefined;
+    }
     case "started":
+      lastProgress.delete(tag);
       setStatus("Started");
       void refreshPausable();
       return undefined;
@@ -2801,19 +3474,24 @@ function handleEvent(ev) {
       showPause(false);
       if (ev.held) {
         setStatus("Paused. Resume when ready (it continues from its last finished step).");
-        log("Paused and held");
+        jobLog(tag, "Paused and held");
         showResume(true);
       } else {
         setStatus("Paused; back in the queue.");
-        log("Paused; back in the queue");
+        jobLog(tag, "Paused; back in the queue");
       }
       return undefined;
-    case "progress":
-      setStatus(progressText(ev.stage));
-      log(progressText(ev.stage));
+    case "progress": {
+      // The server and the model may each report the same stage (the
+      // worker's "loading" before the model's own): log it once.
+      const text = progressText(ev.stage);
+      setStatus(text);
+      if (lastProgress.get(tag) !== text) jobLog(tag, text);
+      lastProgress.set(tag, text);
       return undefined;
+    }
     case "log":
-      log(ev.message);
+      jobLog(tag, ev.message);
       return undefined;
     case "done":
       return ev.result;
@@ -2877,6 +3555,15 @@ async function showResult(kind, result, jobKey, exporting) {
     character: { mime: "model/gltf-binary", ext: "glb" },
   }[kind] ?? { mime: "video/mp4", ext: "mp4" };
   const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+  // A real download link with an explicit filename (saving the blob: URL
+  // directly would drop the extension), offered before the result is shown:
+  // a viewer that fails to load never costs the file.
+  const filename = downloadName(ext);
+  const dl = $("download");
+  dl.href = url;
+  dl.download = filename;
+  dl.textContent = `Download ${filename}`;
+  dl.hidden = false;
   const img = $("image-out");
   const video = $("video-out");
   const audio = $("audio-out");
@@ -2921,14 +3608,6 @@ async function showResult(kind, result, jobKey, exporting) {
     video.hidden = false;
     img.hidden = true;
   }
-  // A real download link with an explicit filename: saving the blob: URL
-  // directly would drop the extension and the OS would not know it is an mp4.
-  const filename = downloadName(ext);
-  const dl = $("download");
-  dl.href = url;
-  dl.download = filename;
-  dl.textContent = `Download ${filename}`;
-  dl.hidden = false;
 }
 
 // --- submit -------------------------------------------------------------------
@@ -2936,6 +3615,20 @@ $("form").addEventListener("submit", (ev) => {
   ev.preventDefault();
   void generate();
 });
+// The browser refuses a form with an invalid field before `submit`, and says
+// nothing when that field is hidden or scrolled away: name it in the status
+// and bring it into view, so Generate never just does nothing.
+$("form").addEventListener(
+  "invalid",
+  (ev) => {
+    const el = ev.target;
+    const label = (el.labels?.[0]?.textContent ?? el.getAttribute("aria-label") ?? el.id ?? "a field").trim();
+    const where = el.offsetParent === null ? " (a hidden field)" : "";
+    setStatus(`Cannot generate: ${label}${where}: ${el.validationMessage}`);
+    if (!where) el.scrollIntoView({ block: "center" });
+  },
+  true,
+);
 
 // Job id of the in-flight run, for the Cancel button. Null when idle. Also
 // remembered in localStorage so a reloaded page (phones discard backgrounded
@@ -3092,17 +3785,21 @@ resumeOrphanJob();
 async function generate() {
   const exporting = exportRequest;
   exportRequest = null;
+  const wind = windRequest;
+  windRequest = null;
+  const clothChange = clothRequest;
+  clothRequest = null;
   const kind = exporting ? "character" : $("kind").value;
   if (
     kind === "character" &&
     !exporting &&
-    !(await viewerReady) &&
+    (await viewerReady) === false &&
     !confirm("This browser has no usable WebGPU, so the character will only show in the basic viewer (no skin, eye or hair rendering). Chrome or Edge show it in full. Generate anyway?")
   )
     return;
   $("fields").disabled = true;
   const t0 = performance.now();
-  genStart = t0; // stamp every log line with elapsed-from-submit (see `stamp`)
+  clockOn(true); // stamp every log line with elapsed-from-submit (see `stamp`)
   setStatus("Submitting…");
   let jobKey = null;
   let streamGaveUp = false;
@@ -3112,7 +3809,14 @@ async function generate() {
     // A description not read yet is read first (and shown), then built from.
     if (kind === "character" && !exporting) {
       const part = CHARACTER_PART[$("model").value];
-      if (READ_PARTS.includes(part) && $("prompt").value.trim() && !readingFresh(part)) await readDescription();
+      // An outfit with garments listed is built from the list as is: reading
+      // here would add the model's pieces to ones picked by hand (press
+      // Interpret description to read on purpose).
+      const listed = part === "outfit" && garments.length > 0;
+      if (READ_PARTS.includes(part) && charText(part) && !readingFresh(part) && !listed) await readDescription();
+      // A pair's touches not read for these descriptions (nor set by hand)
+      // are read first, and shown.
+      if (part === "motion" && $("char-partner-prompt").value.trim() && touchKey !== "edited" && touchKey !== touchDescriptions()) await readTouches();
     }
     if (kind === "text") {
       const msg = $("prompt").value.trim();
@@ -3121,7 +3825,7 @@ async function generate() {
       renderChat();
       $("prompt").value = "";
     }
-    const spec = await buildSpec(jobKey, exporting);
+    const spec = await buildSpec(jobKey, exporting, wind);
     // Coopmat is opt-OUT: only send the flag when the user unticked it (the
     // server treats absent as "use default"). A no-op on GPUs without support.
     if (!$("coopmat").checked) spec.disableCoopmat = true;
@@ -3133,9 +3837,9 @@ async function generate() {
       // Upload ids ride in the clear so the server holds them while the job queues.
       body: JSON.stringify({
         sealed: bytesToBase64(sealed),
-        uploads: spec.inputVideoUpload ? [spec.inputVideoUpload] : [],
+        uploads: [spec.inputVideoUpload, spec.referenceAudioUpload, spec.sourceAudioUpload, spec.characterUpload].filter(Boolean),
         priority: intOrNull($("priority").value) ?? 0,
-        keyProof: proof,
+        key: bytesToBase64(jobKey.raw),
         preempt: $("preempt").checked ? "stepEnd" : undefined,
       }),
     });
@@ -3191,7 +3895,7 @@ async function generate() {
   } finally {
     jobKey?.raw.fill(0); // wipe the raw key; the CryptoKey handle is dropped with it
     $("fields").disabled = false;
-    genStart = null; // stop stamping; the next run re-arms it
+    clockOff();
     ownJobRunning = false;
     // Forget the job only once it reached a terminal state (or never got an
     // id); a stream that gave up leaves it remembered so a reload can cancel.

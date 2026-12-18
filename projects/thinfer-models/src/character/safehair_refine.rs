@@ -12,6 +12,7 @@
 
 use crate::anny::geom::{V3, add, dot, norm, scale, sub};
 
+use super::groom::{GroomPhoto, PhotoPx};
 use super::safehair::Camera;
 
 /// Every image cue at this side (`Target(res=256)`).
@@ -63,6 +64,10 @@ pub struct Cues {
     pub hair: Vec<bool>,
     pub face: Vec<bool>,
     pub body: Vec<bool>,
+    /// The body seen (as `body`, without where the parse never looked).
+    pub bare: Vec<bool>,
+    /// The background seen (parsed as neither hair nor body).
+    pub empty: Vec<bool>,
     /// `[3][RES * RES]`.
     pub ori: Vec<f32>,
 }
@@ -99,14 +104,7 @@ impl<'a> Target<'a> {
     /// `cam` at its own size, `depth` the bust's depth per `RES` pixel
     /// (infinity where nothing).
     pub fn new(cues: &'a Cues, cam: &Camera, depth: Vec<f64>) -> Self {
-        let mut c = *cam;
-        let k = RES as f64 / cam.size as f64;
-        for r in 0..2 {
-            for col in 0..3 {
-                c.k[r][col] *= k;
-            }
-        }
-        c.size = RES;
+        let c = cam.resized(RES);
         let dt = distance_to(&cues.hair);
         let cost = (0..RES * RES)
             .map(|i| {
@@ -1342,16 +1340,27 @@ pub fn cues(
     hair: &[bool],
     face: &[bool],
     body: &[bool],
+    bare: &[bool],
+    empty: &[bool],
     theta: &[f32],
     conf: &[f32],
 ) -> Cues {
     let fl = |m: &[bool]| m.iter().map(|&b| b as u8 as f32).collect::<Vec<_>>();
     let hair_r: Vec<bool> = shrink(&fl(hair), side).iter().map(|&v| v > 0.5).collect();
     let face_r: Vec<bool> = shrink(&fl(face), side).iter().map(|&v| v > 0.5).collect();
-    let body_r: Vec<bool> = shrink(&fl(body), side)
+    let not_hair = |m: &[bool]| -> Vec<bool> {
+        shrink(&fl(m), side)
+            .iter()
+            .zip(&hair_r)
+            .map(|(&v, &h)| v > 0.3 && !h)
+            .collect()
+    };
+    let body_r = not_hair(body);
+    let bare_r = not_hair(bare);
+    let empty_r: Vec<bool> = shrink(&fl(empty), side)
         .iter()
-        .zip(&hair_r)
-        .map(|(&v, &h)| v > 0.3 && !h)
+        .zip(hair_r.iter().zip(&bare_r))
+        .map(|(&v, (&h, &b))| v > 0.5 && !h && !b)
         .collect();
     let f = side as f64 / RES as f64;
     let th: Vec<f32> = (0..RES * RES)
@@ -1395,6 +1404,8 @@ pub fn cues(
         hair: hair_r,
         face: face_r,
         body: body_r,
+        bare: bare_r,
+        empty: empty_r,
         ori,
     }
 }
@@ -1433,26 +1444,11 @@ pub fn length_rule(tg: &Target, chin_y: f64) -> (Option<f64>, Option<f64>) {
 /// The bust's depth per `RES` pixel (camera z of the first surface: the head
 /// mesh by ray, the torso by sphere tracing; infinity where nothing).
 pub fn depth(cam: &Camera, head: &crate::anny::geom::TriBvh) -> Vec<f64> {
-    let mut c = *cam;
-    let k = RES as f64 / cam.size as f64;
-    for r in 0..2 {
-        for col in 0..3 {
-            c.k[r][col] *= k;
-        }
-    }
+    let c = cam.resized(RES);
     let eye = c.position();
-    let rt = |v: V3| -> V3 { std::array::from_fn(|j| (0..3).map(|i| c.r[i][j] * v[i]).sum()) };
-    // The rotation may carry the head scale: depth is the camera's z.
-    let zrow = c.r[2];
     (0..RES * RES)
         .map(|i| {
-            let (y, x) = ((i / RES) as f64 + 0.5, (i % RES) as f64 + 0.5);
-            let d = rt([
-                (x - c.k[0][2]) / c.k[0][0],
-                (y - c.k[1][2]) / c.k[1][1],
-                1.0,
-            ]);
-            let d = scale(d, 1.0 / norm(d));
+            let d = c.ray([(i % RES) as f64 + 0.5, (i / RES) as f64 + 0.5]);
             let mut best = head.ray(eye, d, f64::INFINITY);
             let mut t = 0.0;
             for _ in 0..128 {
@@ -1466,7 +1462,8 @@ pub fn depth(cam: &Camera, head: &crate::anny::geom::TriBvh) -> Vec<f64> {
                     break;
                 }
             }
-            best.map_or(f64::INFINITY, |t| dot(zrow, scale(d, t)))
+            // The camera's z, as `project` measures it.
+            best.map_or(f64::INFINITY, |t| c.project(add(eye, scale(d, t))).1)
         })
         .collect()
 }
@@ -1475,6 +1472,19 @@ pub fn depth(cam: &Camera, head: &crate::anny::geom::TriBvh) -> Vec<f64> {
 /// pixels, grown by one, against the photo's hair (the body not counting
 /// against them).
 pub fn silhouette_iou(strands: &[Vec<V3>], tg: &Target) -> f64 {
+    let grown = silhouette(strands, tg);
+    let (mut inter, mut fp, mut fn_) = (0usize, 0usize, 0usize);
+    for (i, &g) in grown.iter().enumerate() {
+        let t = tg.cues.hair[i];
+        inter += (g && t) as usize;
+        fp += (g && !t && !tg.cues.body[i]) as usize;
+        fn_ += (t && !g) as usize;
+    }
+    inter as f64 / (inter + fp + fn_).max(1) as f64
+}
+
+/// The strands' seen pixels (points and segment midpoints), grown by one.
+fn silhouette(strands: &[Vec<V3>], tg: &Target) -> Vec<bool> {
     let n = RES;
     let mut m = vec![false; n * n];
     for s in strands {
@@ -1491,7 +1501,7 @@ pub fn silhouette_iou(strands: &[Vec<V3>], tg: &Target) -> f64 {
             }
         }
     }
-    let grown: Vec<bool> = (0..n * n)
+    (0..n * n)
         .map(|i| {
             let (y, x) = ((i / n) as i64, (i % n) as i64);
             (-1..=1).any(|dy| {
@@ -1505,15 +1515,7 @@ pub fn silhouette_iou(strands: &[Vec<V3>], tg: &Target) -> f64 {
                 })
             })
         })
-        .collect();
-    let (mut inter, mut fp, mut fn_) = (0usize, 0usize, 0usize);
-    for (i, &g) in grown.iter().enumerate() {
-        let t = tg.cues.hair[i];
-        inter += (g && t) as usize;
-        fp += (g && !t && !tg.cues.body[i]) as usize;
-        fn_ += (t && !g) as usize;
-    }
-    inter as f64 / (inter + fp + fn_).max(1) as f64
+        .collect()
 }
 
 /// The whole refinement (`refine`): to length, fitted, applied, cut again.
@@ -1529,6 +1531,7 @@ pub fn refine(
         return Refined {
             strands: Vec::new(),
             iou: 0.0,
+            photo: None,
         };
     }
     let (floor, grow_to) = length_rule(tg, chin_y);
@@ -1560,14 +1563,45 @@ pub fn refine(
         Some(f) => trim(&q, f, seed.wrapping_add(1)),
         None => q,
     };
-    Refined { strands, iou }
+    Refined {
+        strands,
+        iou,
+        photo: Some(tg.photo()),
+    }
 }
 
-/// [`refine`]'s strands and how well their silhouette matches the photo's
-/// hair (intersection over union).
+impl Target<'_> {
+    /// What the photo shows, for the groom (template frame).
+    fn photo(&self) -> GroomPhoto {
+        GroomPhoto {
+            cam: self.cam,
+            eye: self.cam.position(),
+            res: RES,
+            px: (0..RES * RES)
+                .map(|i| {
+                    let c = self.cues;
+                    if c.hair[i] {
+                        PhotoPx::Hair
+                    } else if c.bare[i] {
+                        PhotoPx::Body
+                    } else if c.empty[i] {
+                        PhotoPx::Empty
+                    } else {
+                        PhotoPx::Unknown
+                    }
+                })
+                .collect(),
+            depth: self.depth.clone(),
+        }
+    }
+}
+
+/// [`refine`]'s strands, how well their silhouette matches the photo's
+/// hair (intersection over union), and the photo (template frame).
 pub struct Refined {
     pub strands: Vec<Vec<V3>>,
     pub iou: f64,
+    pub photo: Option<GroomPhoto>,
 }
 
 #[cfg(test)]
@@ -1593,5 +1627,32 @@ mod tests {
             .flat_map(|s| s.iter().map(|p| p[1]))
             .fold(f64::INFINITY, f64::min);
         assert!(lowest > -340.0, "a strand still reaches {lowest}");
+    }
+
+    /// A fitted camera's rotation carries the head's (uneven) scale: its
+    /// position and pixel rays still invert `project` (the transpose put the
+    /// eye ~9 cm off and hid the hair over the forehead behind the head).
+    #[test]
+    fn scaled_camera_rays_project_back() {
+        let cam = Camera {
+            r: [
+                [0.984, -0.001, 0.022],
+                [-0.003, -1.021, 0.057],
+                [0.022, -0.060, -0.972],
+            ],
+            t: [4.5, 4.9, 1691.8],
+            k: [[1883.7, 0.0, 256.0], [0.0, 1883.7, 256.0], [0.0, 0.0, 1.0]],
+            size: 512,
+        };
+        let eye = cam.position();
+        for px in [[256.0, 256.0], [40.0, 300.0], [480.0, 20.0]] {
+            let x = add(eye, scale(cam.ray(px), 1600.0));
+            let (back, z) = cam.project(x);
+            assert!(z > 0.0);
+            assert!(
+                (back[0] - px[0]).abs() < 1e-6 && (back[1] - px[1]).abs() < 1e-6,
+                "{px:?} -> {back:?}"
+            );
+        }
     }
 }

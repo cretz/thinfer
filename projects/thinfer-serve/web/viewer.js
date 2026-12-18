@@ -1,33 +1,27 @@
 // Character viewer: thinfer-render (wasm + WebGPU) draws the GLB with skin
 // subsurface scattering, refracting eyes and fiber hair; a still view keeps
-// refining until it converges. Drag to orbit, wheel to zoom. The three.js
-// viewer (viewer-three.js) shows the GLB instead when it carries animation
-// clips (until thinfer-render plays them) or when this browser cannot run
-// WebGPU. Nothing leaves the page.
+// refining until it converges, a playing clip redraws every frame. Drag to
+// orbit, wheel to zoom. The three.js viewer (viewer-three.js) shows the GLB
+// instead when this browser cannot run WebGPU. Nothing leaves the page.
 
 const PKG = "./vendor/thinfer-render/thinfer_render.js";
-
-// True when the GLB's JSON chunk lists animations.
-function hasClips(bytes) {
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (bytes.byteLength < 20 || dv.getUint32(0, true) !== 0x46546c67) return false;
-  const len = dv.getUint32(12, true);
-  const json = JSON.parse(new TextDecoder().decode(bytes.subarray(20, 20 + len)));
-  return Array.isArray(json.animations) && json.animations.length > 0;
-}
 
 let wasm = null;
 
 // Show `bytes` (a GLB) in `container`. Returns { dispose, trace, samples }
-// like viewer-three.js; `clips`/`play`/`still` stay hidden here. `low` (a
-// checkbox, optional): low quality (thinfer-render's `Settings::low`, pixel
-// density 1); toggling it rebuilds the view from the same bytes.
-export async function show(container, bytes, clips, play, still, low) {
+// like viewer-three.js; `clips`/`play` pick and pause the file's clips,
+// `still` stays hidden here. `quality` (a
+// select of "high" / "low" / "lowest", optional): thinfer-render's
+// `Settings::tier` and the pixel density below; changing it rebuilds the view
+// from the same bytes.
+export async function show(container, bytes, clips, play, still, quality) {
   const basic = async () => {
     const three = await import("./viewer-three.js");
     return three.show(container, bytes, clips, play, still);
   };
-  if (hasClips(bytes) || !navigator.gpu) return basic();
+  // The full renderer plays clips too; the basic viewer is for browsers
+  // without WebGPU.
+  if (!navigator.gpu) return basic();
   clips.hidden = true;
   play.hidden = true;
   if (still) still.hidden = true;
@@ -49,10 +43,13 @@ export async function show(container, bytes, clips, play, still, low) {
   canvas.style.height = "100%";
   canvas.style.touchAction = "none";
   container.replaceChildren(canvas);
-  const isLow = () => !!low?.checked;
+  const tier = () => quality?.value ?? "high";
+  // Pixels per CSS pixel: the screen's (to 2) at high, 1 at low, under 1 at
+  // lowest (a phone's fill rate is what stalls it).
+  const DENSITY = { high: Math.min(window.devicePixelRatio, 2), low: 1, lowest: 0.75 };
   const fit = () => {
     const r = container.getBoundingClientRect();
-    const dpr = isLow() ? 1 : Math.min(window.devicePixelRatio, 2);
+    const dpr = DENSITY[tier()] ?? 1;
     canvas.width = Math.max(1, Math.round(r.width * dpr));
     canvas.height = Math.max(1, Math.round(r.height * dpr));
   };
@@ -67,7 +64,7 @@ export async function show(container, bytes, clips, play, still, low) {
     return basic();
   }
   try {
-    viewer.set_low_quality(isLow());
+    viewer.set_quality(tier());
     viewer.load(bytes);
   } catch (e) {
     console.warn("thinfer-render could not load the character, basic viewer:", e);
@@ -90,11 +87,18 @@ export async function show(container, bytes, clips, play, still, low) {
 ${msg}`;
     container.append(note);
   };
-  const loop = () => {
+  let ticked = 0;
+  // A talking clip's voice, playing: it keeps the clip's time.
+  let audio = null;
+  const loop = (now) => {
     raf = 0;
     if (failed) return;
     let more = false;
     try {
+      // Clip time runs on the wall clock (capped: a hidden tab resumes, not jumps).
+      if (audio && !audio.paused) viewer.set_time(audio.currentTime);
+      else viewer.advance(ticked ? Math.min((now - ticked) / 1000, 0.1) : 0);
+      ticked = now;
       more = viewer.frame();
     } catch (e) {
       return fail(String(e?.message ?? e));
@@ -104,9 +108,57 @@ ${msg}`;
     if (more) raf = requestAnimationFrame(loop);
   };
   const wake = () => {
-    if (!raf) raf = requestAnimationFrame(loop);
+    if (!raf) {
+      ticked = 0;
+      raf = requestAnimationFrame(loop);
+    }
   };
   wake();
+
+  // Clips: the first plays on load; pick another or pause it.
+  const names = viewer.clip_names();
+  clips.replaceChildren(
+    ...names.map((n, i) => {
+      const o = document.createElement("option");
+      o.value = String(i);
+      o.textContent = n;
+      return o;
+    }),
+  );
+  clips.hidden = names.length === 0;
+  play.hidden = names.length === 0;
+  let playing = names.length > 0;
+  play.textContent = "Pause";
+  // Talking clips' voices (the speech they were made from), by clip name.
+  const voices = clipVoices(bytes);
+  const startVoice = () => {
+    audio?.pause();
+    audio = null;
+    const url = voices.get(names[Number(clips.value || 0)]);
+    if (!url) return;
+    audio = new Audio(url);
+    audio.loop = true;
+    // Without leave to play sound the clip runs silent on the wall clock.
+    if (playing) audio.play().catch(() => {});
+  };
+  startVoice();
+  const onClip = () => {
+    viewer.set_clip(Number(clips.value));
+    startVoice();
+    wake();
+  };
+  const onPlay = () => {
+    playing = !playing;
+    viewer.set_playing(playing);
+    play.textContent = playing ? "Pause" : "Play";
+    if (audio) {
+      if (playing) audio.play().catch(() => {});
+      else audio.pause();
+    }
+    wake();
+  };
+  clips.addEventListener("change", onClip);
+  play.addEventListener("click", onPlay);
 
   const ro = new ResizeObserver(() => {
     fit();
@@ -167,18 +219,19 @@ ${msg}`;
     wake();
   };
   const menu = (e) => e.preventDefault();
-  const onLow = () => {
-    viewer.set_low_quality(isLow());
+  const onQuality = () => {
+    viewer.set_quality(tier());
     fit();
     viewer.resize(canvas.width, canvas.height);
     try {
-      viewer.load(bytes);
+      // Same character, new quality: the camera stays where it is.
+      viewer.reload(bytes);
     } catch (e) {
       return fail(String(e?.message ?? e));
     }
     wake();
   };
-  low?.addEventListener("change", onLow);
+  quality?.addEventListener("change", onQuality);
   canvas.addEventListener("pointerdown", down);
   canvas.addEventListener("pointermove", move);
   canvas.addEventListener("pointerup", up);
@@ -192,10 +245,35 @@ ${msg}`;
     samples: () => 0,
     dispose() {
       if (raf) cancelAnimationFrame(raf);
-      low?.removeEventListener("change", onLow);
+      audio?.pause();
+      for (const url of voices.values()) URL.revokeObjectURL(url);
+      quality?.removeEventListener("change", onQuality);
+      clips.removeEventListener("change", onClip);
+      play.removeEventListener("click", onPlay);
       ro.disconnect();
       viewer.free();
       container.replaceChildren();
     },
   };
+}
+
+// The voices of a character GLB's talking clips (its document in the
+// asset extras keeps each clip's speech as base64), as object URLs by clip
+// name.
+export function clipVoices(bytes) {
+  const out = new Map();
+  try {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (view.getUint32(0, true) !== 0x46546c67) return out;
+    const len = view.getUint32(12, true);
+    const json = JSON.parse(new TextDecoder().decode(bytes.subarray(20, 20 + len)));
+    for (const c of json.asset?.extras?.thinferCharacter?.clips ?? []) {
+      if (!c.voice) continue;
+      const bin = Uint8Array.from(atob(c.voice), (ch) => ch.charCodeAt(0));
+      out.set(c.name, URL.createObjectURL(new Blob([bin])));
+    }
+  } catch (e) {
+    console.warn("clip voices unreadable:", e);
+  }
+  return out;
 }

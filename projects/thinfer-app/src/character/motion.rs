@@ -180,6 +180,10 @@ pub async fn generate(
                 return Err("cancelled".into());
             }
         }
+        // Dropping the residency does not return its pooled VRAM: free it
+        // before the denoiser loads (and before a pair's second motion).
+        drop(enc);
+        residency.evict_all_and_free(&**backend);
         embeds
     };
     // 2. Denoise each segment in turn.
@@ -239,8 +243,13 @@ pub async fn generate(
             .map_err(|e| format!("denoise: {e:?}"))?;
         timeline.commit(&stats, x);
         if sink.cancelled() {
+            residency.evict_all_and_free(&**backend);
             return Err("cancelled".into());
         }
     }
+    // The denoiser's VRAM back before whatever runs next (a pair's partner
+    // motion loads the encoder again).
+    drop(den);
+    residency.evict_all_and_free(&**backend);
     Ok(timeline.motion())
 }

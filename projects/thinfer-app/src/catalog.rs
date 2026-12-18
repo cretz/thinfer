@@ -465,12 +465,12 @@ fn character(m: CharacterModelId) -> Entry {
             }),
             music: None,
         },
-        spec: Some(JobSpec::Character(CharacterSpec {
+        spec: Some(JobSpec::Character(Box::new(CharacterSpec {
             model: Some(m),
             prompt: "x".into(),
             remove_assets: (part == CharacterPart::Asset).then(|| vec!["x".into()]),
             ..Default::default()
-        })),
+        }))),
         files: Vec::new(),
     }
 }
@@ -637,7 +637,7 @@ mod tests {
             *defaults.entry(key).or_insert(0) += 1;
         }
         assert!(defaults.values().all(|&n| n == 1), "{defaults:?}");
-        // Image, Video, FaceSwap, Text, Audio, then Character's parts.
-        assert_eq!(defaults.len(), 5 + CharacterPart::ALL.len(), "{defaults:?}");
+        // Image, Video, FaceSwap, Text, Audio, Music, then Character's parts.
+        assert_eq!(defaults.len(), 6 + CharacterPart::ALL.len(), "{defaults:?}");
     }
 }

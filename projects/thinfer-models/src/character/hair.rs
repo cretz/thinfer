@@ -10,6 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::atlas::{Sheet, SkinAtlas};
+use super::groom::PhotoPx;
 use super::surface::Texel;
 use super::{Layer, vertex_normals};
 use crate::anny::AnnyData;
@@ -27,6 +28,14 @@ pub struct Style {
     pub ponytail: bool,
     /// Gather the hair into a bun.
     pub bun: bool,
+    /// Gathered in two, one each side of the crown (two buns or puffs),
+    /// each strand to its own side's.
+    #[serde(default)]
+    pub two: bool,
+    /// Where gathered hair is tied: 0 low at the nape .. 1 high at the back
+    /// of the crown (a high ponytail or top bun).
+    #[serde(default)]
+    pub tie_height: f64,
     /// Fringe over the forehead (m; 0 combed back).
     pub fringe: f64,
     /// The front hairline's height between the eyes (0) and the crown (1),
@@ -132,6 +141,42 @@ impl Envelope {
     /// where nothing bounds it. Along the normal, not the radius: over the
     /// crown the envelope's edge is level, and a radial pull dragged strands
     /// onto the axis (spikes).
+    /// Forget every cell whose outer radius lies inside the body (`skin`,
+    /// its vertices): a hull inside the body is a view's mistake (a
+    /// generated view cut narrow, a mask's stray background row), not where
+    /// the hair ends. Taken as one, it pinned the hair to the skin there.
+    pub fn drop_inside(&mut self, skin: impl Iterator<Item = V3>) {
+        let (na, nh) = (self.azimuths, self.heights);
+        // The body's radius per cell: its farthest vertex there or in the
+        // neighbouring cells (vertices are sparser than cells).
+        let mut own = vec![0.0f64; na * nh];
+        for p in skin {
+            let fz = (p[2] - self.z[0]) / (self.z[1] - self.z[0]) * (nh - 1) as f64;
+            if !(-1.0..=nh as f64).contains(&fz) {
+                continue;
+            }
+            let (t, r) = self.polar(p);
+            let a = (t.rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU * na as f64)
+                .round() as usize
+                % na;
+            let h = fz.round() as i64;
+            for hh in h - 1..=h + 1 {
+                if !(0..nh as i64).contains(&hh) {
+                    continue;
+                }
+                for da in [na - 1, 0, 1] {
+                    let i = hh as usize * na + (a + da) % na;
+                    own[i] = own[i].max(r);
+                }
+            }
+        }
+        for (r, own) in self.radius.iter_mut().zip(&own) {
+            if *r >= 0.0 && (*r as f64) < *own {
+                *r = -1.0;
+            }
+        }
+    }
+
     pub fn room(&self, s: V3, n: V3) -> Option<f64> {
         let steps = (ROOM_REACH / ROOM_STEP) as usize;
         (1..=steps)
@@ -203,17 +248,55 @@ const HEM_JITTER: f64 = 0.03;
 /// slab edge).
 const HEM_LAYERS: f64 = 0.15;
 
+/// A bun's radius (m).
+const BUN_RADIUS: f64 = 0.045;
+/// Two buns' place on the skull: turned this far (radians) from the top
+/// toward each side, and this far (share) toward the back.
+const TWO_SIDE: f64 = 0.8;
+const TWO_BACK: f64 = 0.25;
+/// The tie's elevation (radians) over the back of the skull for
+/// [`Style::tie_height`] 0 (just under its middle) and 1 (the crown's back).
+const TIE_LOW: f64 = -0.25;
+const TIE_HIGH: f64 = 0.95;
+/// How far (m) a tail's strands keep off the head (its bulk, about).
+const TAIL_CLEAR: f64 = 0.015;
+/// A gathered strand's segment length (m).
+const GATHERED_STEP: f64 = 0.02;
+/// A path over the skull to the tie over the straight line there.
+const SKULL_ARC: f64 = 1.25;
+/// A tail's rise out of a high tie (over 1 back), and how much it bends down
+/// a step (over 1 of the step's direction): it arcs over, then hangs.
+const TAIL_RISE: f64 = 0.4;
+const TAIL_FALL: f64 = 0.6;
+/// How far (m) past the tie the band holds a tail out before it hangs.
+const TAIL_HOLD: f64 = 0.04;
+/// A ponytail's radius (m) below the band: a head of hair gathered, about
+/// as thick as a wrist.
+const TAIL_RADIUS: f64 = 0.022;
+/// The tail's radius right at the band, over its full radius.
+const TAIL_NECK: f64 = 0.45;
+/// How far the tail's centerline runs over the hair's length (the longest
+/// strands' reach).
+const TAIL_REACH: f64 = 1.2;
+/// How far (m) gathered hair lies off the scalp on its way to the tie, on
+/// average: pulled back sleek, a layer a few millimetres thick (at 6 mm, with
+/// the cards' own offsets, it stood a centimetre off: a helmet).
+const GATHERED_LIFT: f64 = 0.003;
+
 /// Front hairline height between the eyes (0) and the crown (1).
 pub const DEFAULT_FRONT: f64 = 0.62;
 
 impl Style {
-    /// A named style: `buzz`, `short`, `medium`, `long`, `curly`, `ponytail`, `bun`.
+    /// A named style: `buzz`, `short`, `medium`, `long`, `curly`, `ponytail`,
+    /// `high ponytail`, `bun`, `high bun`, `two buns`.
     pub fn named(name: &str) -> Self {
         let s = |length: f64| Self {
             length,
             curl: 0.0,
             ponytail: false,
             bun: false,
+            two: false,
+            tie_height: 0.0,
             fringe: 0.0,
             hairline: None,
             volume: None,
@@ -241,8 +324,23 @@ impl Style {
                 ponytail: true,
                 ..s(0.3)
             },
+            "high ponytail" => Self {
+                ponytail: true,
+                tie_height: 1.0,
+                ..s(0.3)
+            },
             "bun" => Self {
                 bun: true,
+                ..s(0.25)
+            },
+            "high bun" => Self {
+                bun: true,
+                tie_height: 1.0,
+                ..s(0.25)
+            },
+            "two buns" => Self {
+                bun: true,
+                two: true,
                 ..s(0.25)
             },
             _ => s(0.2),
@@ -286,11 +384,21 @@ pub struct Hairline {
     /// Measured hairline (signed azimuth / pi, height fraction), ascending:
     /// it wins over the parametric curve where it reaches.
     measured: Vec<[f64; 2]>,
+    /// Where the line leaves the ear behind it: the ear's back edge
+    /// (azimuth / pi, plus a hairline's softness of arc) and its lowest
+    /// point's height.
+    ear: Option<(f64, f64)>,
 }
 
 /// Azimuth (/ pi) over which a measured hairline hands over to the
 /// parametric curve past its ends.
 const MEASURED_BLEND: f64 = 0.08;
+
+/// The card texture's root zone (v from the root edge): its strands start
+/// anywhere within [`CARD_EMERGE`] and fade in over [`CARD_RISE`] more, so
+/// a row of cards shows no hard line where they begin.
+pub const CARD_EMERGE: f64 = 0.1;
+pub const CARD_RISE: f64 = 0.06;
 
 /// Width (m) of the hairline's density ramp: a real hairline thins out
 /// over a centimeter or so (sparser hairs in front), not a line; wider
@@ -335,11 +443,25 @@ impl Hairline {
         let side = self.eye_z + (0.06 + 0.5 * (self.front - DEFAULT_FRONT)) * self.span;
         let back = self.eye_z - 0.55 * self.span;
         if t < 0.35 {
-            front + (side - front) * (t / 0.35).powf(1.5)
-        } else if t < 0.6 {
+            return front + (side - front) * (t / 0.35).powf(1.5);
+        }
+        // Over the ear the line arches at the side's height; behind it, it
+        // comes down the ear's back edge to where the lobe joins the head,
+        // then on down to the nape. (Ramped straight from above the ear to
+        // the nape, it left the skin behind the ear bare: under gathered
+        // hair a band of painted scalp.)
+        let Some((ear_t, lobe)) = self.ear.filter(|e| e.0 > 0.35 && e.0 < 0.95) else {
+            return if t < 0.6 {
+                side
+            } else {
+                side + (back - side) * ((t - 0.6) / 0.4)
+            };
+        };
+        let lobe = lobe.max(back);
+        if t < ear_t {
             side
         } else {
-            side + (back - side) * ((t - 0.6) / 0.4)
+            lobe + (back - lobe) * ((t - ear_t) / (1.0 - ear_t)).min(1.0)
         }
     }
 
@@ -372,6 +494,8 @@ struct HeadFrame {
 struct Ears {
     /// Their back edge (Anny's +Y is backward).
     back_y: f64,
+    /// Their back edge's azimuth about the skull (/ pi, 0 front .. 1 back).
+    back_t: f64,
     /// Their height range.
     z: (f64, f64),
 }
@@ -464,6 +588,10 @@ fn head_frame(data: &AnnyData, body: &Body, style: &Style) -> Option<HeadFrame> 
             .iter()
             .map(|p| p[1])
             .fold(f64::NEG_INFINITY, f64::max),
+        back_t: ear_pts
+            .iter()
+            .map(|p| (p[0] - center[0]).abs().atan2(-(p[1] - center[1])) / std::f64::consts::PI)
+            .fold(f64::NEG_INFINITY, f64::max),
         z: (
             ear_pts.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min),
             ear_pts
@@ -487,6 +615,10 @@ fn head_frame(data: &AnnyData, body: &Body, style: &Style) -> Option<HeadFrame> 
             span: crown_z - eye_z,
             front: style.hairline.unwrap_or(DEFAULT_FRONT).clamp(0.3, 0.9),
             measured: style.hairline_curve.clone(),
+            ear: ears.as_ref().map(|e| {
+                let reach = HAIRLINE_SOFT / (std::f64::consts::PI * radii[0].max(radii[1]));
+                (e.back_t + reach, e.z.0)
+            }),
         },
         eye_z,
         crown_z,
@@ -562,6 +694,14 @@ const LOOSE_BACK: f64 = 0.4;
 /// skull's half width).
 const SHORT_SPLIT: f64 = 0.4;
 
+/// Within this distance (m) of the skin a hair card lies along it.
+const ON_SCALP: f64 = 0.02;
+
+/// Up to this curl hair waves flat; toward 1 its waves round into helices.
+const WAVE_UNTIL: f64 = 0.35;
+/// How far (m) below the skull's widest part a wave takes its full swing.
+const WAVE_DROP: f64 = 0.06;
+
 /// How far (m) curled strands keep off the head and shoulders.
 const CURL_CLEAR: f64 = 0.003;
 
@@ -584,7 +724,7 @@ const SHORT_SIDES: f64 = 0.2;
 const MAX_VOLUME: f64 = 0.05;
 
 /// Hair at least this long (m) is strand cards over a thin shell undercoat;
-/// shorter (a buzz cut) is shells alone.
+/// shorter straight hair (a buzz cut) is shells alone.
 const CARD_MIN: f64 = 0.02;
 
 /// Shell stack height (m) and count for a style: a buzz cut's whole depth,
@@ -596,6 +736,54 @@ const GROOM_CARDS: usize = 8000;
 const GROOM_OVERLAP: f64 = 2.0;
 /// How far (m) a groom's strands keep off the body.
 const GROOM_CLEAR: f64 = 0.002;
+/// How far (m) a strand point in view over the photo's bare body steps back
+/// per collision (a few rounds carry it off a shoulder's top).
+const BARE_STEP: f64 = 0.004;
+/// How far (m) behind the body, along the photo camera's ray, a strand
+/// point hides: a lock's thickness. (Within a few millimetres, hair lying on
+/// a shoulder's top, seen almost edge on from the eyes' height, counted as
+/// hidden behind its front and stayed where the photo shows bare shoulder.)
+const BARE_HIDDEN: f64 = 0.01;
+/// A curl's period along the strand and its radius (m), for `curl` 0..1,
+/// along the hair-typing scale: loose waves (2A) a hand's width apart,
+/// ringlets (3A-3C) the size of a finger down to a pencil, coils (4A) a
+/// few millimeters. The period falls geometrically with the curl (each type
+/// about halves it); a wave swings a quarter of its period, a coil is about
+/// as wide as its pitch. A fixed 3.6-7 cm period left short coily hair
+/// straight: a 12 mm strand never turned.
+pub fn curl_size(curl: f64) -> (f64, f64) {
+    // Straight's end of the scale: at 0.25 ("wavy") a 6 cm S-wave (a 7 cm
+    // start put a 3.4 cm ringlet there).
+    const WAVE_PERIOD: f64 = 0.15;
+    const COIL_PERIOD: f64 = 0.004;
+    let curl = curl.clamp(0.0, 1.0);
+    let period = WAVE_PERIOD * (COIL_PERIOD / WAVE_PERIOD).powf(curl);
+    (period, period * (0.25 + 0.25 * curl))
+}
+
+/// Whether fibers grown on `style`'s strands must coil on their own: only
+/// where the strands are too coarse to draw the curl (long tight curls past
+/// [`MAX_SEGMENTS`], a groom's fixed spacing). Where the strands draw it,
+/// the fibers follow their lock's waves; coiling each again on its own
+/// frizzed wavy hair into fluff.
+pub fn fibers_coil(style: &Style) -> bool {
+    if style.curl <= 0.0 {
+        return false;
+    }
+    let (period, _) = curl_size(style.curl);
+    let spacing = if style.groom.is_some() {
+        GROOM_SEGMENT
+    } else {
+        style.length / MAX_SEGMENTS as f64
+    };
+    spacing * CURL_SEGMENTS > period
+}
+
+/// Segments per curl period: a turn drawn as a hexagon or finer.
+const CURL_SEGMENTS: f64 = 6.0;
+/// The most segments a procedural strand gets (long tight curls).
+const MAX_SEGMENTS: usize = 160;
+
 /// A groom strand's segment length (m): short enough for its curls.
 const GROOM_SEGMENT: f64 = 0.008;
 const GROOM_MAX_POINTS: usize = 96;
@@ -620,10 +808,90 @@ fn shell_stack(style: &Style) -> (f64, usize) {
 pub struct Hair {
     pub shells: Vec<Layer>,
     pub cards: Option<Layer>,
+    /// A ponytail's elastic, at the tail's neck (rigid on the head).
+    pub band: Option<Layer>,
+    /// A ponytail: what swings below the band (see [`super::tail`]).
+    pub tail: Option<Tail>,
+    /// Loose long hair: where it leaves the skull (Anny z) and the head's
+    /// ellipsoid (center, radii; its vertical axis through the center), for
+    /// its locks (see [`super::locks`]).
+    pub hang: Option<(f64, (V3, V3))>,
+}
+
+/// A ponytail below its band, on the rest body (Anny frame).
+#[derive(Clone, Debug)]
+pub struct Tail {
+    /// The tail's centerline from the band to its end.
+    pub line: Vec<V3>,
+    /// How far (m) the band holds the tail out before it hangs.
+    pub hold: f64,
+    /// The bundle's radius (m), its cards' width included.
+    pub radius: f64,
+    /// The head's ellipsoid (center, radii), which the tail swings around.
+    pub head: (V3, V3),
+}
+
+/// A long strand's card width (m).
+const LONG_CARD: f64 = 0.02;
+/// A hair elastic: about a centimetre wide, a few millimetres thick.
+const BAND_WIDTH: f64 = 0.01;
+const BAND_THICK: f64 = 0.003;
+/// Where the band sits along the tail (m past its start).
+const BAND_AT: f64 = 0.005;
+
+/// A band around the tail at `c`, running along `d`, wrapping a bundle of
+/// radius `r`: a flattened ring (oval tube), rigid on bone `head`.
+fn tie_band(c: V3, d: V3, r: f64, head: u32) -> Layer {
+    const AROUND: usize = 24;
+    const TUBE: usize = 8;
+    let x = {
+        let a = if d[0].abs() < 0.9 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        normalize(sub(a, scale(d, dot(a, d))))
+    };
+    let y = cross(d, x);
+    // Not "hair" by name: renderers shade those as hair.
+    let mut l = empty_layer("ponytail elastic".into());
+    let ring = r + 0.5 * BAND_THICK;
+    for i in 0..AROUND {
+        let a = std::f64::consts::TAU * i as f64 / AROUND as f64;
+        let out = add(scale(x, a.cos()), scale(y, a.sin()));
+        for j in 0..TUBE {
+            let b = std::f64::consts::TAU * j as f64 / TUBE as f64;
+            let (cb, sb) = (b.cos(), b.sin());
+            let p = add(
+                c,
+                add(
+                    scale(out, ring + 0.5 * BAND_THICK * cb),
+                    scale(d, 0.5 * BAND_WIDTH * sb),
+                ),
+            );
+            // The oval's normal: across its flat sides along the tail.
+            let n = normalize(add(scale(out, cb / BAND_THICK), scale(d, sb / BAND_WIDTH)));
+            l.positions.push(p);
+            l.normals.push(n);
+            l.uvs
+                .push([i as f64 / AROUND as f64, j as f64 / TUBE as f64]);
+            l.skin.push(vec![(head, 1.0)]);
+        }
+    }
+    for i in 0..AROUND {
+        for j in 0..TUBE {
+            let at = |i: usize, j: usize| ((i % AROUND) * TUBE + j % TUBE) as u32;
+            let (a, b, c2, e) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+            l.tris.push([a, b, c2]);
+            l.tris.push([a, c2, e]);
+        }
+    }
+    l
 }
 
 pub(crate) fn empty_layer(name: String) -> Layer {
     Layer {
+        motion: None,
         name,
         positions: Vec::new(),
         uvs: Vec::new(),
@@ -695,6 +963,11 @@ fn shells(
         .collect()
 }
 
+/// The shells' streak noise (cell, span; m): fine strands, and the clumps
+/// they gather in (straight hair's).
+const SHELL_STRANDS: (f64, f64) = (0.00035, 0.012);
+const SHELL_CLUMPS: (f64, f64) = (0.0022, 0.03);
+
 /// Strand-texture texel size against the head sheet's.
 pub const SHELL_TEXEL: u32 = 2;
 /// The coat's luminance under a groom (a root's: a little under the
@@ -718,18 +991,24 @@ pub fn shell_texture(
         let (w, h) = (hw.div_ceil(SHELL_TEXEL), hh.div_ceil(SHELL_TEXEL));
         return (w, h, vec![[0u8; 2]; (w * h) as usize]);
     };
-    let (w, h, ranks) = strand_ranks(
-        atlas,
-        texels,
-        f.head.center,
-        seed,
-        [(0.00035, 0.012), (0.0022, 0.03)],
-        |_, t| {
-            let cov = f.line.coverage(t.p, t.n);
-            (cov > 0.0 && f.verts_set.contains(&(t.tri as usize)))
-                .then(|| (cov, f.comb(style, t.p, t.n)))
-        },
-    );
+    // A hair runs straight for about a quarter of its curl's turn, and
+    // curls gather into locks the size of a coil: streaks no longer than
+    // that, clumps no larger (12 mm streaks drew coily hair as a combed
+    // brush).
+    let (fine, clump) = if style.curl > 0.0 {
+        let (period, radius) = curl_size(style.curl);
+        (
+            (SHELL_STRANDS.0, SHELL_STRANDS.1.min(0.25 * period)),
+            (SHELL_CLUMPS.0.max(2.0 * radius), SHELL_CLUMPS.1.min(period)),
+        )
+    } else {
+        (SHELL_STRANDS, SHELL_CLUMPS)
+    };
+    let (w, h, ranks) = strand_ranks(atlas, texels, f.head.center, seed, [fine, clump], |_, t| {
+        let cov = f.line.coverage(t.p, t.n);
+        (cov > 0.0 && f.verts_set.contains(&(t.tri as usize)))
+            .then(|| (cov, f.comb(style, t.p, t.n)))
+    });
     let mut out = vec![[0u8; 2]; (w * h) as usize];
     let mut set = vec![false; (w * h) as usize];
     // Under a groom: the roots' smooth color, no streaks of its own.
@@ -973,24 +1252,42 @@ pub fn build(
     } else {
         shells(data, body, atlas, &frame, style)
     };
-    if style.length < CARD_MIN && style.groom.is_none() {
+    // Curls are shape, not a pattern on a coat: short curly hair grows
+    // strands too (its coils drawn by the fibers grown on them).
+    if style.length < CARD_MIN && style.groom.is_none() && style.curl == 0.0 {
         return Some(Hair {
             shells,
             cards: None,
+            band: None,
+            tail: None,
+            hang: None,
         });
     }
     let (head, line, head_verts) = (&frame.head, &frame.line, &frame.verts);
     let (eye_z, crown_z, head_b) = (frame.eye_z, frame.crown_z, frame.head_b);
     let (center, radii) = (head.center, head.radii);
-    let envelope = style.envelope.as_ref();
+    // Envelopes measured before inner cells were dropped heal here.
+    let envelope = style.envelope.clone().map(|mut e| {
+        e.drop_inside(body.vertices.iter().copied());
+        e
+    });
+    let envelope = envelope.as_ref();
     let span = crown_z - eye_z;
     let normals = vertex_normals(&body.vertices, &data.tris);
     // Roots: the scalp, and into the soft hairline, where the cards come
-    // thinner and shorter (the fine hair at a real hairline).
-    let scalp: std::collections::HashSet<usize> = head_verts
-        .iter()
-        .copied()
-        .filter(|&v| line.coverage(body.vertices[v], normals[v]) >= HAIRLINE_ROOTS)
+    // thinner and shorter (the fine hair at a real hairline). Wherever the
+    // hairline covers skin near the skull, not only the head bone's own
+    // skin: the low occiput and nape blend into the neck's, and rooting on
+    // the head's alone left their painted scalp bare (a grey band behind
+    // the ears under gathered hair).
+    let near_skull = 2.0 * radii.iter().copied().fold(0.0, f64::max);
+    let scalp: std::collections::HashSet<usize> = super::skin_vertices(data)
+        .into_iter()
+        .map(|v| v as usize)
+        .filter(|&v| {
+            let p = body.vertices[v];
+            norm(sub(p, center)) < near_skull && line.coverage(p, normals[v]) >= HAIRLINE_ROOTS
+        })
         .collect();
     // Scalp triangles of the rendered skin.
     let scalp_tris: Vec<[u32; 3]> = data
@@ -1004,6 +1301,9 @@ pub fn build(
         return Some(Hair {
             shells,
             cards: None,
+            band: None,
+            tail: None,
+            hang: None,
         });
     }
     // The real surface strands rest on: head, ears, neck and shoulders.
@@ -1092,6 +1392,9 @@ pub fn build(
     let total: f64 = scalp_tris.iter().map(area).sum();
     // Hanging hair needs more and wider cards to read as a mass.
     let long = style.length > 0.15;
+    // Where hanging hair leaves the skull (its widest part): below, it falls
+    // free.
+    let hangs_from = center[2] - 0.15 * radii[2];
     let short = style.length < 0.1;
     let density = if long {
         0.2e-4
@@ -1107,18 +1410,94 @@ pub fn build(
         acc += area(t) / total;
         cdf.push(acc);
     }
-    // Curls need segments shorter than their period.
-    let segs = if short { 6 } else { 12 } + (40.0 * style.curl) as usize;
-    /// Curl period (m) and amplitude at full curl.
-    const CURL_PERIOD: f64 = 0.036;
-    const CURL_AMP: f64 = 0.016;
-    // Waves (low curl) are long and loose, not small curls: their period
-    // stretches toward this, their amplitude stays near the coils'.
-    const WAVE_PERIOD: f64 = 0.07;
-    let period = WAVE_PERIOD + (CURL_PERIOD - WAVE_PERIOD) * style.curl;
-    let amplitude = CURL_AMP * (0.6 + 0.4 * style.curl);
+    // Straight hair's segments; curls need more (see `CURL_SEGMENTS`).
+    let segs = if short { 6 } else { 12 };
+    let (period, amplitude) = curl_size(style.curl);
     let (neck_b, chest_b) = (bone("Neck2") as u32, bone("Chest") as u32);
-    let tie = add(center, [0.0, radii[1] * 0.95, -0.15 * span]);
+    // The tie on the back of the skull, from just under its middle (low) up
+    // to the back of the crown (high).
+    let tie = {
+        let a = TIE_LOW + (TIE_HIGH - TIE_LOW) * style.tie_height.clamp(0.0, 1.0);
+        add(
+            center,
+            [0.0, radii[1] * 0.95 * a.cos(), radii[2] * 0.95 * a.sin()],
+        )
+    };
+    // Two buns: one each side, halfway from the crown down to the ear, a
+    // little behind the top (where space buns and puffs sit).
+    let side_ties: Vec<V3> = [-1.0f64, 1.0]
+        .iter()
+        .map(|&sx| {
+            let d = normalize([sx * TWO_SIDE.sin(), TWO_BACK, TWO_SIDE.cos()]);
+            add(
+                center,
+                [
+                    radii[0] * 0.95 * d[0],
+                    radii[1] * 0.95 * d[1],
+                    radii[2] * 0.95 * d[2],
+                ],
+            )
+        })
+        .collect();
+    // A bun over `tie`: its center, axis (out from the head) and radius;
+    // two share the hair, each half the bulk.
+    let bun_at = |tie: V3| -> (V3, V3, f64) {
+        if style.two {
+            let rad = BUN_RADIUS * 0.5f64.cbrt();
+            let axis = normalize(sub(tie, center));
+            (add(tie, scale(axis, 0.6 * rad)), axis, rad)
+        } else {
+            let c = add(tie, [0.0, 0.025, 0.01]);
+            (c, normalize(sub(c, center)), BUN_RADIUS)
+        }
+    };
+    // The tie a strand from `root` gathers to.
+    let tie_of = |root: V3| -> V3 {
+        if style.two && style.bun {
+            side_ties[usize::from(root[0] > center[0])]
+        } else {
+            tie
+        }
+    };
+    // A ponytail's centerline: out of the tie, held out by the band, then
+    // hanging under its weight, its bulk kept off the head and the back.
+    // Every tied strand runs along it at its own place in the bundle.
+    let tail_line: Vec<V3> = if style.ponytail {
+        // From the band's outside, the bundle's radius off the scalp.
+        let mut line = vec![rest_on(tie, TAIL_RADIUS + TAIL_CLEAR, true)];
+        let mut d = normalize([0.0, 1.0, TAIL_RISE * style.tie_height]);
+        let mut s = 0.0;
+        while s < style.length * TAIL_REACH + GATHERED_STEP {
+            let g = TAIL_FALL * (s / TAIL_HOLD).min(1.0).powi(2);
+            d = normalize(add(d, [0.0, 0.0, -g]));
+            let p = line[line.len() - 1];
+            let q = hang_on(add(p, scale(d, GATHERED_STEP)), TAIL_RADIUS + TAIL_CLEAR);
+            if norm(sub(q, p)) > 1e-6 {
+                d = normalize(sub(q, p));
+            }
+            s += norm(sub(q, p)).max(1e-3);
+            line.push(q);
+        }
+        line
+    } else {
+        Vec::new()
+    };
+    // The centerline's point and direction `t` (m) along it.
+    let along_tail = |t: f64| -> (V3, V3) {
+        let mut left = t;
+        let mut last = (tie, [0.0, 0.0, -1.0]);
+        for w in tail_line.windows(2) {
+            let l = norm(sub(w[1], w[0]));
+            let d = normalize(sub(w[1], w[0]));
+            if left <= l {
+                return (add(w[0], scale(d, left)), d);
+            }
+            left -= l;
+            last = (w[1], d);
+        }
+        // Past the line's end: on along its last direction.
+        (add(last.0, scale(last.1, left)), last.1)
+    };
     // Hanging hair's body: as the photos show it, else the usual.
     let hang_body = style
         .side
@@ -1137,6 +1516,27 @@ pub fn build(
         let base = cards.positions.len() as u32;
         let n = strand.len();
         let mut prev_side: Option<V3> = None;
+        // Along the card, v: the texture's root zone over at most a
+        // hairline's softness of strand, the rest of it over the rest. Spread
+        // over a fixed share of the card, a long card (gathered hair from the
+        // nape to the tie and down the tail) faded in over its first 5 cm:
+        // the nape's hair all but transparent over its painted scalp.
+        let arc: Vec<f64> = std::iter::once(0.0)
+            .chain(strand.windows(2).scan(0.0, |s, w| {
+                *s += norm(sub(w[1], w[0]));
+                Some(*s)
+            }))
+            .collect();
+        let length = arc[n - 1].max(1e-9);
+        let root_v = CARD_EMERGE + CARD_RISE;
+        let root_len = HAIRLINE_SOFT.min(root_v * length);
+        let v_at = |s: f64| {
+            if s < root_len {
+                root_v * s / root_len.max(1e-9)
+            } else {
+                root_v + (1.0 - root_v) * (s - root_len) / (length - root_len).max(1e-9)
+            }
+        };
         for (k, &q) in strand.iter().enumerate() {
             // Oriented by the centerline: a curled strand's own tangent turns
             // with every curl and would twist the ribbon edge-on.
@@ -1150,6 +1550,19 @@ pub fn build(
             let mut out = square(normalize(ray));
             if norm(out) < SQUARE_MIN {
                 out = square(normalize([ray[0], ray[1], 0.0]));
+            }
+            // Lying on the head, a card faces out of the skin itself: the
+            // skull is no sphere, and a card square to the ray from its
+            // center cut into the flatter temples and nape (dark shards
+            // where its edge dipped under the skin).
+            let (on, skin_n) = surface(q);
+            let near = (1.0 - norm(sub(q, on)) / ON_SCALP).clamp(0.0, 1.0);
+            let along_skin = square(skin_n);
+            if near > 0.0 && norm(along_skin) > SQUARE_MIN {
+                out = add(
+                    scale(normalize(out), 1.0 - near),
+                    scale(normalize(along_skin), near),
+                );
             }
             let out = normalize(out);
             // The ribbon's width keeps its sense along the strand (its u edge
@@ -1173,7 +1586,7 @@ pub fn build(
                 let col = band as f64 / 8.0;
                 // Layer UVs are v-up (flipped on export); the strand
                 // texture has its roots at the image's top row.
-                cards.uvs.push([col + u / 8.0, 1.0 - f]);
+                cards.uvs.push([col + u / 8.0, 1.0 - v_at(arc[k])]);
                 let depth =
                     ((crown_z - q[2]) / (crown_z - head.chest[2]).max(1e-3)).clamp(0.0, 1.0) as f32;
                 cards.skin.push(if q[2] > head.neck[2] + 0.02 {
@@ -1222,17 +1635,35 @@ pub fn build(
         let target: Vec<V3> = head_verts.iter().map(|&v| body.vertices[v]).collect();
         let sim = g.fit(&target, eye_z);
         let n = g.strands.len().min(GROOM_CARDS);
+        // The root moves onto this scalp; the rest of the strand less the
+        // farther along it lies, the tip not at all: the groom's outline was
+        // fitted to the photo, the template's skull was not this one (moved
+        // whole, every strand dropped with a lower crown: sP's hair top
+        // 11% under the photo's).
+        let mut shifts = 0.0;
         let placed: Vec<Vec<V3>> = (0..n)
             .map(|k| {
                 let src = &g.strands[k * g.strands.len() / n];
                 let moved: Vec<V3> = src.iter().map(|&p| sim.apply(p)).collect();
                 let shift = sub(surface(moved[0]).0, moved[0]);
+                shifts += shift[2];
+                let along: Vec<f64> = std::iter::once(0.0)
+                    .chain(moved.windows(2).scan(0.0, |s, w| {
+                        *s += norm(sub(w[1], w[0]));
+                        Some(*s)
+                    }))
+                    .collect();
+                let length = along.last().copied().unwrap_or(0.0).max(1e-9);
                 moved
                     .iter()
-                    .map(|&q| rest_on(add(q, shift), GROOM_CLEAR, false))
+                    .zip(&along)
+                    .map(|(&q, &a)| {
+                        rest_on(add(q, scale(shift, 1.0 - a / length)), GROOM_CLEAR, false)
+                    })
                     .collect()
             })
             .collect();
+        tracing::info!(target: thinfer_core::trace::DIAG, up_mm = format!("{:.1}", shifts / n.max(1) as f64 * 1e3), "groom roots moved onto the scalp (mean)");
         let roots: Vec<V3> = placed.iter().map(|l| l[0]).collect();
         let spacing = super::groom::median_spacing(&roots);
         // Settled as real hair hangs: from the follicle, by its weight, on
@@ -1250,8 +1681,39 @@ pub fn build(
         let at_ease = crate::anny::model::arms_down(data, body);
         let ease_normals = vertex_normals(&at_ease, &data.tris);
         let skin = TriBvh::new(&at_ease, &skin_tris);
-        // Out of the body and the face; resting on it within twice the
-        // clearance (or held off the face).
+        // Below the face, where the photo saw the body or the background with
+        // no hair in front, none lies in view: hair from behind the head
+        // that landed on the shoulders spread over them in a fan where the
+        // photo shows bare shoulders (seen from the eyes' height, hair on a
+        // shoulder's top stands against the background above it). Such a
+        // point, `above` the body, steps back until the body hides it; over
+        // the background only while it rests on the body (hanging free
+        // beside it, stepping back never hides it).
+        let eye = g.photo.as_ref().map(|p| sim.apply(p.eye));
+        let clear_in_view = |q: V3, above: f64| -> bool {
+            let (Some(photo), Some(eye)) = (&g.photo, eye) else {
+                return false;
+            };
+            if q[2] > head.neck[2] {
+                return false;
+            }
+            let clear = match photo.at(sim.invert(q)) {
+                PhotoPx::Body => true,
+                PhotoPx::Empty => above < BARE_HIDDEN,
+                PhotoPx::Hair | PhotoPx::Unknown => false,
+            };
+            let to = sub(q, eye);
+            let dist = norm(to);
+            clear
+                && skin
+                    .ray(eye, scale(to, 1.0 / dist), dist - BARE_HIDDEN)
+                    .is_none()
+        };
+        // Where the photo saw the hair (a fringe over the forehead).
+        let seen = |q: V3| g.photo.as_ref().is_some_and(|p| p.seen(sim.invert(q)));
+        // Out of the body, and off the face unless the photo saw the hair
+        // there; resting on it within twice the clearance (or held off the
+        // face).
         let collide = |q: V3| -> (V3, Option<V3>) {
             let hit = skin.nearest(q);
             let t = skin_tris[hit.tri as usize];
@@ -1267,7 +1729,23 @@ pub fn build(
             } else {
                 q
             };
-            let out = off_face(q);
+            let out = if seen(q) { q } else { off_face(q) };
+            // Tucked behind the ears (as grown): the drape must not carry
+            // the hair forward over them again; it rests on a plane at the
+            // ear's back edge.
+            if let Some(e) = frame.ears.as_ref().filter(|_| style.behind_ears)
+                && !style.ponytail
+                && !style.bun
+                && (out[0] - center[0]).abs() > 0.8 * radii[0]
+                && out[2] > e.z.0 - EAR_TUCK
+                && out[2] < e.z.1 + EAR_TUCK
+                && out[1] < e.back_y + EAR_TUCK
+            {
+                return ([out[0], e.back_y + EAR_TUCK, out[2]], Some([0.0, 1.0, 0.0]));
+            }
+            if clear_in_view(out, above.max(GROOM_CLEAR)) {
+                return (add(out, [0.0, BARE_STEP, 0.0]), None);
+            }
             // Held off the face: against an upright plane facing front.
             let support = if out != q {
                 Some([0.0, -1.0, 0.0])
@@ -1280,7 +1758,102 @@ pub fn build(
             &placed,
             style.curl,
             super::drape::guide_spacing(placed.len()),
+            &seen,
             &collide,
+        );
+        let top = |ls: &[Vec<V3>]| {
+            ls.iter()
+                .flatten()
+                .map(|p| p[2])
+                .fold(f64::NEG_INFINITY, f64::max)
+                - eye_z
+        };
+        if style.behind_ears {
+            // Hair points in front of an ear's back edge beside it (what
+            // covers the ears), grown and draped.
+            let over = |ls: &[Vec<V3>]| -> usize {
+                frame.ears.as_ref().map_or(0, |e| {
+                    ls.iter()
+                        .flatten()
+                        .filter(|q| {
+                            (q[0] - center[0]).abs() > 0.8 * radii[0]
+                                && q[2] > e.z.0
+                                && q[2] < e.z.1
+                                && q[1] < e.back_y
+                        })
+                        .count()
+                })
+            };
+            tracing::info!(
+                target: thinfer_core::trace::DIAG,
+                ears = frame.ears.is_some(),
+                placed = over(&placed),
+                settled = over(&settled),
+                "hair over the ears (tucked behind them)"
+            );
+        }
+        tracing::info!(
+            target: thinfer_core::trace::DIAG,
+            placed_mm = format!("{:.1}", top(&placed) * 1e3),
+            settled_mm = format!("{:.1}", top(&settled) * 1e3),
+            "hair groom top above the eyes"
+        );
+        // Above the neck, hair in view where the photo saw bare skin is not
+        // there: the strand ends before it (a pixie's sides hung to the jaw
+        // like a bob, its fringe low over the forehead: the groom's length is
+        // one floor for the whole head). Hair hidden from the camera behind
+        // the head says nothing; below the neck, hair goes behind the
+        // shoulders instead ([`clear_in_view`]).
+        let over_bare = |q: V3| -> bool {
+            let (Some(photo), Some(eye)) = (&g.photo, eye) else {
+                return false;
+            };
+            if q[2] < head.neck[2] || photo.at(sim.invert(q)) != PhotoPx::Body {
+                return false;
+            }
+            let to = sub(q, eye);
+            let dist = norm(to);
+            skin.ray(eye, scale(to, 1.0 / dist), dist - BARE_HIDDEN)
+                .is_none()
+        };
+        let before: usize = settled.iter().map(Vec::len).sum();
+        // Diagnosis: the cut strands, those the photo sees as hair again past
+        // the cut (long hair passing an ear), and the cuts above the eyes
+        // (a fringe ending on the hairline), with the points each loses.
+        let (mut cut, mut seen_again, mut above_eyes) = (0usize, 0usize, 0usize);
+        let (mut lost_seen_again, mut lost_above) = (0usize, 0usize);
+        let settled: Vec<Vec<V3>> = settled
+            .into_iter()
+            .map(|mut line| {
+                if let Some(k) = (1..line.len()).find(|&k| over_bare(line[k])) {
+                    let keep = k.max(2);
+                    let lost = line.len().saturating_sub(keep);
+                    cut += 1;
+                    if line[k..].iter().any(|&q| seen(q)) {
+                        seen_again += 1;
+                        lost_seen_again += lost;
+                    }
+                    if line[k][2] > eye_z {
+                        above_eyes += 1;
+                        lost_above += lost;
+                    }
+                    line.truncate(keep);
+                }
+                line
+            })
+            .collect();
+        let after: usize = settled.iter().map(Vec::len).sum();
+        let share = |n: usize| format!("{:.3}", n as f64 / before.max(1) as f64);
+        tracing::info!(
+            target: thinfer_core::trace::DIAG,
+            kept = share(after),
+            strands = settled.len(),
+            cut,
+            seen_again,
+            lost_seen_again = share(lost_seen_again),
+            above_eyes,
+            lost_above_eyes = share(lost_above),
+            "hair cut where the photo saw bare skin"
         );
         let lines: Vec<Vec<V3>> = settled
             .iter()
@@ -1298,6 +1871,9 @@ pub fn build(
         return Some(Hair {
             shells,
             cards: Some(cards),
+            band: None,
+            tail: None,
+            hang: None,
         });
     }
     for i in 0..n_roots {
@@ -1380,6 +1956,12 @@ pub fn build(
                 * (0.9 + 0.2 * rnd(seed ^ i as u64, 5));
         }
         let gathered = (style.ponytail || style.bun) && !fringe;
+        let tie = tie_of(root);
+        // Gathered hair reaches the tie over the skull (shorter strands at
+        // the hairline's edge stood as stubs), then hangs its length past it.
+        if gathered {
+            len = norm(sub(tie, root)) * SKULL_ARC + style.length * (0.85 + 0.3 * draw(4));
+        }
         // A cut: long enough to reach the hem from any root (over the
         // skull first), then ended where it crosses it.
         let hem = style.hem.filter(|_| !gathered && !fringe).map(|h| {
@@ -1389,27 +1971,68 @@ pub fn build(
                 - h * (1.0 - HEM_JITTER + 2.0 * HEM_JITTER * rnd(seed ^ i as u64, 11)
                     - HEM_LAYERS * layer * layer)
         });
+        // A curl's turn drawn in [`CURL_SEGMENTS`] segments (fewer cut its
+        // circle into a zigzag), up to [`MAX_SEGMENTS`] a strand.
+        let segs = if style.curl > 0.0 {
+            segs.max(((len / period) * CURL_SEGMENTS).ceil() as usize)
+                .min(MAX_SEGMENTS)
+        } else if gathered {
+            // As many as it takes to reach the tie over the skull (the tail
+            // is laid along its own line from there).
+            MAX_SEGMENTS
+        } else {
+            segs
+        };
         let step = len / segs as f64;
         let mut p = root;
         let mut strand = vec![p];
         let mut tied = false;
+        // How far the strand has run past the tie.
+        let mut past = 0.0;
         for s in 1..=segs {
             let f = s as f64 / segs as f64;
             if gathered && !tied {
                 // Head toward the tie point, along the skull.
                 let to = sub(tie, p);
                 let dist = norm(to);
-                if dist < 0.02 {
+                if dist < 0.02 && style.ponytail {
+                    // Through the band, then down the tail at the strand's
+                    // own place in it: narrow under the band, full below it,
+                    // the ends thinning out where strands of other lengths
+                    // stop.
+                    let tail = style.length * (0.85 + 0.3 * draw(4));
+                    let angle = std::f64::consts::TAU * rnd(seed ^ i as u64, 21);
+                    let depth = rnd(seed ^ i as u64, 22).sqrt();
+                    let n = (tail / GATHERED_STEP).ceil().max(1.0) as usize;
+                    // Pinched through the band first.
+                    let ts =
+                        std::iter::once(BAND_AT).chain((1..=n).map(|k| tail * k as f64 / n as f64));
+                    for t in ts {
+                        let (c, d) = along_tail(t);
+                        let x = normalize(sub([1.0, 0.0, 0.0], scale(d, d[0])));
+                        let y = cross(d, x);
+                        let r = TAIL_RADIUS
+                            * (TAIL_NECK + (1.0 - TAIL_NECK) * (t / TAIL_HOLD).min(1.0))
+                            * depth;
+                        let off = add(scale(x, r * angle.cos()), scale(y, r * angle.sin()));
+                        strand.push(hang_on(add(c, off), TAIL_CLEAR));
+                    }
+                    break;
+                } else if dist < 0.02 {
                     tied = true;
+                    dir = normalize([0.0, 1.0, TAIL_RISE * style.tie_height]);
                 } else {
                     dir = normalize(add(scale(dir, 0.3), normalize(to)));
                 }
             }
             // Short hair stands; longer hair falls, freely once off the
             // skull's widest part.
-            let free = !short && !tied && !fringe && p[2] < center[2] - 0.15 * radii[2];
+            // Gathered hair runs to the tie, never falls loose on the way
+            // (side locks hung over the ears and beside the face).
+            let free = !short && !gathered && !fringe && p[2] < hangs_from;
             let gravity = if tied {
-                1.5
+                // The band holds the bundle out before it bends over.
+                TAIL_FALL * (past / TAIL_HOLD).min(1.0).powi(2)
             } else if short {
                 0.2 * f * (1.0 - 0.8 * stand)
             } else if free {
@@ -1440,7 +2063,11 @@ pub fn build(
             );
             // Curly hair stands off the head (volume).
             let margin = if tied {
-                0.0
+                // The tail's bulk: each strand at its own depth off the head.
+                TAIL_CLEAR * (0.5 + draw(14))
+            } else if gathered {
+                // Pulled back tight: no hanging body (it puffed the head up).
+                GATHERED_LIFT * (0.5 + draw(14))
             } else if short {
                 // Short cuts lie close, a little standing off toward the tips
                 // (with volume, up to its height).
@@ -1486,16 +2113,6 @@ pub fn build(
                 q[1] = e.back_y + EAR_TUCK;
                 q = rest_on(q, margin, false);
             }
-            if tied {
-                // The tail stays narrow under the tie.
-                let off = sub(q, tie);
-                let spread = 0.015 + 0.02 * f;
-                let r2 = (off[0] * off[0] + (off[1] - 0.02).powi(2)).sqrt();
-                if r2 > spread {
-                    q[0] = tie[0] + off[0] * spread / r2;
-                    q[1] = tie[1] + 0.02 + (off[1] - 0.02) * spread / r2;
-                }
-            }
             if !short && !fringe && !gathered && norm(sub(q, p)) < STALL * step {
                 // Stopped by the body (a shoulder under falling hair): slide
                 // down along it, else outward off a level top. Stalled, every
@@ -1522,9 +2139,37 @@ pub fn build(
                 strand.push(add(p, scale(sub(q, p), t)));
                 break;
             }
+            if tied {
+                past += norm(sub(q, p));
+            }
             strand.push(q);
             p = q;
             if style.bun && tied {
+                // Wound around the bun: up its side and over, a turn and a
+                // half about its axis, at the strand's own phase and depth
+                // in the coil (the bun is the hair itself, which the fibers
+                // grow along).
+                let (c, axis, rad) = bun_at(tie);
+                let x = cross(axis, [0.0, 0.0, 1.0]);
+                let x = if norm(x) < 0.5 {
+                    [1.0, 0.0, 0.0]
+                } else {
+                    normalize(x)
+                };
+                let y = cross(axis, x);
+                let phase = std::f64::consts::TAU * rnd(seed ^ i as u64, 23);
+                let depth = 0.6 + 0.4 * rnd(seed ^ i as u64, 24).sqrt();
+                let n = 24;
+                for k in 0..=n {
+                    let f = k as f64 / n as f64;
+                    let th = std::f64::consts::FRAC_PI_2 * (1.05 - 0.9 * f);
+                    let ph = phase + 1.5 * std::f64::consts::TAU * f;
+                    let out = add(
+                        scale(axis, th.cos()),
+                        add(scale(x, th.sin() * ph.cos()), scale(y, th.sin() * ph.sin())),
+                    );
+                    strand.push(add(c, scale(out, rad * depth)));
+                }
                 break;
             }
         }
@@ -1543,12 +2188,20 @@ pub fn build(
                 };
             }
         }
-        // Curls: a helix around the combed centerline, growing from the root.
+        // Curls: a helix around the combed centerline, growing from the root;
+        // waves a flat S across the strand (no corkscrew), only where the
+        // hair hangs (wavy hair lies smooth over the head: waved there it
+        // rolled into a wig's barrel curls).
         let centerline = strand.clone();
+        let round = ((style.curl - WAVE_UNTIL) / (1.0 - WAVE_UNTIL)).clamp(0.0, 1.0);
         if style.curl > 0.0 && !fringe {
             let base = &centerline;
             let n = base.len();
-            let phase0 = std::f64::consts::TAU * draw(6);
+            // A lock waves as one: its crests run across it at one height
+            // (each strand's phase from its own root and length twisted the
+            // lock into a rope). Curls coil each strand its own way.
+            let phase0 =
+                std::f64::consts::TAU * ((1.0 - round) * rnd(lock_id, 6) + round * draw(6));
             let mut along = 0.0;
             for k in 1..n {
                 along += norm(sub(base[k], base[k - 1]));
@@ -1556,12 +2209,18 @@ pub fn build(
                 let out = normalize(sub(base[k], center));
                 let side = normalize(cross(tangent, out));
                 let up = normalize(cross(side, tangent));
-                let ph = phase0 + std::f64::consts::TAU * along / period;
-                let grow = (k as f64 / (n - 1) as f64).sqrt().min(1.0);
+                let drop = (hangs_from - base[k][2]).max(0.0);
+                let ph = phase0
+                    + std::f64::consts::TAU * ((1.0 - round) * drop + round * along) / period;
+                let hang = ((hangs_from - base[k][2]) / WAVE_DROP).clamp(0.0, 1.0);
+                let grow = (k as f64 / (n - 1) as f64).sqrt().min(1.0) * hang.max(round);
                 let amp = amplitude * grow;
                 strand[k] = add(
                     base[k],
-                    add(scale(side, amp * ph.sin()), scale(up, 0.5 * amp * ph.cos())),
+                    add(
+                        scale(side, amp * ph.sin()),
+                        scale(up, 0.5 * round * amp * ph.cos()),
+                    ),
                 );
                 // The curl swings about a centerline lying on the skull: kept
                 // outside it (else half of every curl over the top is buried
@@ -1576,7 +2235,7 @@ pub fn build(
         let width = if fringe {
             0.012
         } else if long {
-            0.02
+            LONG_CARD
         } else if short {
             0.009
         } else {
@@ -1592,11 +2251,17 @@ pub fn build(
         let tilt = LOCK_TILT * (2.0 * draw(12) - 1.0);
         emit(&mut cards, &strand, &centerline, width, taper, band, tilt);
     }
-    if style.bun {
-        // A ball of hair over the tie.
+    let buns: Vec<V3> = match (style.bun, style.two) {
+        (false, _) => Vec::new(),
+        (true, false) => vec![tie],
+        (true, true) => side_ties.clone(),
+    };
+    for &tie in &buns {
+        // A ball of hair over the tie under the strands wound on it (what
+        // viewers drawing only cards show).
         let (rings, segs) = (8u32, 12u32);
-        let rad = 0.045;
-        let c = add(tie, [0.0, 0.025, 0.01]);
+        let (c, _, rad) = bun_at(tie);
+        let rad = 0.85 * rad;
         let base = cards.positions.len() as u32;
         for i in 0..=rings {
             let th = std::f64::consts::PI * i as f64 / rings as f64;
@@ -1623,15 +2288,76 @@ pub fn build(
             }
         }
     }
+    let band = (style.ponytail && !tail_line.is_empty()).then(|| {
+        let (c, d) = along_tail(BAND_AT);
+        // Around the strands and their cards' width.
+        tie_band(c, d, TAIL_RADIUS * TAIL_NECK + 0.5 * LONG_CARD, head_b)
+    });
+    let tail = (style.ponytail && tail_line.len() > 2).then(|| {
+        let mut line = vec![along_tail(BAND_AT).0];
+        let mut s = 0.0;
+        for w in tail_line.windows(2) {
+            let l = norm(sub(w[1], w[0]));
+            if s + l > BAND_AT {
+                line.push(w[1]);
+            }
+            s += l;
+        }
+        Tail {
+            line,
+            hold: TAIL_HOLD,
+            radius: TAIL_RADIUS + 0.5 * LONG_CARD,
+            head: (center, radii),
+        }
+    });
+    let hang = (long && !style.ponytail && !style.bun).then_some((hangs_from, (center, radii)));
     Some(Hair {
         shells,
         cards: Some(cards),
+        band,
+        tail,
+        hang,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Envelope;
+    use super::{Envelope, Hairline};
+
+    /// A hairline about the origin, eyes at 0, crown 0.1 m above, its ear's
+    /// back edge at `ear_t` (azimuth / pi) and lobe 4 cm below the eyes.
+    fn line(ear_t: f64) -> Hairline {
+        Hairline {
+            center: [0.0; 3],
+            eye_z: 0.0,
+            span: 0.1,
+            front: 0.6,
+            measured: Vec::new(),
+            ear: Some((ear_t, -0.04)),
+        }
+    }
+
+    /// The point on the line's skull at azimuth `t` (/ pi; the rest body
+    /// faces -Y).
+    fn at(t: f64) -> [f64; 3] {
+        let a = t * std::f64::consts::PI;
+        [a.sin(), -a.cos(), 0.0]
+    }
+
+    #[test]
+    fn hairline_arches_over_the_ear_then_drops_behind_it() {
+        let l = line(0.6);
+        let side = l.height(at(0.5));
+        // Over the ear, at the side's height (above the eyes).
+        assert!(side > 0.0, "{side}");
+        assert_eq!(l.height(at(0.59)), side);
+        // Just behind its back edge, down at the lobe: hair grows there.
+        let behind = l.height(at(0.61));
+        assert!((behind + 0.04).abs() < 0.002, "{behind}");
+        // On down to the nape, never back up.
+        let nape = l.height(at(1.0));
+        assert!(nape <= behind && (nape + 0.055).abs() < 1e-9, "{nape}");
+    }
 
     fn uniform(r: f32) -> Envelope {
         Envelope {

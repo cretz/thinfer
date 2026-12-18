@@ -7,6 +7,7 @@ import * as THREE from "./vendor/three-r170/three.module.min.js";
 import { GLTFLoader } from "./vendor/three-r170/GLTFLoader.js";
 import { OrbitControls } from "./vendor/three-r170/OrbitControls.js";
 import { RoomEnvironment } from "./vendor/three-r170/RoomEnvironment.js";
+import { clipVoices } from "./viewer.js";
 
 // Skin: three.js has no KHR_materials_diffuse_transmission, so a material
 // asking for it gets wrapped diffuse lighting that bleeds the transmission
@@ -190,10 +191,21 @@ export async function show(container, bytes, clips, play, still) {
   const mixer = new THREE.AnimationMixer(model);
   let action = null;
   let playing = true;
+  // Talking clips' voices: playing, the voice keeps the clip's time.
+  const voices = clipVoices(bytes);
+  let audio = null;
   const start = (i) => {
     action?.stop();
     action = gltf.animations[i] ? mixer.clipAction(gltf.animations[i]).play() : null;
     if (action) action.paused = !playing;
+    audio?.pause();
+    audio = null;
+    const url = gltf.animations[i] && voices.get(gltf.animations[i].name);
+    if (url) {
+      audio = new Audio(url);
+      audio.loop = true;
+      if (playing) audio.play().catch(() => {});
+    }
   };
   clips.replaceChildren(
     ...gltf.animations.map((a, i) => {
@@ -210,6 +222,10 @@ export async function show(container, bytes, clips, play, still) {
   const onPlay = () => {
     playing = !playing;
     if (action) action.paused = !playing;
+    if (audio) {
+      if (playing) audio.play().catch(() => {});
+      else audio.pause();
+    }
     play.textContent = playing ? "Pause" : "Play";
   };
   clips.addEventListener("change", onClip);
@@ -288,14 +304,14 @@ export async function show(container, bytes, clips, play, still) {
     } else if (action) {
       action.paused = !playing;
     }
-    if (still) still.textContent = tracing ? "Live view" : "Render";
+    if (still) still.textContent = tracing ? "Live view" : "Photo render";
   };
   const onStill = () => trace(!tracing);
   const stop = () => trace(false);
   still?.addEventListener("click", onStill);
   if (still) {
     still.hidden = false;
-    still.textContent = "Render";
+    still.textContent = "Photo render";
   }
   controls.addEventListener("start", stop);
   clips.addEventListener("change", stop);
@@ -309,7 +325,10 @@ export async function show(container, bytes, clips, play, still) {
       if (tracer.samples < STILL_SAMPLES) tracer.renderSample();
       return;
     }
-    mixer.update(dt);
+    if (action && audio && !audio.paused) {
+      action.time = audio.currentTime % action.getClip().duration;
+      mixer.update(0);
+    } else mixer.update(dt);
     renderer.render(scene, camera);
   });
 
@@ -318,6 +337,8 @@ export async function show(container, bytes, clips, play, still) {
     samples: () => (tracing && tracer ? tracer.samples : 0),
     dispose() {
       renderer.setAnimationLoop(null);
+      audio?.pause();
+      for (const url of voices.values()) URL.revokeObjectURL(url);
       ro.disconnect();
       clips.removeEventListener("change", onClip);
       play.removeEventListener("click", onPlay);

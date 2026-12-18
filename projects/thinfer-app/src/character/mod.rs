@@ -10,10 +10,13 @@
 
 pub mod asset;
 pub mod describe;
+mod draped;
+pub mod hair_color;
 #[cfg(feature = "vault")]
 pub mod library;
 pub mod likeness;
 pub mod look;
+mod merge;
 pub mod motion;
 pub mod outfit;
 pub mod shapes;
@@ -30,14 +33,15 @@ use thinfer_core::backend::WgpuBackend;
 use thinfer_core::manifest::{FileRef, ModelManifest};
 use thinfer_core::policy::ResidencyBudget;
 use thinfer_models::anny::geom::{V3, add, quat, quat_mat};
-use thinfer_models::anny::model::{Body, Shape, coefficients, rest};
+use thinfer_models::anny::model::{Body, Rigid, Shape, coefficients, rest};
 use thinfer_models::anny::{AnnyData, PHENOTYPES, build, manifest as anny_manifest};
 use thinfer_models::character::definition;
 use thinfer_models::character::face::dense;
 use thinfer_models::character::garment::Garment;
 use thinfer_models::character::gltf::Material;
 use thinfer_models::character::hair::Style as HairStyle;
-use thinfer_models::character::{Layer, Look as Slot, Rest, export_glb};
+use thinfer_models::character::wind::Wind;
+use thinfer_models::character::{ClipFrames, Layer, Look as Slot, Rest, export_glb, talk};
 use thinfer_models::kimodo::manifest::{MANIFEST_Q4, MANIFEST_Q8};
 use thinfer_models::kimodo::motion::Motion;
 
@@ -130,6 +134,9 @@ const COVER_GAP: f64 = 0.04;
 /// Extras key of the character document inside the GLB.
 const DOC_KEY: &str = "thinferCharacter";
 const DOC_VERSION: u32 = 1;
+/// Version of an item file (an outfit, a worn asset or a motion clip
+/// exported from a character to add to one).
+const ITEM_VERSION: u32 = 1;
 /// Age of a person described without one.
 const DEFAULT_YEARS: f64 = 30.0;
 
@@ -154,6 +161,10 @@ pub struct CharacterRequest {
     pub garments: Option<Vec<GarmentReading>>,
     /// Only read the description (the result is the reading, as JSON).
     pub describe_only: bool,
+    /// Body part with photos: only make the face views (the result is them,
+    /// see [`views::pack`]), no character is built. One job for all of them,
+    /// so they run back to back without the client.
+    pub views_only: bool,
     /// The text model that reads descriptions.
     pub describe_model: crate::model::TextModelId,
     /// The face's 3D shape from MICA (else from the landmarks alone).
@@ -182,8 +193,20 @@ pub struct CharacterRequest {
     /// Motion clip settings. Seconds per sentence: one value for every
     /// sentence, or one each.
     pub seconds: Vec<f32>,
+    /// Motion: speech (an audio file) the face says through the clip:
+    /// lips, jaw, brows and blinks. Never logged.
+    pub voice: Option<Vec<u8>>,
     /// Motion: ground points the hips pass over.
     pub waypoints: Vec<Waypoint>,
+    /// Motion: a second character moving with this one ([`Partner`]).
+    pub partner: Option<Vec<u8>>,
+    /// Motion of a pair: the partner's motion. Never logged.
+    pub partner_prompt: String,
+    /// Motion of a pair: where the two touch
+    /// ([`thinfer_models::character::duet::Contact`]), as read from the two
+    /// motions' descriptions and seen (and edited) by the user; empty: the
+    /// text model reads them.
+    pub contacts: Vec<String>,
     pub steps: u32,
     pub guidance: f32,
     /// Motion clip name (default `motion N`); with `export`, the clip to
@@ -193,8 +216,19 @@ pub struct CharacterRequest {
     pub export: Option<CharacterExport>,
     /// Asset part: vault assets to add.
     pub assets: Vec<AssetRef>,
-    /// Asset part: assets to take off (name or vault id).
+    /// Asset part: items to take off by name (a garment, a worn asset or
+    /// its vault id, a motion clip).
     pub remove_assets: Vec<String>,
+    /// Asset part: item files to add ([`Doc::add_item`]).
+    pub items: Vec<String>,
+    /// The item `export` writes (a garment or a worn asset, by name).
+    pub item_name: Option<String>,
+    /// Any part: the wind the hair and clothing move in from now on (speed
+    /// 0: still air); `None` keeps the character's.
+    pub wind: Option<Wind>,
+    /// Any part: skirts and dresses hang as simulated cloth from now on
+    /// (false: as cut); `None` keeps the character's.
+    pub cloth: Option<bool>,
     /// Required whenever the character uses vault assets (every bake re-fits
     /// them from the vault).
     pub vault_password: Option<Secret>,
@@ -215,6 +249,7 @@ impl std::fmt::Debug for CharacterRequest {
             .field("reading", &self.reading.is_some())
             .field("garments", &self.garments.as_ref().map(Vec::len))
             .field("describe_only", &self.describe_only)
+            .field("views_only", &self.views_only)
             .field("describe_model", &self.describe_model)
             .field("face_shape", &self.face_shape)
             .field("head_views", &self.head_views)
@@ -226,8 +261,12 @@ impl std::fmt::Debug for CharacterRequest {
             .field("steps", &self.steps)
             .field("export", &self.export)
             .field("waypoints", &self.waypoints.len())
+            .field("voice_bytes", &self.voice.as_ref().map(Vec::len))
+            .field("partner", &self.partner.as_ref().map(Vec::len))
+            .field("contacts", &self.contacts)
             .field("assets", &self.assets.len())
             .field("remove_assets", &self.remove_assets.len())
+            .field("wind", &self.wind)
             .finish_non_exhaustive()
     }
 }
@@ -254,12 +293,20 @@ impl CharacterRequest {
         if self.export.is_some() {
             return Vec::new();
         }
+        if self.views_only {
+            return self
+                .view_requests()
+                .first()
+                .map(crate::request::ImageRequest::required_files)
+                .unwrap_or_default();
+        }
         let mut files = Self::files_of(self.model);
         let likeness = !self.refs.is_empty() || self.portrait_request().is_some();
         if self.model.part() == CharacterPart::Body && likeness {
             files.extend([
                 crate::model::SCRFD,
                 crate::model::FAN68,
+                crate::model::FACE_MESH,
                 crate::model::FACE_PARSER,
             ]);
             if self.face_shape {
@@ -284,6 +331,9 @@ impl CharacterRequest {
         }
         if self.has_clips() {
             files.extend(anny_manifest::correctives::MANIFEST.iter().map(|(_, f)| *f));
+        }
+        if self.voice.is_some() {
+            files.push(crate::model::LAM_A2E);
         }
         if let Some(p) = self.portrait_request() {
             files.extend(p.required_files());
@@ -327,6 +377,15 @@ impl CharacterRequest {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.views_only {
+            return if self.model.part() != CharacterPart::Body || self.refs.is_empty() {
+                Err("face views need the body part and a photo of the person".into())
+            } else if self.view_requests().is_empty() {
+                Err("no face views to make (face views 0, or views already given)".into())
+            } else {
+                Ok(())
+            };
+        }
         if self.export.is_some() {
             return match &self.base {
                 Some(_) => Ok(()),
@@ -335,13 +394,25 @@ impl CharacterRequest {
         }
         let part = self.model.part();
         if part == CharacterPart::Asset {
-            if self.assets.is_empty() && self.remove_assets.is_empty() {
-                return Err("name the vault assets to add or remove".into());
+            if self.assets.is_empty()
+                && self.remove_assets.is_empty()
+                && self.items.is_empty()
+                && self.wind.is_none()
+                && self.cloth.is_none()
+            {
+                return Err(
+                    "name the vault assets or items to add, what to take off, the wind or the cloth"
+                        .into(),
+                );
             }
             if !self.assets.is_empty() && self.vault_password.is_none() {
                 return Err("a vault password is required to use vault assets".into());
             }
-        } else if part != CharacterPart::Body && self.prompt.trim().is_empty() {
+        } else if part != CharacterPart::Body
+            && self.prompt.trim().is_empty()
+            // Garments given (picked by hand or read and edited) need no words.
+            && !(part == CharacterPart::Outfit && self.garments.as_ref().is_some_and(|g| !g.is_empty()))
+        {
             return Err(format!("describe the {part}"));
         }
         if part == CharacterPart::Motion {
@@ -357,6 +428,21 @@ impl CharacterRequest {
             if !(self.guidance.is_finite() && self.guidance >= 0.0) {
                 return Err("guidance must be >= 0".into());
             }
+            if self.partner.is_some() && self.partner_prompt.trim().is_empty() {
+                return Err("describe the partner's motion too".into());
+            }
+            if !self.partner_prompt.trim().is_empty() {
+                let n = thinfer_models::kimodo::text::sentences(&self.partner_prompt).len();
+                motion::segment_seconds(&self.seconds, n)?;
+            }
+        } else if self.partner.is_some() || !self.contacts.is_empty() {
+            return Err("a partner moves with the character: the motion part".into());
+        }
+        if self.voice.is_some() && part != CharacterPart::Motion {
+            return Err("a voice is spoken through a clip: the motion part".into());
+        }
+        for c in &self.contacts {
+            thinfer_models::character::duet::Contact::parse(c)?;
         }
         for (k, v) in &self.controls {
             if !v.is_finite() {
@@ -381,6 +467,18 @@ pub struct Clip {
     pub root: String,
     pub rotations: String,
     pub contacts: String,
+    /// A pair's clip: where the two touch over it
+    /// ([`thinfer_models::character::duet::Contact`]), on the lead's clip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub touches: Vec<String>,
+    /// A talking clip: the face's ARKit units per frame (base64, a byte per
+    /// unit: 0..255 = 0..1, [`talk::UNITS`] per frame); empty: at rest.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub face: String,
+    /// A talking clip: the speech it was made from (base64 of the audio
+    /// file as given), played with the clip.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub voice: String,
 }
 
 /// A vault asset to add: the entry id and, in a pack, which asset.
@@ -388,6 +486,12 @@ pub struct Clip {
 pub struct AssetRef {
     pub id: String,
     pub item: Option<String>,
+    /// A held object that works the ground ([`DocAsset::ground`]).
+    pub ground: bool,
+    /// A held object held as a pair ([`DocAsset::pair`]).
+    pub pair: bool,
+    /// A dye over its colors ([`DocAsset::tint`]).
+    pub tint: Option<[u8; 3]>,
 }
 
 /// An asset the character wears: a vault entry and the asset in it. The
@@ -403,6 +507,18 @@ pub struct DocAsset {
     /// `eyelashes`, `clothes`, ...), when the zip keeps that layout.
     #[serde(default)]
     pub category: String,
+    /// A held object: it works the ground (a hoe, a rake, a shovel), its
+    /// working end on the ground ahead; otherwise it follows the hands.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ground: bool,
+    /// A one-handed held object held as a matching pair, one in each hand
+    /// (dumbbells, drumsticks, ski poles).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pair: bool,
+    /// A dye over the asset's own colors (sRGB 0..255), multiplying its
+    /// base color: a grey costume tail dyed to match a black costume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tint: Option<[u8; 3]>,
 }
 
 /// Everything that defines a character besides the shared assets.
@@ -428,6 +544,11 @@ pub struct Doc {
     /// body ([`likeness::encode_offsets`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face_shape: Option<String>,
+    /// Soft tissue (m) over the neck past the body model's own neck, as the
+    /// photos show it (the neck's widening): the skin's generic relief
+    /// (sculpted on that neck) is buried that much deeper there.
+    #[serde(default)]
+    pub neck_fat: f64,
     /// Vault assets worn, in the order added.
     #[serde(default)]
     pub assets: Vec<DocAsset>,
@@ -435,6 +556,27 @@ pub struct Doc {
     /// [`stock`]); a vault asset of the same category replaces one.
     #[serde(default)]
     pub stock: Vec<String>,
+    /// The wind the hair and clothing move in (still air without).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wind: Option<Wind>,
+    /// Skirts and dresses hang as simulated cloth (draped at bake), not as
+    /// cut.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cloth: bool,
+    /// A second character moving with this one, clip for clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partner: Option<Box<Partner>>,
+}
+
+/// A character's partner: its own character (its clips paired with the
+/// lead's by position) and where the two touch.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Partner {
+    pub doc: Doc,
+    /// Where the two touched in clips made before each clip carried its own
+    /// ([`Clip::touches`]): those clips keep them.
+    #[serde(default)]
+    pub contacts: Vec<String>,
 }
 
 impl Default for Doc {
@@ -449,14 +591,69 @@ impl Default for Doc {
             clips: Vec::new(),
             face: None,
             face_shape: None,
+            neck_fat: 0.0,
             assets: Vec::new(),
             stock: Vec::new(),
+            wind: None,
+            cloth: false,
+            partner: None,
         }
     }
 }
 
 impl Doc {
     /// The document inside a character GLB.
+    /// Add an item file's contents (an outfit, a worn asset or a motion
+    /// clip, as [`CharacterExport`] writes it): a garment replaces the worn
+    /// one of its kind, a clip joins the others, an asset as when worn.
+    pub fn add_item(&mut self, text: &str) -> Result<(), String> {
+        let bad = |w: &str| format!("not an item file: {w}");
+        let v: serde_json::Value = serde_json::from_str(text).map_err(|e| bad(&e.to_string()))?;
+        if v.get("thinferItem").and_then(|n| n.as_u64()) != Some(ITEM_VERSION as u64) {
+            return Err(bad("no thinferItem version 1"));
+        }
+        let take = |key: &str| v.get(key).cloned().ok_or_else(|| bad(&format!("no {key}")));
+        let parse = |e: serde_json::Error| bad(&e.to_string());
+        match v.get("kind").and_then(|k| k.as_str()) {
+            Some("outfit") => {
+                let worn: Vec<outfit::Worn> =
+                    serde_json::from_value(take("outfit")?).map_err(parse)?;
+                for w in worn {
+                    self.outfit.retain(|o| {
+                        std::mem::discriminant(&o.garment.cut)
+                            != std::mem::discriminant(&w.garment.cut)
+                    });
+                    self.outfit.push(w);
+                }
+            }
+            Some("clip") => {
+                // Added beside the character's own clips: a name it already
+                // has gets a number (clips are named "motion N" by default,
+                // so a replace by name dropped the character's own).
+                let mut clip: Clip = serde_json::from_value(take("clip")?).map_err(parse)?;
+                let base = clip.name.clone();
+                let mut n = 2;
+                while self.clips.iter().any(|c| c.name == clip.name) {
+                    clip.name = format!("{base} ({n})");
+                    n += 1;
+                }
+                self.clips.push(clip);
+            }
+            Some("asset") => {
+                let a: DocAsset = serde_json::from_value(take("asset")?).map_err(parse)?;
+                self.assets.retain(|o| {
+                    let same = o.id == a.id && o.item == a.item;
+                    let skin = a.kind == asset::Kind::Skin && o.kind == asset::Kind::Skin;
+                    let held = a.kind == asset::Kind::Held && o.kind == asset::Kind::Held;
+                    !(same || skin || held)
+                });
+                self.assets.push(a);
+            }
+            _ => return Err(bad("unknown kind")),
+        }
+        Ok(())
+    }
+
     pub fn from_glb(glb: &[u8]) -> Result<Self, String> {
         let bad = |w: &str| format!("not a character GLB: {w}");
         if glb.len() < 20 || &glb[0..4] != b"glTF" {
@@ -514,9 +711,10 @@ impl Doc {
     fn apply_controls(&mut self, controls: &[(String, f64)]) {
         for (k, v) in controls {
             if PHENOTYPES.contains(&k.as_str()) {
-                self.phenotypes.insert(k.clone(), *v);
+                self.phenotypes.insert(k.clone(), v.clamp(0.0, 1.0));
             } else {
-                self.local_changes.insert(k.clone(), *v);
+                let most = describe::EXAGGERATED;
+                self.local_changes.insert(k.clone(), v.clamp(-most, most));
             }
         }
     }
@@ -589,7 +787,31 @@ impl Clip {
             root: f32s_b64(&root),
             rotations: f32s_b64(&rot),
             contacts: b64::encode(&contacts),
+            touches: Vec::new(),
+            face: String::new(),
+            voice: String::new(),
         }
+    }
+
+    /// The face's units per frame ([`Clip::face`]).
+    fn face(&self) -> Result<Vec<[f32; talk::UNITS]>, String> {
+        let bytes = b64::decode(&self.face)?;
+        if bytes.len() % talk::UNITS != 0 {
+            return Err(format!("clip {}: inconsistent face data", self.name));
+        }
+        Ok(bytes
+            .chunks_exact(talk::UNITS)
+            .map(|f| std::array::from_fn(|i| f[i] as f32 / 255.0))
+            .collect())
+    }
+
+    /// Store the face's units ([`Clip::face`]).
+    fn set_face(&mut self, units: &[[f32; talk::UNITS]]) {
+        let bytes: Vec<u8> = units
+            .iter()
+            .flat_map(|f| f.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8))
+            .collect();
+        self.face = b64::encode(&bytes);
     }
 
     fn motion(&self) -> Result<Motion, String> {
@@ -616,6 +838,57 @@ impl Clip {
     }
 }
 
+/// Speech as 16 kHz mono (channels averaged), as the face model hears it.
+fn speech_16k(voice: &[u8]) -> Result<Vec<f32>, String> {
+    let audio = crate::audio_in::decode(voice).map_err(|e| format!("voice: {e}"))?;
+    let (stereo, n) = crate::audio_in::prepare(audio, talk::SAMPLE_RATE, f64::MAX);
+    Ok((0..n).map(|i| 0.5 * (stereo[i] + stereo[n + i])).collect())
+}
+
+/// The speech's length (seconds).
+pub fn speech_seconds(voice: &[u8]) -> Result<f32, String> {
+    let audio = crate::audio_in::decode(voice).map_err(|e| format!("voice: {e}"))?;
+    Ok(audio.samples() as f32 / audio.rate as f32)
+}
+
+/// The face's units saying `voice`, for a clip of `frames` frames at `fps`.
+async fn speech_units(
+    backend: &Arc<WgpuBackend>,
+    voice: &[u8],
+    fps: f32,
+    frames: usize,
+    seed: u64,
+    sink: &dyn ProgressSink,
+) -> Result<Vec<[f32; talk::UNITS]>, String> {
+    sink.note("lip sync: reading the speech");
+    let audio = speech_16k(voice)?;
+    let tar = likeness::read_file(&crate::model::LAM_A2E)?;
+    // The release is a gzipped tar despite its name.
+    let tar = if tar.starts_with(&[0x1f, 0x8b]) {
+        thinfer_core::format::zip::gunzip(&tar).map_err(|e| format!("lip sync model: {e}"))?
+    } else {
+        tar
+    };
+    let entry = talk::tar_entry(&tar, crate::model::LAM_A2E_ENTRY)
+        .ok_or_else(|| format!("lip sync model: no {}", crate::model::LAM_A2E_ENTRY))?;
+    let tree = thinfer_core::format::pytorch::load_tree(entry)
+        .map_err(|e| format!("lip sync model: {e}"))?;
+    let sd = tree
+        .get("state_dict")
+        .ok_or("lip sync model: no state_dict")?;
+    sink.check_cancel()?;
+    let t0 = std::time::Instant::now();
+    let units = talk::speak(backend, sd, &audio, seed)
+        .await
+        .map_err(|e| format!("lip sync: {e}"))?;
+    sink.note(&format!(
+        "{:.1} s of speech lip-synced in {:.1} s",
+        audio.len() as f32 / talk::SAMPLE_RATE as f32,
+        t0.elapsed().as_secs_f64()
+    ));
+    Ok(talk::resample(&units, fps, frames))
+}
+
 /// The hair a description implies (a style word, else a default by sex).
 fn hair_for(style: Option<&str>, female: bool) -> Option<HairStyle> {
     match style {
@@ -639,13 +912,46 @@ pub async fn run(
         None => Doc::default(),
     };
     if let Some(format) = req.export {
-        let clip = match &req.clip_name {
-            Some(n) => doc.clips.iter().find(|c| &c.name == n),
-            None => doc.clips.last(),
+        fn to_json(v: &impl Serialize) -> Result<serde_json::Value, String> {
+            serde_json::to_value(v).map_err(|e| e.to_string())
         }
-        .ok_or("the character has no such motion clip")?;
+        let clip = || {
+            match &req.clip_name {
+                Some(n) => doc.clips.iter().find(|c| &c.name == n),
+                None => doc.clips.last(),
+            }
+            .ok_or("the character has no such motion clip")
+        };
+        let named = |what: &str| {
+            req.item_name
+                .as_deref()
+                .ok_or_else(|| format!("name the {what} to export"))
+        };
+        let item = |kind: &str, key: &str, value: serde_json::Value| {
+            serde_json::json!({ "thinferItem": ITEM_VERSION, "kind": kind, key: value }).to_string()
+        };
         let bytes = match format {
-            CharacterExport::Bvh => thinfer_models::kimodo::bvh::to_bvh(&clip.motion()?),
+            CharacterExport::Bvh => thinfer_models::kimodo::bvh::to_bvh(&clip()?.motion()?),
+            CharacterExport::Outfit => {
+                let worn: Vec<&outfit::Worn> = match &req.item_name {
+                    Some(n) => doc.outfit.iter().filter(|w| &w.garment.name == n).collect(),
+                    None => doc.outfit.iter().collect(),
+                };
+                if worn.is_empty() {
+                    return Err("the character wears no such garment".into());
+                }
+                item("outfit", "outfit", to_json(&worn)?)
+            }
+            CharacterExport::Clip => item("clip", "clip", to_json(clip()?)?),
+            CharacterExport::Asset => {
+                let n = named("worn asset")?;
+                let a = doc
+                    .assets
+                    .iter()
+                    .find(|a| a.name == n || a.id == n)
+                    .ok_or("the character wears no such asset")?;
+                item("asset", "asset", to_json(a)?)
+            }
         };
         crate::progress::write_artifact(sink, &req.output, bytes.into_bytes())?;
         return Ok(JobSummary {
@@ -684,6 +990,10 @@ pub async fn run(
                 .await?;
                 serde_json::to_vec(&serde_json::json!({ "garments": g }))
             }
+            CharacterPart::Motion if !req.partner_prompt.trim().is_empty() => {
+                let t = touch_reading(backend, req, seed, sink).await?;
+                serde_json::to_vec(&serde_json::json!({ "contacts": t }))
+            }
             p => return Err(format!("the {p} part has no description to read")),
         }
         .map_err(|e| e.to_string())?;
@@ -698,6 +1008,7 @@ pub async fn run(
             // The description, read by the text model (or as given, after the
             // user saw and edited it): never matched word by word.
             let r = body_reading(backend, req, &data, seed, sink).await?;
+            sink.check_cancel()?;
             let unit = [
                 ("gender", r.gender),
                 ("muscle", r.muscle),
@@ -721,7 +1032,9 @@ pub async fn run(
             // Body parts the description shapes (explicit controls, applied
             // next, override them).
             for c in &r.body_shape {
-                doc.local_changes.insert(c.name.clone(), c.amount as f64);
+                for t in describe::shape_targets(&c.name) {
+                    doc.local_changes.insert(t, c.amount as f64);
+                }
             }
             doc.apply_controls(&req.controls);
             if !doc.phenotypes.contains_key("age") {
@@ -760,6 +1073,7 @@ pub async fn run(
                     sink,
                 )
                 .await?;
+                sink.check_cancel()?;
                 doc.local_changes
                     .retain(|k, _| !likeness::is_face_change(k));
                 doc.local_changes.extend(l.identity);
@@ -767,6 +1081,7 @@ pub async fn run(
                 doc.apply_controls(&req.controls);
                 doc.face = l.face;
                 doc.face_shape = l.shape;
+                doc.neck_fat = l.neck_fat;
                 front = l.front;
                 doc.look.skin = l.colors.skin;
                 if let Some(c) = l.colors.iris {
@@ -777,6 +1092,7 @@ pub async fn run(
                     photo_hair = true;
                 }
                 doc.look.hair_palette = l.colors.hair_palette;
+                doc.look.hair_locks = l.colors.hair_locks;
                 doc.look.brow_color = l.colors.brows;
                 doc.look.lash_color = l.colors.lashes;
                 long_hair = l.colors.long_hair;
@@ -852,7 +1168,13 @@ pub async fn run(
                 doc.look.iris = c;
             }
             let style = r.hair_style.as_deref();
-            if style.is_some() || req.base.is_none() || long_hair.is_some() {
+            // Gathered hair (a ponytail, a bun) is the description's: the
+            // photos read it as long hair, and a photo refit naming no style
+            // swapped it for loose long hair (grown by the strand model over
+            // the photo's outline, tail and all: a dome over the skull).
+            let gathered = doc.hair.as_ref().is_some_and(|h| h.ponytail || h.bun);
+            let keep = style.is_none() && req.base.is_some() && gathered;
+            if !keep && (style.is_some() || req.base.is_none() || long_hair.is_some()) {
                 let female = doc.phenotypes.get("gender").copied().unwrap_or(0.5) > 0.5;
                 let seen = long_hair.map(|l| if l { "long" } else { "short" });
                 doc.hair = hair_for(style.or(seen), female);
@@ -911,6 +1233,14 @@ pub async fn run(
                     h.behind_ears = true;
                 }
             }
+            // Said beats seen: hair the description tucks back (or ears it
+            // features) falls behind them.
+            if let (Some(b), Some(h)) = (r.hair_behind_ears, doc.hair.as_mut())
+                && !h.ponytail
+                && !h.bun
+            {
+                h.behind_ears = b;
+            }
             // The photos' silhouettes bound the hair (any style: it is where
             // their hair is).
             if let (Some(e), Some(h)) = (envelope.take(), doc.hair.as_mut()) {
@@ -932,7 +1262,12 @@ pub async fn run(
             // And stands as high as theirs; short curls stand about as high
             // as they are long (they do not lie down), so their height is
             // their length: a close-cropped coil is not a 6 cm mop.
-            if let (Some(v), Some(h)) = (volume, doc.hair.as_mut()) {
+            // Not gathered hair's: what rises over its crown in a photo is
+            // the ponytail or bun, not hair standing off the head.
+            if let (Some(v), Some(h)) = (volume, doc.hair.as_mut())
+                && !h.ponytail
+                && !h.bun
+            {
                 h.volume = Some(v);
                 if long_hair == Some(false) && h.curl >= CURLS_STAND {
                     h.length = (v * CURL_HEIGHT_LENGTH).max(CURL_MIN_LENGTH).min(h.length);
@@ -960,18 +1295,20 @@ pub async fn run(
             }
             // A strand model draws the photo's hair: none for a bald head (the
             // style says so), and its groom only where it fits the photo's
-            // hair (else the style's own hair stands).
+            // hair (else the style's own hair stands). It grows loose hair
+            // only: a ponytail or bun keeps the style's gathered strands.
             if let (model, Some(f)) = (req.hair_model, front.as_ref())
                 && model != strand_hair::HairModel::Procedural
-                && doc.hair.is_some()
+                && doc.hair.as_ref().is_some_and(|h| !h.ponytail && !h.bun)
             {
                 let backend = backend.ok_or(NO_DEVICE)?;
                 let groom = match model {
                     strand_hair::HairModel::DiffLocks => {
                         strand_hair::diff_locks(backend, &data, &doc, f, seed, sink).await?
                     }
-                    _ => strand_hair::safe_hair(backend, &data, &doc, f, seed).await?,
+                    _ => strand_hair::safe_hair(backend, &data, &doc, f, seed, sink).await?,
                 };
+                sink.check_cancel()?;
                 if let (Some(groom), Some(h)) = (groom, doc.hair.as_mut()) {
                     h.groom = Some(Arc::new(groom));
                 }
@@ -1013,17 +1350,24 @@ pub async fn run(
             if req.replace {
                 doc.outfit.clear();
             }
-            for w in worn {
-                // A new piece replaces the old one of the same kind.
-                doc.outfit.retain(|o| {
-                    std::mem::discriminant(&o.garment.cut) != std::mem::discriminant(&w.garment.cut)
-                });
-                doc.outfit.push(w);
-            }
+            // A new piece replaces what was worn of its kind before; pieces
+            // of one kind in one description are layers (a shirt under a
+            // waistcoat under a coat), all kept.
+            doc.outfit.retain(|o| {
+                !worn.iter().any(|w| {
+                    std::mem::discriminant(&o.garment.cut) == std::mem::discriminant(&w.garment.cut)
+                })
+            });
+            doc.outfit.extend(worn);
         }
         CharacterPart::Asset => {
-            doc.assets
-                .retain(|a| !req.remove_assets.iter().any(|r| *r == a.name || *r == a.id));
+            for text in &req.items {
+                doc.add_item(text)?;
+            }
+            let off = |n: &str| req.remove_assets.iter().any(|r| r == n);
+            doc.assets.retain(|a| !(off(&a.name) || off(&a.id)));
+            doc.outfit.retain(|w| !off(&w.garment.name));
+            doc.clips.retain(|c| !off(&c.name));
         }
         CharacterPart::Motion => {
             let m = kimodo(req.model).expect("motion model");
@@ -1048,18 +1392,148 @@ pub async fn run(
                 .clone()
                 .unwrap_or_else(|| format!("motion {}", doc.clips.len() + 1));
             doc.clips.retain(|c| c.name != name);
-            doc.clips.push(Clip::of(name, &clip));
+            let mut made = Clip::of(name.clone(), &clip);
+            if let Some(v) = &req.voice {
+                let units = speech_units(backend, v, clip.fps, clip.frames(), seed, sink).await?;
+                made.set_face(&units);
+                made.voice = b64::encode(v);
+            }
+            doc.clips.push(made);
+            if let Some(bytes) = &req.partner {
+                let mut pd = Doc::from_glb(bytes)?;
+                // A partner of its own does not come along.
+                pd.partner = None;
+                let contacts = doc
+                    .partner
+                    .as_ref()
+                    .map(|p| p.contacts.clone())
+                    .unwrap_or_default();
+                doc.partner = Some(Box::new(Partner { doc: pd, contacts }));
+            }
+            let lead_body = doc.partner.is_some().then(|| doc.body(&data)).transpose()?;
+            let mut touched = None;
+            if let (Some(p), Some(lead_body)) = (&mut doc.partner, lead_body) {
+                if req.partner_prompt.trim().is_empty() {
+                    return Err("this character has a partner: describe its motion too".into());
+                }
+                // Where the two touch: as given, else read from the two
+                // motions' descriptions (never matched word by word).
+                let touches = touch_reading(Some(backend), req, seed, sink).await?;
+                use thinfer_models::character::duet;
+                let contacts = touches
+                    .iter()
+                    .map(|c| duet::Contact::parse(c))
+                    .collect::<Result<Vec<_>, _>>()?;
+                // The partner's clip walks where the lead's and the touches
+                // put it.
+                let lead = Rest::new(&data, lead_body);
+                let pbody = p.doc.body(&data)?;
+                let frames = lead.retarget(&clip);
+                let every = (clip.fps / 2.0).round().max(1.0) as usize;
+                let waypoints: Vec<Waypoint> = duet::partner_path(
+                    &data,
+                    &lead.body,
+                    &pbody,
+                    &frames,
+                    &contacts,
+                    clip.fps as f64,
+                    every,
+                )?
+                .into_iter()
+                .map(|(f, [x, z])| Waypoint {
+                    seconds: f as f32 / clip.fps,
+                    x: x as f32,
+                    z: z as f32,
+                })
+                .collect();
+                // As long as the lead's clip, its sentences sharing it.
+                let total = clip.frames() as f32 / clip.fps;
+                let n = thinfer_models::kimodo::text::sentences(&req.partner_prompt).len();
+                let lead_secs = motion::segment_seconds(&req.seconds, n)?;
+                let sum: f32 = lead_secs.iter().sum();
+                let seconds: Vec<f32> = lead_secs.iter().map(|s| s * total / sum).collect();
+                let pparams = motion::MotionParams {
+                    seconds,
+                    steps: req.steps,
+                    guidance: [req.guidance, req.guidance],
+                    seed: seed.wrapping_add(1),
+                    waypoints,
+                };
+                let t0 = std::time::Instant::now();
+                let mut pclip =
+                    motion::generate(backend, m, &req.partner_prompt, &pparams, req.budget, sink)
+                        .await?;
+                // Frame for frame with the lead's (its last pose held).
+                let want = clip.frames();
+                pclip.local.truncate(want);
+                pclip.root.truncate(want);
+                pclip.contacts.truncate(want);
+                while pclip.frames() < want && pclip.frames() > 0 {
+                    let k = pclip.frames() - 1;
+                    pclip.local.push(pclip.local[k]);
+                    pclip.root.push(pclip.root[k]);
+                    pclip.contacts.push(pclip.contacts[k]);
+                }
+                sink.note(&format!(
+                    "the partner's {:.1} s of motion in {:.1} s",
+                    pclip.frames() as f32 / pclip.fps,
+                    t0.elapsed().as_secs_f64(),
+                ));
+                p.doc.clips.retain(|c| c.name != name);
+                p.doc.clips.push(Clip::of(name.clone(), &pclip));
+                touched = Some(contacts.iter().map(|c| c.name()).collect::<Vec<_>>());
+            }
+            if let (Some(t), Some(c)) = (touched, doc.clips.iter_mut().find(|c| c.name == name)) {
+                c.touches = t;
+            }
         }
     }
-    let opened = open_assets(req, &mut doc)?;
+    if let Some(w) = &req.wind {
+        doc.wind = (w.speed > 0.0).then(|| w.clone());
+    }
+    if let Some(c) = req.cloth {
+        doc.cloth = c;
+    }
+    let mut opened = open_assets(req, &mut doc)?;
+    if let Some(p) = &doc.partner {
+        // The partner's own vault assets (none of the request's are its).
+        let mut only = req.clone();
+        only.assets.clear();
+        let mut pd = p.doc.clone();
+        opened.extend(open_assets(&only, &mut pd)?);
+    }
     let correctives = if doc.clips.is_empty() {
         None
     } else {
         Some(load_correctives(&data).await?)
     };
+    sink.check_cancel()?;
     sink.stage(Stage::Bake);
     let t0 = std::time::Instant::now();
-    let glb = bake(&data, &wheel, &doc, &opened, correctives.as_ref())?;
+    let mut glb = bake(&data, &wheel, &doc, &opened, correctives.as_ref(), &|| {
+        sink.check_cancel()
+    })?;
+    sink.check_cancel()?;
+    // The hair's fibers colored so the hair renders as it should look:
+    // solved on this bake when the hair changed, then baked with it.
+    let key = hair_color::key(&doc);
+    if doc.look.hair_gain.as_ref().map(|g| g.key) != Some(key) {
+        let t = std::time::Instant::now();
+        let baked = doc.look.hair_gain.as_ref().map_or([1.0; 3], |g| g.gain);
+        if let Some(gain) = hair_color::solve(&glb, doc.look.hair, baked, sink).await? {
+            doc.look.hair_gain = Some(look::HairGain { gain, key });
+            glb = bake(&data, &wheel, &doc, &opened, correctives.as_ref(), &|| {
+                sink.check_cancel()
+            })?;
+            sink.note(&format!(
+                "hair color solved in {:.1} s (fiber gain {:.2} {:.2} {:.2})",
+                t.elapsed().as_secs_f64(),
+                gain[0],
+                gain[1],
+                gain[2]
+            ));
+        }
+    }
     sink.note(&format!(
         "character baked in {:.1} s ({} KB, {} clip(s), {} garment(s))",
         t0.elapsed().as_secs_f64(),
@@ -1120,12 +1594,17 @@ fn open_assets(req: &CharacterRequest, doc: &mut Doc) -> Result<Opened, String> 
             name: item.name().to_string(),
             kind: item.kind,
             category,
+            ground: r.ground,
+            pair: r.pair,
+            tint: r.tint,
         };
         // One skin at a time; a mesh again replaces itself.
         doc.assets.retain(|a| {
             let same = a.id == worn.id && a.item == worn.item;
             let other_skin = worn.kind == asset::Kind::Skin && a.kind == asset::Kind::Skin;
-            !(same || other_skin)
+            // One object in the hands at a time.
+            let other_held = worn.kind == asset::Kind::Held && a.kind == asset::Kind::Held;
+            !(same || other_skin || other_held)
         });
         doc.assets.push(worn);
     }
@@ -1170,6 +1649,30 @@ fn stature_of(data: &AnnyData, doc: &Doc) -> Result<f64, String> {
         (a.min(x), b.max(x))
     });
     Ok(hi - lo)
+}
+
+/// Where a pair touch in a new motion: as given (seen and edited by the
+/// user), else the text model's reading of the two motions' descriptions.
+async fn touch_reading(
+    backend: Option<&Arc<WgpuBackend>>,
+    req: &CharacterRequest,
+    seed: u64,
+    sink: &dyn ProgressSink,
+) -> Result<Vec<String>, String> {
+    if !req.contacts.is_empty() {
+        return Ok(req.contacts.clone());
+    }
+    let backend = backend.ok_or(NO_DEVICE)?;
+    describe::touches(
+        backend,
+        req.describe_model,
+        &req.prompt,
+        &req.partner_prompt,
+        seed,
+        req.budget,
+        sink,
+    )
+    .await
 }
 
 /// The body description's reading: as given (edited by the user), else the
@@ -1240,11 +1743,149 @@ struct Wearing<'a> {
     item: asset::Item,
     category: String,
     stock: bool,
+    /// A dye over its colors ([`DocAsset::tint`]).
+    tint: Option<[u8; 3]>,
     files: &'a dyn asset::Files,
+}
+
+/// The least gap (m) between a garment and one worn under it over the same
+/// part of the body: a layer of cloth's own thickness.
+pub(super) const LAYER_GAP: f64 = 0.003;
+
+/// The parts of the body a cut covers: torso, hips and legs, feet.
+fn covers(c: &thinfer_models::character::garment::Cut) -> [bool; 3] {
+    use thinfer_models::character::garment::Cut;
+    match c {
+        Cut::Top { .. } | Cut::Leotard { .. } | Cut::Bra { .. } => [true, false, false],
+        Cut::Bottom { .. } | Cut::Skirt { .. } => [false, true, false],
+        Cut::Dress { .. } | Cut::Bodysuit | Cut::Overalls { .. } => [true, true, false],
+        // Stockings past the knee lie under whatever covers the thighs.
+        Cut::Socks { height } if *height > 1.0 => [false, true, true],
+        Cut::Socks { .. } | Cut::Shoes { .. } => [false, false, true],
+        _ => [false; 3],
+    }
+}
+
+/// How far (m) from an inner layer's vertex the layer over it is looked
+/// for: past it, the outer one does not cover that part (a petticoat below
+/// a shorter skirt's hem).
+const LAYER_REACH: f64 = 0.02;
+
+/// Each garment's vertices kept under every garment worn over the same part
+/// of the body, by at least [`LAYER_GAP`] away from the body: layers a few
+/// millimeters apart crossed where one's coarser triangles cut the other's
+/// (a petticoat's flecks through a gown). `worn` holds each garment's layer
+/// range and parts, in the order worn (first innermost).
+fn resolve_layers(
+    data: &AnnyData,
+    body: &Body,
+    layers: &mut [Layer],
+    worn: &[(std::ops::Range<usize>, [bool; 3])],
+) {
+    use thinfer_models::anny::geom::{TriBvh, dot, norm, scale, sub};
+    let skin = TriBvh::new(&body.vertices, &data.tris);
+    let on = |h: &thinfer_models::anny::geom::Hit, verts: &[V3], tris: &[[u32; 3]]| -> V3 {
+        let t = tris[h.tri as usize];
+        (0..3).fold([0.0; 3], |p, k| {
+            add(p, scale(verts[t[k] as usize], h.bary[k]))
+        })
+    };
+    // Each garment out over what is under it, where it is: at least a
+    // cloth's thickness past the inner layer along the way off the skin, in
+    // the order worn (each over the inner ones as already moved). A whole
+    // garment stood off by the layer under part of it (a blouse's sleeves
+    // off the arms for the bra under its body) floated off the skin, seen
+    // through sheer cloth as a halo round every limb.
+    for (j, (outer, theirs)) in worn.iter().enumerate() {
+        for (inner, mine) in &worn[..j] {
+            if !(0..3).any(|k| mine[k] && theirs[k]) {
+                continue;
+            }
+            for i in inner.clone() {
+                let (iv, it) = (layers[i].positions.clone(), layers[i].tris.clone());
+                if it.is_empty() {
+                    continue;
+                }
+                let under = TriBvh::new(&iv, &it);
+                for o in outer.clone() {
+                    for v in layers[o].positions.iter_mut() {
+                        let h = under.nearest(*v);
+                        if h.dist > LAYER_REACH {
+                            continue;
+                        }
+                        let i_at = on(&h, &iv, &it);
+                        let b = skin.nearest(*v);
+                        let away = sub(*v, on(&b, &body.vertices, &data.tris));
+                        let n = norm(away);
+                        if n < 1e-9 {
+                            continue;
+                        }
+                        let away = scale(away, 1.0 / n);
+                        // How far the outer vertex is short of the inner
+                        // layer plus a cloth's thickness.
+                        let short = dot(sub(i_at, *v), away) + LAYER_GAP;
+                        if short > 0.0 {
+                            *v = add(*v, scale(away, short));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Then what is left too close (an outer layer's coarser triangles
+    // between its vertices) under it.
+    for (j, (outer, theirs)) in worn.iter().enumerate().rev() {
+        for (inner, mine) in &worn[..j] {
+            if !(0..3).any(|k| mine[k] && theirs[k]) {
+                continue;
+            }
+            for o in outer.clone() {
+                let (ov, ot) = (layers[o].positions.clone(), layers[o].tris.clone());
+                if ot.is_empty() {
+                    continue;
+                }
+                let over = TriBvh::new(&ov, &ot);
+                for i in inner.clone() {
+                    for v in layers[i].positions.iter_mut() {
+                        let h = over.nearest(*v);
+                        if h.dist > LAYER_REACH {
+                            continue;
+                        }
+                        let o_at = on(&h, &ov, &ot);
+                        let b = skin.nearest(*v);
+                        let away = sub(*v, on(&b, &body.vertices, &data.tris));
+                        let n = norm(away);
+                        if n < 1e-9 {
+                            continue;
+                        }
+                        let away = scale(away, 1.0 / n);
+                        // How far the inner vertex stands out past the outer
+                        // layer less a cloth's thickness.
+                        let past = dot(sub(*v, o_at), away) + LAYER_GAP;
+                        if past > 0.0 {
+                            *v = sub(*v, scale(away, past));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `tint` (sRGB) multiplied into `l`'s base color (linear).
+fn dye(l: &mut Layer, tint: Option<[u8; 3]>) {
+    if let Some(t) = tint {
+        for (c, v) in l.look.material.color.iter_mut().zip(t) {
+            *c *= (v as f32 / 255.0).powf(2.2);
+        }
+    }
 }
 
 /// Vault assets as zips over their opened bytes.
 type Zips<'a> = std::collections::HashMap<&'a str, thinfer_core::format::zip::ZipArchive<'a>>;
+
+/// MakeHuman asset categories inside the mouth.
+const MOUTH_PARTS: [&str; 2] = ["teeth", "tongue"];
 
 /// Everything worn: the vault assets, then the stock ones no vault asset
 /// replaces (one skin at most).
@@ -1261,12 +1902,19 @@ fn wearing<'a>(doc: &Doc, zips: &'a Zips<'a>) -> Result<Vec<Wearing<'a>>, String
             },
             category: a.category.clone(),
             stock: false,
+            tint: a.tint,
             files,
         });
     }
     // Items no longer in the stock set (older characters' stock hair, now
-    // procedural) are skipped.
-    for item in doc.stock.iter().filter(|i| stock::is_stock(i)) {
+    // procedural) are skipped. The mouth is worn by every character.
+    let mouth = stock::MOUTH.map(String::from);
+    for item in doc
+        .stock
+        .iter()
+        .filter(|i| stock::is_stock(i))
+        .chain(mouth.iter())
+    {
         let (kind, category) = stock::describe(item);
         let replaced = out
             .iter()
@@ -1279,6 +1927,7 @@ fn wearing<'a>(doc: &Doc, zips: &'a Zips<'a>) -> Result<Vec<Wearing<'a>>, String
                 },
                 category,
                 stock: true,
+                tint: None,
                 files: &stock::Cached,
             });
         }
@@ -1295,13 +1944,20 @@ fn fit_mesh(
     body: &thinfer_models::anny::model::Body,
 ) -> Result<Layer, String> {
     let color = match w.category.as_str() {
-        "hair" if w.stock => Some(fiber_albedo(doc.look.hair)),
+        "hair" if w.stock => Some(fiber_albedo(doc.look.hair, &doc.look)),
         "eyebrows" if w.stock => Some(doc.look.brow()),
         "eyelashes" if w.stock => Some([24, 18, 16]),
         _ => None,
     };
     let mut l = asset::mesh(w.files, &w.item, data, body, color)?;
     let m = &mut l.look.material;
+    if MOUTH_PARTS.contains(&w.category.as_str()) {
+        // Wet: enamel and the tongue under a film of saliva (MakeHuman's
+        // phong and litsphere terms do not carry over to PBR).
+        m.roughness = if w.category == "teeth" { 0.3 } else { 0.45 };
+        m.metallic = 0.0;
+        m.clearcoat = Some(0.08);
+    }
     if w.category == "eyelashes" {
         // Fine dark fibers: no glints off the cards.
         m.roughness = 0.9;
@@ -1310,7 +1966,7 @@ fn fit_mesh(
     if ["hair", "eyebrows"].contains(&w.category.as_str()) {
         // MakeHuman hair is tuned for a litsphere: as PBR its shininess
         // reads as plastic.
-        hair_fibers(m, fiber_albedo(doc.look.hair));
+        hair_fibers(m, fiber_albedo(doc.look.hair, &doc.look));
         // Keep the strands' soft alpha tips.
         m.cutoff = 0.25;
     }
@@ -1445,42 +2101,54 @@ fn hair_fibers(m: &mut Material, hair: [u8; 3]) {
     });
 }
 
+/// The length (m) of the hairs painted along the hairline: a fine hair's
+/// straight run, at most a quarter of its curl's turn (straight 8 mm hairs
+/// drew coily hair's hairline as a straight fringe over the forehead).
+fn hairline_streak(curl: f64) -> f64 {
+    const STRAIGHT: f64 = 0.008;
+    if curl > 0.0 {
+        STRAIGHT.min(0.25 * thinfer_models::character::hair::curl_size(curl).0)
+    } else {
+        STRAIGHT
+    }
+}
+
 /// A fiber's own color for hair seen as `seen` (a photo's, a named
-/// color): layered cards shadow each other, so the strand is lighter than
-/// the hair it makes (measured on renders against their photos: see
-/// [`HAIR_LIFT`]).
-fn fiber_albedo(seen: [u8; 3]) -> [u8; 3] {
-    let c = seen.map(|v| v as f32 / 255.0);
-    let l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-    let c = c.map(|v| (l + (v - l) * HAIR_SATURATION) * HAIR_LIFT);
+/// color): `seen` in linear light times the gain solved by rendering the
+/// hair against how it should look ([`hair_color`]); none solved yet, the
+/// fiber is `seen`. Layered fibers shadow each other and pass light on
+/// through the volume, by amounts that vary with the hair's color, density
+/// and style: a single calibrated lift (re-fit at every renderer change)
+/// rendered blondes 1.2-2x and grey hair 0.35-1.4x their photos.
+fn fiber_albedo(seen: [u8; 3], look: &look::Look) -> [u8; 3] {
+    let gain = look.hair_gain.as_ref().map_or([1.0; 3], |g| g.gain);
+    let c: [f32; 3] = std::array::from_fn(|k| (seen[k] as f32 / 255.0).powf(2.2) * gain[k]);
     let top = c.iter().copied().fold(0.0, f32::max);
-    let fit = if top > HAIR_CEILING {
-        HAIR_CEILING / top
+    let fit = if top > HAIR_CEILING.powf(2.2) {
+        HAIR_CEILING.powf(2.2) / top
     } else {
         1.0
     };
-    c.map(|v| (v * fit * 255.0).round().clamp(0.0, 255.0) as u8)
+    c.map(|v| {
+        ((v * fit).powf(1.0 / 2.2) * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    })
 }
 
-/// Calibrated on renders against their photos. Cards (17 subjects): lift
-/// 1.86, saturation 0.82. Settled fiber hair in thinfer-render (sD, hair
-/// beside the face, studio at exposure 1.31 where the cheek renders at the
-/// photo's luminance): at 1.86 / 0.82 the hair rendered 2.4x the photo's
-/// linear luminance and 0.70x its saturation (fewer layers shadow each
-/// other once settled), so lift by 0.42^(1 / 2.2) and saturation by 1.43;
-/// re-measured at that (1.25 / 1.17): 2.2x and 0.84x, so lift by
-/// 0.46^(1 / 2.2) and saturation by 1.2 again. The fiber renderer's
-/// scattering returns more than a lambert albedo would: the fiber is darker
-/// than the hair it makes. That overshot to dark blonde (the measured
-/// boxes take in the photo's shadowed strands): between the two. Then the
-/// renderer let light fibers pass light on through the volume (blond locks
-/// against a shoulder had gone black) and the portrait studio got a small
-/// key: by the face parse's hair (median of the middle half) the render
-/// was 1.35x the photo's linear luminance at 1.05, so 1.05 * 1.35^(-1 /
-/// 2.2), a little less (the volume's scattering grows faster than the
-/// fiber's albedo).
-const HAIR_SATURATION: f32 = 1.30;
-const HAIR_LIFT: f32 = 0.93;
+/// Per channel, the factor [`fiber_albedo`] raises `seen` by (linear).
+fn fiber_gain(seen: [u8; 3], look: &look::Look) -> [f32; 3] {
+    let lin = |v: u8| (v as f32 / 255.0).powf(2.2);
+    let f = fiber_albedo(seen, look);
+    std::array::from_fn(|k| lin(f[k]) / lin(seen[k]).max(1e-4))
+}
+
+/// The mean factor [`fiber_albedo`] raises the hair's own color by (linear).
+fn scatter_gain(look: &look::Look) -> f32 {
+    let lin = |c: [u8; 3]| -> f32 { c.iter().map(|&v| (v as f32 / 255.0).powf(2.2)).sum() };
+    lin(fiber_albedo(look.hair, look)) / lin(look.hair).max(1e-6)
+}
+
 /// No fiber reflects more than this (white hair stays a little grey).
 const HAIR_CEILING: f32 = 0.92;
 
@@ -1503,6 +2171,162 @@ pub fn bake(
     doc: &Doc,
     opened: &Opened,
     correctives: Option<&thinfer_models::character::correctives::Correctives>,
+    cancel: Cancel,
+) -> Result<Vec<u8>, String> {
+    let Some(p) = &doc.partner else {
+        return bake_one(data, wheel, doc, opened, correctives, None, cancel);
+    };
+    use thinfer_models::character::duet;
+    // A pair: both bodies' clips held together, each baked on its frames,
+    // the two as one GLB (the clips matched by position, named as the
+    // lead's).
+    let parse = |list: &[String]| {
+        list.iter()
+            .map(|c| duet::Contact::parse(c))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let lead = Rest::new(data, doc.body(data)?);
+    let partner = Rest::new(data, p.doc.body(data)?);
+    let mut lead_clips = clip_frames(doc, &lead)?;
+    let mut partner_clips = clip_frames(&p.doc, &partner)?;
+    if lead_clips.len() != partner_clips.len() {
+        return Err(format!(
+            "a pair needs a clip each: {} for the character, {} for the partner",
+            lead_clips.len(),
+            partner_clips.len()
+        ));
+    }
+    for ((a, b), clip) in lead_clips
+        .iter_mut()
+        .zip(partner_clips.iter_mut())
+        .zip(&doc.clips)
+    {
+        // A clip's own touches, else the pair's from before clips had them.
+        let contacts = parse(if clip.touches.is_empty() {
+            &p.contacts
+        } else {
+            &clip.touches
+        })?;
+        let n = a.frames.len().min(b.frames.len());
+        a.frames.truncate(n);
+        b.frames.truncate(n);
+        a.face.truncate(n);
+        b.face.truncate(n);
+        b.name = a.name.clone();
+        let got = duet::pair(
+            data,
+            &lead.body,
+            &partner.body,
+            &mut a.frames,
+            &mut b.frames,
+            &contacts,
+            a.fps as f64,
+        )?;
+        tracing::info!(
+            target: thinfer_core::trace::DIAG,
+            frames = n,
+            turn = got.turn,
+            spacing = ?got.spacing,
+            miss = ?got.miss,
+            inside = ?got.inside,
+            clearance = got.clearance,
+            "character: pair held together"
+        );
+    }
+    let a = bake_one(
+        data,
+        wheel,
+        doc,
+        opened,
+        correctives,
+        Some(lead_clips),
+        cancel,
+    )?;
+    let b = bake_one(
+        data,
+        wheel,
+        &p.doc,
+        opened,
+        correctives,
+        Some(partner_clips),
+        cancel,
+    )?;
+    merge::merge(&a, &b)
+}
+
+/// A front panel's field over a garment's vertices: positive on the panel,
+/// zero on its seam. The panel is an oval on the torso's front: its
+/// half-height from the hip joints to the base of the neck, its half-width
+/// the turn around the torso's axis (hips to neck) from straight ahead to
+/// halfway round to the side, so it follows the body's own width.
+fn panel_field(
+    data: &AnnyData,
+    body: &thinfer_models::anny::model::Body,
+    anchor: &[Vec<(u32, f64)>],
+) -> Vec<f64> {
+    let bone = |n: &str| data.bone_labels.iter().position(|b| b == n);
+    let (Some(hips), Some(hip), Some(neck)) = (bone("Hips"), bone("LeftLeg"), bone("Neck1")) else {
+        return vec![-1.0; anchor.len()];
+    };
+    let (lo, hi) = (body.heads[hip][2], body.heads[neck][2]);
+    let (mid, half) = (0.5 * (lo + hi), 0.5 * (hi - lo));
+    let (base, top) = (body.heads[hips], body.heads[neck]);
+    let width = std::f64::consts::FRAC_PI_4;
+    anchor
+        .iter()
+        .map(|a| {
+            let on: f64 = a.iter().map(|&(_, w)| w).sum();
+            if a.is_empty() || on <= 0.0 {
+                return -1.0;
+            }
+            // Where the vertex sits on the body.
+            let q = a.iter().fold([0.0; 3], |q, &(v, w)| {
+                let s = body.vertices[v as usize];
+                [
+                    q[0] + s[0] * w / on,
+                    q[1] + s[1] * w / on,
+                    q[2] + s[2] * w / on,
+                ]
+            });
+            // The torso's axis at its height; the rest body faces -Y.
+            let t = ((q[2] - base[2]) / (top[2] - base[2]).max(1e-9)).clamp(0.0, 1.0);
+            let axis = [0, 1, 2].map(|k| base[k] + (top[k] - base[k]) * t);
+            let turn = (q[0] - axis[0]).abs().atan2(axis[1] - q[1]);
+            let (x, z) = (turn / width, (q[2] - mid) / half);
+            1.0 - (x * x + z * z).sqrt()
+        })
+        .collect()
+}
+
+/// A clip's name, rate and per-frame bone deltas.
+/// Cancellation polled between a bake's steps: `Err` stops it.
+type Cancel<'a> = &'a dyn Fn() -> Result<(), String>;
+
+/// A character's clips on its body.
+fn clip_frames(doc: &Doc, r: &Rest) -> Result<Vec<ClipFrames>, String> {
+    doc.clips
+        .iter()
+        .map(|c| {
+            Ok(ClipFrames {
+                name: c.name.clone(),
+                fps: c.fps,
+                frames: r.retarget(&c.motion()?),
+                face: c.face()?,
+            })
+        })
+        .collect()
+}
+
+/// Bake one character, its clips' frames given (a pair's, held together)
+/// or its own.
+fn bake_one(
+    data: &AnnyData,
+    wheel: &[u8],
+    doc: &Doc,
+    opened: &Opened,
+    correctives: Option<&thinfer_models::character::correctives::Correctives>,
+    frames: Option<Vec<ClipFrames>>,
+    cancel: Cancel,
 ) -> Result<Vec<u8>, String> {
     let body = doc.body(data)?;
     let atlas = thinfer_models::character::atlas::SkinAtlas::new(data);
@@ -1544,11 +2368,20 @@ pub fn bake(
     let worn = wearing(doc, &zips)?;
     // MakeHuman asset types that replace a built-in part.
     let wears = |category: &str| worn.iter().any(|w| w.category == category);
+    // A stock skin (the default, chosen for the body) at one even tone; a
+    // vault skin, the user's choice, as it is.
     let skin = worn
         .iter()
         .find(|w| w.item.kind == asset::Kind::Skin)
-        .map(|w| asset::skin(w.files, &w.item))
+        .map(|w| {
+            let mut s = asset::skin(w.files, &w.item)?;
+            if w.stock {
+                s.diffuse = look::even_tone(&s.diffuse);
+            }
+            Ok::<_, String>(s)
+        })
         .transpose()?;
+    cancel()?;
     // Asset meshes, fitted first: worn hair shades the scalp beneath it.
     let fitted: Vec<(&Wearing, Layer)> = worn
         .iter()
@@ -1591,13 +2424,28 @@ pub fn bake(
         near * ((along - 0.5) / 0.3).clamp(0.0, 1.0)
     };
     let under_line = |p, n| hairline.as_ref().map_or(0.0, |l| l.coverage(p, n));
-    let scalp = if hair_mesh.is_some() {
-        Some(scalp_coverage(data, &body, under_mesh))
-    } else if hairline.is_some() {
-        Some(scalp_coverage(data, &body, under_line))
-    } else {
-        None
+    // Worn hair meshes shade the skin they lie on (per vertex, smoothed);
+    // the procedural hairline at each texel itself (interpolated from the
+    // vertices, its edge followed the large temple triangles: angular
+    // shards of painted hair below the hair).
+    let mesh_scalp = hair_mesh
+        .is_some()
+        .then(|| scalp_coverage(data, &body, under_mesh));
+    let by_vertex = |t: &thinfer_models::character::surface::Texel| {
+        mesh_scalp.as_ref().map_or(0.0, |s| {
+            let tri = data.tris[t.tri as usize];
+            (0..3).map(|c| t.w[c] * s[tri[c] as usize]).sum::<f64>()
+        })
     };
+    let by_texel = |t: &thinfer_models::character::surface::Texel| under_line(t.p, t.n);
+    let scalp: Option<&dyn Fn(&thinfer_models::character::surface::Texel) -> f64> =
+        if mesh_scalp.is_some() {
+            Some(&by_vertex)
+        } else if hairline.is_some() {
+            Some(&by_texel)
+        } else {
+            None
+        };
     let mut painted = doc.look.clone();
     if wears("eyebrows") {
         painted.brows = 0.0;
@@ -1608,6 +2456,13 @@ pub fn bake(
         Some(_) => None,
         None => Some(stock::relief(&doc.phenotypes)?),
     };
+    let rim_points: Vec<V3> =
+        thinfer_models::character::eye_tissue::rims(data, &body.vertices, &eyes)
+            .iter()
+            .flatten()
+            .flat_map(|r| r.upper.iter().chain(&r.lower))
+            .map(|&v| body.vertices[v as usize])
+            .collect();
     let tex = look::paint(
         wheel,
         &painted,
@@ -1616,10 +2471,22 @@ pub fn bake(
         &texels,
         &eyes,
         face,
-        scalp.as_deref(),
+        scalp,
+        hairline_streak(doc.hair.as_ref().map_or(0.0, |h| h.curl)),
         skin.as_ref(),
         relief.as_ref().map(|(img, _)| img),
+        &{
+            // The body's own fat over an average body's, and the photos'
+            // neck tissue past the model's over the neck.
+            let mut fat = definition::fat_excess(data, &doc.shape()?)?;
+            let neck = definition::bone_share(data, "neck");
+            for (f, n) in fat.iter_mut().zip(&neck) {
+                *f += doc.neck_fat * n;
+            }
+            fat
+        },
         &thinfer_models::anny::geom::TriBvh::new(&body.vertices, &data.tris),
+        &rim_points,
     )?;
     let mut layers = vec![thinfer_models::character::surface::eyeballs(
         &eyes,
@@ -1638,16 +2505,34 @@ pub fn bake(
             roughness: None,
         },
     )];
+    // The eyes' wet tissue (waterline, caruncle) in the lips' mucosa color.
+    let mucosa = look::lip_color(&doc.look).map(|c| c.powf(2.2));
+    layers.extend(thinfer_models::character::eye_tissue::layers(
+        data,
+        &body.vertices,
+        &eyes,
+        mucosa,
+    ));
     // Clothing hides the skin it covers (nothing pokes through in motion).
     let clothe = |mut l: Layer| -> Layer {
         l.hides = thinfer_models::character::covered(data, &body, &l, COVER_GAP);
         l
     };
-    for (w, l) in fitted {
+    // Worn meshes that may hang off the body (a costume's tail), which a
+    // joint chain swings.
+    let mut worn_meshes: Vec<usize> = Vec::new();
+    for (w, mut l) in fitted {
+        dye(&mut l, w.tint);
+        // Hair-like cards and the mouth's parts (inside the lips) neither
+        // hang nor cover skin.
+        let hair_like = ["hair", "eyebrows", "eyelashes"].contains(&w.category.as_str())
+            || MOUTH_PARTS.contains(&w.category.as_str());
+        if !hair_like {
+            worn_meshes.push(layers.len());
+        }
         // Opaque meshes get the body's smoothing (and cover skin); alpha
         // cards stay as made.
         layers.push(if l.look.material.alpha == "OPAQUE" {
-            let hair_like = ["hair", "eyebrows", "eyelashes"].contains(&w.category.as_str());
             // An asset's own delete list (made for this topology) is exact;
             // only assets without one get the measured cover.
             let authored = !l.hides.is_empty();
@@ -1657,6 +2542,11 @@ pub fn bake(
             l
         });
     }
+    cancel()?;
+    // A ponytail's cards layer and its tail, which a joint chain swings.
+    let mut tailed: Option<(usize, thinfer_models::character::hair::Tail)> = None;
+    // Loose long hair's cards layer, its hang line and the head's axis.
+    let mut hanging: Option<(usize, f64, (V3, V3))> = None;
     if let Some(style) = doc.hair.as_ref().filter(|_| !wears("hair")) {
         use thinfer_models::character::hair;
         if let Some(h) = hair::build(data, &body, &atlas, style, 7) {
@@ -1669,7 +2559,7 @@ pub fn bake(
                 }
             };
             // Linear hair color, darker toward the roots.
-            let fiber = fiber_albedo(doc.look.hair);
+            let fiber = fiber_albedo(doc.look.hair, &doc.look);
             let lin = fiber.map(|c| (c as f32 / 255.0).powf(2.2));
             let n = h.shells.len();
             for (k, mut l) in h.shells.into_iter().enumerate() {
@@ -1694,28 +2584,99 @@ pub fn bake(
                 };
                 layers.push(l);
             }
+            if let Some(mut l) = h.band {
+                // The everyday elastic: black fabric over rubber, a soft sheen.
+                l.look = Slot {
+                    material: Material {
+                        name: l.name.clone(),
+                        color: [0.015, 0.015, 0.016, 1.0],
+                        roughness: 0.6,
+                        ..Material::default()
+                    },
+                    texture: None,
+                    normal: None,
+                    roughness: None,
+                };
+                layers.push(l);
+            }
+            if h.cards.is_some()
+                && let Some(t) = h.tail
+            {
+                // The cards go in next.
+                tailed = Some((layers.len(), t));
+            }
+            if h.cards.is_some()
+                && let Some((z, head)) = h.hang
+            {
+                hanging = Some((layers.len(), z, head));
+            }
             if let Some(mut l) = h.cards {
                 let mut material = Material {
                     name: l.name.clone(),
                     alpha: "MASK",
                     ..Material::default()
                 };
-                hair_fibers(&mut material, fiber);
+                hair_fibers(&mut material, doc.look.hair);
                 // The cards' tangents (and UV u) run across their strands:
                 // the highlight spreads across them, a band around the head.
                 // Rotation 0 keeps importers that derive tangents (from UVs,
                 // or Blender's default around the vertical) on the same
                 // direction.
                 material.anisotropy = Some((HAIR_ANISOTROPY, 0.0));
-                let palette: Vec<[u8; 3]> = doc
-                    .look
-                    .hair_palette
-                    .iter()
-                    .map(|&c| fiber_albedo(c))
-                    .collect();
+                // The curl's size, for renderers that grow fibers around the
+                // cards' strands: each fiber coils on its own (the cards'
+                // own helix is drawn per lock, too coarse for coils).
+                // The hair as seen (what any renderer draws the cards in);
+                // the fiber's own raise over it is for fiber renderers only
+                // (`hairFiberGain`): baked into the texture, other engines
+                // drew dark hair grey.
+                let palette: Vec<[u8; 3]> = doc.look.hair_palette.clone();
+                let mut extras = serde_json::Map::new();
+                if style.curl > 0.0 {
+                    // Radius 0: the strands draw the curl, the fibers follow.
+                    let (period, radius) = hair::curl_size(style.curl);
+                    let radius = if hair::fibers_coil(style) {
+                        radius
+                    } else {
+                        0.0
+                    };
+                    extras.insert(
+                        "hairCurl".into(),
+                        serde_json::json!({"period": period, "radius": radius}),
+                    );
+                }
+                // The photo's strand colors (linear), for renderers that
+                // grow fibers: each fiber its own (the cards' texture draws
+                // them per strand; a lock's fibers took its mean, so
+                // salt-and-pepper hair rendered one flat grey).
+                // How far the fiber color is raised over the hair's own,
+                // for renderers that tint light crossing a fiber by the
+                // latter (the raise stands for many scatterings).
+                extras.insert(
+                    "hairScatterGain".into(),
+                    serde_json::json!(scatter_gain(&doc.look)),
+                );
+                extras.insert(
+                    "hairFiberGain".into(),
+                    serde_json::json!(fiber_gain(doc.look.hair, &doc.look)),
+                );
+                if !palette.is_empty() {
+                    let lin: Vec<[f32; 3]> = palette
+                        .iter()
+                        .map(|c| c.map(|v| (v as f32 / 255.0).powf(2.2)))
+                        .collect();
+                    extras.insert("hairPalette".into(), serde_json::json!(lin));
+                }
+                if !extras.is_empty() {
+                    material.extras = Some(serde_json::Value::Object(extras));
+                }
                 l.look = Slot {
                     material,
-                    texture: Some(outfit::hair_card_texture(fiber, &palette)?),
+                    texture: Some(outfit::hair_card_texture(
+                        doc.look.hair,
+                        &palette,
+                        &doc.look.hair_locks,
+                    )?),
                     normal: None,
                     roughness: None,
                 };
@@ -1723,6 +2684,7 @@ pub fn bake(
             }
         }
     }
+    cancel()?;
     // Facial hair the photos showed: strand cards over the painted beard.
     if let Some(fi) = doc.face.as_ref()
         && let Some(map) = fi.beard_map()?
@@ -1741,84 +2703,798 @@ pub fn bake(
                 }
             })
             .collect();
-        // Each card's color: the face texture's (the photos') where it roots,
-        // as a fiber's own color, linear.
+        // Each card's color: the hair's share of the face texture's (the
+        // photos') where it roots, as seen, linear. A texel
+        // of density d is d hair over (1 - d) skin: unmixed, the hair's
+        // color, trusted as far as the texel is hair (else the beard's).
+        // Taken whole, sparse edges grew skin-colored (orange, grey) hairs.
         let (face_rgb, _) = fi.decode()?;
+        let lin = |c: [u8; 3]| c.map(|v| (v as f64 / 255.0).powf(2.2));
+        let skin = lin(doc.look.skin);
+        let beard = lin(fi.beard_color.unwrap_or(doc.look.hair));
         let colors: Vec<[f64; 3]> = texels
             .iter()
-            .map(|t| {
+            .zip(&density)
+            .map(|(t, &d)| {
                 let inside = t.sheet == Sheet::Head
                     && (fi.x..fi.x + fi.w).contains(&t.x)
                     && (fi.y..fi.y + fi.h).contains(&t.y);
-                if inside {
-                    let c = fiber_albedo(face_rgb.get_pixel(t.x - fi.x, t.y - fi.y).0);
-                    c.map(|v| (v as f64 / 255.0).powf(2.2))
-                } else {
-                    [0.0; 3]
+                if !inside {
+                    return [0.0; 3];
                 }
+                let seen = lin(face_rgb.get_pixel(t.x - fi.x, t.y - fi.y).0);
+                let hair: [u8; 3] = std::array::from_fn(|c| {
+                    let unmixed = if d > 0.0 {
+                        ((seen[c] - (1.0 - d) * skin[c]) / d).clamp(0.0, 1.0)
+                    } else {
+                        beard[c]
+                    };
+                    let v = beard[c] + d * (unmixed - beard[c]);
+                    (v.powf(1.0 / 2.2) * 255.0).round() as u8
+                });
+                lin(hair)
             })
             .collect();
         let built = thinfer_models::character::beard::build(
             data, &body, &atlas, &texels, &density, &colors, 11,
         );
         if let Some(mut l) = built {
-            let color = fiber_albedo(fi.beard_color.unwrap_or(doc.look.hair));
+            // As seen, like the head's cards; fiber renderers raise it.
+            let color = fi.beard_color.unwrap_or(doc.look.hair);
             let mut material = Material {
                 name: l.name.clone(),
                 alpha: "MASK",
+                extras: Some(serde_json::json!({
+                    "hairFiberGain": fiber_gain(color, &doc.look),
+                })),
                 ..Material::default()
             };
             hair_fibers(&mut material, color);
+            // Fiber hair like the head's (its highlight across the strands):
+            // a renderer growing fibers on the head hair grows them here too
+            // (cards alone were dropped beside fibers, the beard only paint).
+            material.anisotropy = Some((HAIR_ANISOTROPY, 0.0));
             l.look = Slot {
                 material,
                 // Neutral strands: the cards' vertex colors carry the color.
-                texture: Some(outfit::hair_card_texture([255; 3], &[])?),
+                texture: Some(outfit::hair_card_texture([255; 3], &[], &[])?),
                 normal: None,
                 roughness: None,
             };
             layers.push(l);
         }
     }
+    // The layers a skirt rig swings (skirts' and dresses', a petticoat
+    // under a gown included) and their flares, in the order worn.
+    let mut skirted: Vec<(usize, f64)> = Vec::new();
+    // The outermost skirt's layers (every piece of it: a dress with a front
+    // panel is two) and its flare: the rig is fitted to them all (fitted to
+    // its last piece alone, a panel's front, the back's sectors were empty
+    // and no rig was built), its flare and its cloth's areal density.
+    let mut outer_skirt: Option<(std::ops::Range<usize>, f64, f64)> = None;
+    // The body cloth rests on (its rest skin).
+    use thinfer_models::character::cloth;
+    let body_normals = thinfer_models::character::vertex_normals(&body.vertices, &data.tris);
+    let collider = cloth::Collider::new(&body.vertices, &body_normals, &data.tris);
+    // The ground under the soles (floor-length cloth rests on it).
+    let floor = body
+        .vertices
+        .iter()
+        .map(|p| p[2])
+        .fold(f64::INFINITY, f64::min);
+    // Each garment's layers and the parts it covers, in the order worn.
+    let mut worn_layers: Vec<(std::ops::Range<usize>, [bool; 3])> = Vec::new();
+    // The layers whose straps run taut over the shoulders (overalls', and
+    // every sleeveless top's, dress's or leotard's that has straps of its
+    // own), each with its garment's cut.
+    let mut strapped: Vec<(usize, thinfer_models::character::garment::Cut)> = Vec::new();
+    // The garments draped as cloth, simulated again through the clips.
+    let mut draped_garments: Vec<draped::Draped> = Vec::new();
+    // Every garment's layers, in the order worn.
+    let mut garment_layers: Vec<std::ops::Range<usize>> = Vec::new();
     for w in &doc.outfit {
         let g: &Garment = &w.garment;
-        let Some(b) = thinfer_models::character::garment::build(data, &body, g) else {
+        use thinfer_models::character::garment::Cut;
+        // Drapes as cloth (the cloth option): built at the finer resolution
+        // a drape folds at.
+        let finer = doc.cloth
+            && match g.cut {
+                Cut::Skirt { .. } | Cut::Dress { .. } => true,
+                Cut::Top { ease, .. } => ease > 0.0,
+                // Trousers' lengthened legs (lengthen_legs) are laid out
+                // for the helper's resolution.
+                _ => false,
+            };
+        let Some(mut b) = thinfer_models::character::garment::build(data, &body, g, finer) else {
             continue;
         };
-        let scale = thinfer_models::character::garment::uv_scale(&b);
-        let (png, material) = outfit::texture(&w.fabric, scale, &g.name)?;
-        let l = Layer {
-            name: g.name.clone(),
-            positions: b.positions,
-            uvs: b.uvs,
-            colors: Vec::new(),
-            tris: b.tris,
-            skin: b.skin,
-            normals: Vec::new(),
-            tangents: Vec::new(),
-            anchor: b.anchor,
-            hides: b.hides,
-            look: Slot {
-                material,
-                texture: Some(png),
-                normal: None,
-                roughness: None,
-            },
+        let flared = match g.cut {
+            Cut::Skirt { flare, .. } | Cut::Dress { flare, .. } => Some(flare),
+            _ => None,
+        };
+        // How its cloth moves in clips, when draped: free below a height
+        // (z; of what hangs only, or of all its cloth), slack or as cut,
+        // and kept this far off the body.
+        let mut in_motion: Option<(f64, bool, bool, f64)> = None;
+        // As cloth: hung from the hips down (the skirt rig's hold), resting
+        // on the body.
+        if doc.cloth && flared.is_some() {
+            let held = thinfer_models::character::garment::waistband(data, &body)
+                - thinfer_models::character::skirt::HOLD;
+            // A dress's skirt hangs over its own bodice, a layer out.
+            let clear = match g.cut {
+                Cut::Dress { .. } => g.offset + LAYER_GAP,
+                _ => g.offset,
+            };
+            // A still character's cloth takes the wind at rest (shown
+            // blown without a motion); a moving one's from the skirt rig.
+            let air = match &doc.wind {
+                Some(w) if doc.clips.is_empty() => w.rest_air(),
+                _ => [0.0; 3],
+            };
+            cloth::drape(
+                &mut b.positions,
+                None,
+                &b.tris,
+                &b.hangs,
+                held,
+                floor,
+                &collider,
+                clear,
+                air,
+                g.areal,
+                g.bend,
+            );
+            in_motion = Some((held, true, false, clear));
+            // A dress's bodice under its skirt's waistband lies on the body,
+            // a layer in from the band (cut from its own helper, it stood
+            // out past the band snugged to the waist: a ledge round it).
+            if let Cut::Dress { .. } = g.cut {
+                let band = b
+                    .positions
+                    .iter()
+                    .zip(&b.hangs)
+                    .filter(|&(_, &h)| h)
+                    .map(|(p, _)| p[2])
+                    .fold(f64::NEG_INFINITY, f64::max);
+                for (p, &h) in b.positions.iter_mut().zip(&b.hangs) {
+                    if !h && p[2] < band {
+                        let (out, n) = collider.outside(*p);
+                        if out > g.offset {
+                            for (c, d) in p.iter_mut().zip(n) {
+                                *c -= d * (out - g.offset);
+                            }
+                        }
+                    }
+                }
+            }
+            b.follow_rims();
         }
-        .subdivided();
-        layers.push(
-            if matches!(g.cut, thinfer_models::character::garment::Cut::Hair { .. }) {
+        // As cloth, what lies over the shoulders and the chest is taut:
+        // straps, cups and bodices span the hollows (above the collarbone,
+        // between the breasts, the crease under them, a cup's sides)
+        // instead of following the skin into them; from the waist down
+        // the cloth keeps to the body.
+        if doc.cloth
+            && matches!(
+                g.cut,
+                Cut::Top { .. }
+                    | Cut::Dress { .. }
+                    | Cut::Leotard { .. }
+                    | Cut::Bra { .. }
+                    | Cut::Overalls { .. }
+                    | Cut::Bodysuit
+            )
+        {
+            let above = thinfer_models::character::garment::waist(data, &body);
+            let neck = thinfer_models::character::garment::against_neck(data, &body);
+            let cloth = b.moves_as_cloth();
+            let free: Vec<bool> = b
+                .positions
+                .iter()
+                .zip(&cloth)
+                .map(|(p, &c)| c && p[2] > above && !neck(p))
+                .collect();
+            let tris = b.cloth_tris();
+            cloth::tauten(&mut b.positions, &tris, &free, &collider, g.offset);
+            b.follow_rims();
+        }
+        // An eased top as cloth: cut to the body's surface (the same cut
+        // at ease 0), hung from the bust. The length its pattern has over
+        // the hollows it now spans (under the bust, the small of the back,
+        // the waist) is slack: it falls and folds where it rests.
+        if doc.cloth
+            && let Cut::Top { ease, .. } = g.cut
+            && ease > 0.0
+        {
+            let mut cut = g.clone();
+            if let Cut::Top { ease, .. } = &mut cut.cut {
+                *ease = 0.0;
+            }
+            let pattern = thinfer_models::character::garment::build(data, &body, &cut, finer)
+                .filter(|p| p.positions.len() == b.positions.len());
+            if let Some(pattern) = pattern {
+                let held = thinfer_models::character::garment::bust(data, &body)[2];
+                let cloth = b.moves_as_cloth();
+                let hangs: Vec<bool> = b
+                    .positions
+                    .iter()
+                    .zip(&cloth)
+                    .map(|(p, &c)| c && p[2] < held)
+                    .collect();
+                cloth::drape(
+                    &mut b.positions,
+                    Some(&pattern.positions),
+                    &b.tris,
+                    &hangs,
+                    held,
+                    floor,
+                    &collider,
+                    g.offset,
+                    [0.0; 3],
+                    g.areal,
+                    g.bend,
+                );
+                b.follow_rims();
+                in_motion = Some((held, false, true, g.offset));
+            }
+        }
+        // Trousers past the ankle as cloth: below the knee they fall over
+        // the feet to the floor.
+        if doc.cloth
+            && let Some((below, knee, rest)) =
+                thinfer_models::character::garment::lengthen_legs(data, &body, g, &mut b)
+        {
+            cloth::drape(
+                &mut b.positions,
+                Some(&rest),
+                &b.tris,
+                &below,
+                knee,
+                floor,
+                &collider,
+                g.offset,
+                [0.0; 3],
+                g.areal,
+                g.bend,
+            );
+            b.follow_rims();
+            in_motion = Some((knee, false, true, g.offset));
+        }
+        let first_layer = layers.len();
+        let (mut cloth_masks, mut free_masks) = (Vec::new(), Vec::new());
+        let garment_parts = covers(&g.cut);
+        // The fabric repeats a tile of its own physical size over the
+        // garment (the sampler wraps), so its weave or print keeps its
+        // detail however large the garment is.
+        let scale = thinfer_models::character::garment::uv_scale(&b);
+        let repeat = scale / outfit::TILE;
+        let uvs = |b: &thinfer_models::character::garment::Built| -> Vec<[f64; 2]> {
+            b.uvs
+                .iter()
+                .map(|&[u, v]| [u * repeat, v * repeat])
+                .collect()
+        };
+        // A front panel is a piece of its own, sewn in: the garment cut
+        // along the panel's seam, the panel in the accent cloth.
+        let mut whole = w.fabric.clone();
+        whole.panel = false;
+        // Open cloth (lace, fishnet): its straps, ties and edges solid
+        // elastic, a piece of their own (in the open pattern they were
+        // holes held by threads).
+        let open = w.fabric.pattern.open();
+        let (b, trim) = if open {
+            let field = b.trim.clone();
+            let (trim, cloth) = b.split(&field);
+            (cloth, Some(trim))
+        } else {
+            (b, None)
+        };
+        let mut pieces = if w.fabric.panel {
+            let (on, off) = b.split(&panel_field(data, &body, &b.anchor));
+            let mut accent = whole.clone();
+            accent.color = w.fabric.accent;
+            vec![
+                (g.name.clone(), whole.clone(), off),
+                (format!("{} panel", g.name), accent, on),
+            ]
+        } else {
+            vec![(g.name.clone(), whole.clone(), b)]
+        };
+        if let Some(t) = trim {
+            let mut solid = whole;
+            solid.pattern = outfit::Pattern::Satin;
+            pieces.push((format!("{} trim", g.name), solid, t));
+        }
+        for (name, fabric, b) in pieces {
+            if b.tris.is_empty() {
+                continue;
+            }
+            let (png, material) = outfit::texture(&fabric, &name)?;
+            if let Some((held, hung_only, _, _)) = in_motion {
+                let cloth = b.moves_as_cloth();
+                free_masks.push(
+                    b.positions
+                        .iter()
+                        .zip(&cloth)
+                        .zip(&b.hangs)
+                        .map(|((p, &c), &h)| c && (h || !hung_only) && p[2] < held)
+                        .collect(),
+                );
+                cloth_masks.push(cloth);
+            }
+            let l = Layer {
+                motion: None,
+                name,
+                uvs: uvs(&b),
+                normals: b.normals(),
+                positions: b.positions,
+                colors: Vec::new(),
+                tris: b.tris,
+                skin: b.skin,
+                tangents: Vec::new(),
+                anchor: b.anchor,
+                hides: b.hides,
+                look: Slot {
+                    material,
+                    texture: Some(png),
+                    normal: None,
+                    roughness: None,
+                },
+            };
+            // Sheer or open cloth shows the skin under it: none is hidden.
+            layers.push(if fabric.sheer > 0.0 || open {
+                Layer {
+                    hides: Vec::new(),
+                    ..l
+                }
+            } else if matches!(g.cut, thinfer_models::character::garment::Cut::Hair { .. }) {
                 l
             } else {
                 clothe(l)
-            },
-        );
+            });
+        }
+        if let Some((_, _, slack, clear)) = in_motion
+            && first_layer < layers.len()
+        {
+            draped_garments.push(draped::Draped {
+                layers: first_layer..layers.len(),
+                cloth: cloth_masks,
+                free: free_masks,
+                slack,
+                clear,
+                areal: g.areal,
+                bend: g.bend,
+            });
+        }
+        if first_layer < layers.len() {
+            garment_layers.push(first_layer..layers.len());
+        }
+        strapped.extend((first_layer..layers.len()).map(|i| (i, g.cut.clone())));
+        if let Some(flare) = flared {
+            skirted.extend((first_layer..layers.len()).map(|i| (i, flare)));
+            outer_skirt = Some((first_layer..layers.len(), flare, g.areal));
+        }
+        if garment_parts.iter().any(|&c| c) {
+            worn_layers.push((first_layer..layers.len(), garment_parts));
+        }
     }
-    let r = Rest::new(data, body);
-    let clips: Vec<(String, f32, _)> = doc
-        .clips
+    cancel()?;
+    resolve_layers(data, &body, &mut layers, &worn_layers);
+    let mut r = Rest::new(data, body);
+    let mut clips: Vec<ClipFrames> = match frames {
+        Some(f) => f,
+        None => clip_frames(doc, &r)?,
+    };
+    // Accessories worn on the head sit on what is there (skin and hair).
+    let worn_on_head: Vec<&Wearing> = worn
         .iter()
-        .map(|c| Ok((c.name.clone(), c.fps, r.retarget(&c.motion()?))))
-        .collect::<Result<_, String>>()?;
+        .filter(|w| w.item.kind == asset::Kind::Worn)
+        .collect();
+    if !worn_on_head.is_empty() {
+        let head = data
+            .bone_labels
+            .iter()
+            .position(|b| b == "Head")
+            .map(|h| h as u32);
+        let headed = |s: &[(u32, f32)]| s.iter().any(|&(b, w)| Some(b) == head && w > 0.5);
+        let mut on: Vec<V3> = r
+            .body
+            .vertices
+            .iter()
+            .zip(&data.skin)
+            .filter(|(_, s)| headed(s))
+            .map(|(p, _)| *p)
+            .collect();
+        for l in &layers {
+            on.extend(
+                l.positions
+                    .iter()
+                    .zip(&l.skin)
+                    .filter(|(_, s)| headed(s))
+                    .map(|(p, _)| *p),
+            );
+        }
+        for w in worn_on_head {
+            let mut ls = asset::on_head(w.files, &w.item, data, &on)?;
+            ls.iter_mut().for_each(|l| dye(l, w.tint));
+            layers.extend(ls);
+        }
+    }
+    // A held object: in the lead hand (nearer its working end, as the motion
+    // holds it), the other hand on its second grip.
+    if let Some(w) = worn.iter().find(|w| w.item.kind == asset::Kind::Held) {
+        use thinfer_models::character::held;
+        let all: Vec<Vec<Rigid>> = clips
+            .iter()
+            .flat_map(|c| c.frames.iter().cloned())
+            .collect();
+        let side = held::lead_hand(data, &r.body, &all);
+        let mut h = asset::held(w.files, &w.item, data, &r.body, side)?;
+        h.layers.iter_mut().for_each(|l| dye(l, w.tint));
+        let worn_as = doc.assets.iter().find(|a| a.kind == asset::Kind::Held);
+        let ground = worn_as.is_some_and(|a| a.ground);
+        // A pair: the same object in the other hand too, each hand holding
+        // its own.
+        let pair = if worn_as.is_some_and(|a| a.pair) {
+            if h.left.is_some() {
+                return Err(format!(
+                    "{}: a two-handed object cannot be held as a pair",
+                    w.item.name()
+                ));
+            }
+            let mut p = asset::held(w.files, &w.item, data, &r.body, side.other())?;
+            p.layers.iter_mut().for_each(|l| dye(l, w.tint));
+            Some(p)
+        } else {
+            None
+        };
+        for c in &mut clips {
+            held::hold(
+                data,
+                &r.body,
+                &mut c.frames,
+                side,
+                h.left,
+                h.reach,
+                h.upper,
+                ground,
+                &h.tool,
+            );
+            if let Some(p) = &pair {
+                held::hold(
+                    data,
+                    &r.body,
+                    &mut c.frames,
+                    side.other(),
+                    None,
+                    p.reach,
+                    p.upper,
+                    ground,
+                    &p.tool,
+                );
+            }
+        }
+        layers.extend(h.layers);
+        if let Some(p) = pair {
+            layers.extend(p.layers.into_iter().map(|mut l| {
+                l.name = format!("{} ({})", l.name, side.other().name());
+                l
+            }));
+        }
+    }
+    cancel()?;
+    // The air the hair and clothing move in, per clip and frame: the wind
+    // gusting as it does at the hips' height above the floor, its gusts
+    // drawn by the clip's name (the same clip gusts the same each bake).
+    let gust_height = data
+        .bone_labels
+        .iter()
+        .position(|b| b == "Hips")
+        .map(|h| {
+            let floor = r
+                .body
+                .vertices
+                .iter()
+                .map(|v| v[2])
+                .fold(f64::INFINITY, f64::min);
+            r.body.heads[h][2] - floor
+        })
+        // (No hips bone: an adult's hips stand about a meter up.)
+        .unwrap_or(1.0);
+    let air = |name: &str, fps: f32, frames: &[Vec<Rigid>]| -> Vec<V3> {
+        match (&doc.wind, frames.first()) {
+            (Some(w), Some(first)) => {
+                let seed = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+                    (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3)
+                });
+                thinfer_models::character::wind::gusts(
+                    w.air(data, &r.body, first),
+                    gust_height,
+                    frames.len(),
+                    fps,
+                    seed,
+                )
+            }
+            _ => vec![[0.0; 3]; frames.len()],
+        }
+    };
+    // A skirt hangs from hinges of its own, swung clear of the legs and
+    // flared by a spin.
+    let mut added = Vec::new();
+    if let Some((i, tail)) = &tailed {
+        use thinfer_models::character::tail::TailRig;
+        if let Some(rig) = TailRig::new(data, &r.body, tail) {
+            let first = (data.bone_count() + added.len()) as u32;
+            let l = &mut layers[*i];
+            rig.skin(&l.positions, &mut l.skin, first);
+            let posed: Vec<Vec<Vec<Rigid>>> = clips
+                .iter()
+                .map(
+                    |ClipFrames {
+                         name, fps, frames, ..
+                     }| {
+                        rig.animate(data, &r.body, frames, *fps, &air(name, *fps, frames))
+                    },
+                )
+                .collect();
+            for (k, rest) in rig.rest().into_iter().enumerate() {
+                added.push(thinfer_models::character::AddedJoint {
+                    name: format!("ponytail_{k:02}"),
+                    parent: rig.parent,
+                    rest,
+                    frames: posed
+                        .iter()
+                        .map(|c| c.iter().map(|f| f[k]).collect())
+                        .collect(),
+                });
+            }
+        }
+    }
+    for &i in &worn_meshes {
+        use thinfer_models::character::tail::{TailRig, hung_line};
+        let l = &mut layers[i];
+        let Some((line, radius)) = hung_line(&r.body, &l.positions) else {
+            continue;
+        };
+        let Some(rig) = TailRig::hung(data, &r.body, &line, radius) else {
+            continue;
+        };
+        let first = (data.bone_count() + added.len()) as u32;
+        rig.skin(&l.positions, &mut l.skin, first);
+        let posed: Vec<Vec<Vec<Rigid>>> = clips
+            .iter()
+            .map(
+                |ClipFrames {
+                     name, fps, frames, ..
+                 }| {
+                    rig.animate(data, &r.body, frames, *fps, &air(name, *fps, frames))
+                },
+            )
+            .collect();
+        // How far its tip hangs below where it is fixed, over every frame
+        // (negative: above).
+        let drops: Vec<f64> = posed
+            .iter()
+            .flatten()
+            .filter_map(|f| Some(f.first()?.t[1] - f.last()?.t[1]))
+            .collect();
+        tracing::info!(
+            target: thinfer_core::trace::DIAG,
+            layer = l.name.as_str(),
+            joints = rig.points.len(),
+            radius,
+            least_drop = drops.iter().copied().fold(f64::INFINITY, f64::min),
+            most_drop = drops.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            first_drop = drops.first().copied().unwrap_or(0.0),
+            last_drop = drops.last().copied().unwrap_or(0.0),
+            "character: hung part swings"
+        );
+        for (k, rest) in rig.rest().into_iter().enumerate() {
+            added.push(thinfer_models::character::AddedJoint {
+                name: format!("hung_{i}_{k:02}"),
+                parent: rig.parent,
+                rest,
+                frames: posed
+                    .iter()
+                    .map(|c| c.iter().map(|f| f[k]).collect())
+                    .collect(),
+            });
+        }
+    }
+    let mut strap_joints = 0;
+    for (i, cut) in strapped {
+        use thinfer_models::character::{garment, straps::StrapsRig};
+        let l = &mut layers[i];
+        let (on, neck_y) = match cut {
+            garment::Cut::Overalls { .. } => garment::straps(data, &r.body, &l.positions),
+            c => match garment::strap_alone(data, &r.body, &c, &l.positions) {
+                Some(s) => s,
+                None => continue,
+            },
+        };
+        // Outward: from the skin point each vertex was cut from to the
+        // vertex (the cloth stands off the skin along it).
+        let normals: Vec<V3> = l
+            .anchor
+            .iter()
+            .zip(&l.positions)
+            .map(|(a, p)| {
+                let q = a.iter().fold([0.0; 3], |q, &(v, w)| {
+                    let s = r.body.vertices[v as usize];
+                    [q[0] + s[0] * w, q[1] + s[1] * w, q[2] + s[2] * w]
+                });
+                let d = [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+                let m = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-12);
+                [d[0] / m, d[1] / m, d[2] / m]
+            })
+            .collect();
+        let front = |p: V3| p[1] < neck_y;
+        if l.anchor.len() == l.positions.len()
+            && let Some(rig) = StrapsRig::new(data, &l.positions, &l.skin, &normals, on, &front)
+        {
+            let first = (data.bone_count() + added.len()) as u32;
+            rig.skin(&l.positions, &mut l.skin, first);
+            let posed: Vec<Vec<Vec<Rigid>>> = clips
+                .iter()
+                .map(|ClipFrames { frames, .. }| rig.animate(data, &r.body, frames))
+                .collect();
+            for (k, rest) in rig.rest().into_iter().enumerate() {
+                added.push(thinfer_models::character::AddedJoint {
+                    name: format!("strap_{:02}", strap_joints + k),
+                    parent: rig.chest,
+                    rest,
+                    frames: posed
+                        .iter()
+                        .map(|c| c.iter().map(|f| f[k]).collect())
+                        .collect(),
+                });
+            }
+            strap_joints += rig.rest().len();
+        }
+    }
+    if let Some((i, hang, head)) = hanging {
+        use thinfer_models::character::locks::LocksRig;
+        let l = &mut layers[i];
+        if let Some(rig) = LocksRig::new(data, &r.body, &l.positions, &l.skin, head, hang) {
+            let first = (data.bone_count() + added.len()) as u32;
+            rig.skin(&l.positions, &mut l.skin, first);
+            // A still character's hair is shown in the wind (as its cloth
+            // is): settled to the air at rest, the lean baked into its shape.
+            if let Some(w) = doc.wind.as_ref().filter(|_| doc.clips.is_empty()) {
+                let poses = rig.settle(&r.body, w.rest_air());
+                rig.deform(&poses, l, first);
+            }
+            let posed: Vec<Vec<Vec<Rigid>>> = clips
+                .iter()
+                .map(
+                    |ClipFrames {
+                         name, fps, frames, ..
+                     }| {
+                        rig.animate(data, &r.body, frames, *fps, &air(name, *fps, frames))
+                    },
+                )
+                .collect();
+            for (k, rest) in rig.rest().into_iter().enumerate() {
+                added.push(thinfer_models::character::AddedJoint {
+                    name: format!("hair_lock_{k:03}"),
+                    parent: rig.head,
+                    rest,
+                    frames: posed
+                        .iter()
+                        .map(|c| c.iter().map(|f| f[k]).collect())
+                        .collect(),
+                });
+            }
+        }
+    }
+    cancel()?;
+    // One rig, the outermost skirt's (worn last), swings every skirt layer:
+    // layers rigged apart swung through each other.
+    if let Some((outer, flare, areal)) = outer_skirt {
+        use thinfer_models::character::skirt::SkirtRig;
+        let band = thinfer_models::character::garment::waistband(data, &r.body);
+        let positions: Vec<V3> = layers[outer.clone()]
+            .iter()
+            .flat_map(|l| l.positions.iter().copied())
+            .collect();
+        let rig = SkirtRig::new(data, &r.body, &positions, band, flare, areal);
+        if rig.is_none() {
+            tracing::warn!(
+                target: thinfer_core::trace::DIAG,
+                layer = %layers[outer.start].name,
+                "skirt rig not built: the skirt follows the legs"
+            );
+        }
+        if let Some(rig) = rig {
+            let first = (data.bone_count() + added.len()) as u32;
+            for &(i, _) in &skirted {
+                let l = &mut layers[i];
+                rig.skin(&l.positions, &mut l.skin, first);
+            }
+            let posed: Vec<Vec<Vec<Rigid>>> = clips
+                .iter()
+                .map(
+                    |ClipFrames {
+                         name, fps, frames, ..
+                     }| {
+                        rig.animate(data, &r.body, frames, *fps, &air(name, *fps, frames))
+                    },
+                )
+                .collect();
+            use thinfer_models::character::skirt::SEGMENTS;
+            for (k, rest) in rig.rest().into_iter().enumerate() {
+                added.push(thinfer_models::character::AddedJoint {
+                    name: format!("skirt_{:02}_{}", k / SEGMENTS, k % SEGMENTS),
+                    parent: rig.hips,
+                    rest,
+                    frames: posed
+                        .iter()
+                        .map(|c| c.iter().map(|f| f[k]).collect())
+                        .collect(),
+                });
+            }
+        }
+    }
+    cancel()?;
+    // The bust's soft tissue swings on springs of its own (the body and
+    // what is worn over it): measured against the same body with none.
+    if !clips.is_empty() {
+        use thinfer_models::character::jiggle::JiggleRig;
+        let mut flat = doc.clone();
+        flat.phenotypes.insert("cupsize".into(), 0.0);
+        flat.local_changes.retain(|k, _| !k.starts_with("breast"));
+        if let Some(rig) = JiggleRig::bust(data, &r.body, &flat.body(data)?) {
+            let first = (data.bone_count() + added.len()) as u32;
+            rig.skin(&mut r.skin, first);
+            for l in layers.iter_mut().filter(|l| !l.anchor.is_empty()) {
+                rig.skin_anchored(&l.anchor, &mut l.skin, first);
+            }
+            tracing::info!(
+                target: thinfer_core::trace::DIAG,
+                masses_kg = ?rig.masses.iter().map(|m| m.mass).collect::<Vec<_>>(),
+                "bust rig"
+            );
+            let posed: Vec<Vec<Vec<Rigid>>> = clips
+                .iter()
+                .map(|ClipFrames { fps, frames, .. }| rig.animate(data, &r.body, frames, *fps))
+                .collect();
+            for (k, rest) in rig.rest().into_iter().enumerate() {
+                added.push(thinfer_models::character::AddedJoint {
+                    name: format!("bust_{k}"),
+                    parent: rig.parent,
+                    rest,
+                    frames: posed
+                        .iter()
+                        .map(|c| c.iter().map(|f| f[k]).collect())
+                        .collect(),
+                });
+            }
+        }
+    }
+    // Draped cloth through the clips: simulated on the moving body and
+    // baked as morph targets over its skinning.
+    if doc.cloth && !clips.is_empty() && !draped_garments.is_empty() {
+        let airs: Vec<Vec<V3>> = clips
+            .iter()
+            .map(
+                |ClipFrames {
+                     name, fps, frames, ..
+                 }| air(name, *fps, frames),
+            )
+            .collect();
+        draped::animate(
+            data,
+            &r,
+            &clips,
+            &added,
+            &mut layers,
+            &draped_garments,
+            &airs,
+            &garment_layers,
+            cancel,
+        )?;
+    }
     let mat = |name: &str, color: [f32; 4], roughness: f32| Material {
         name: name.into(),
         color,
@@ -1898,16 +3574,22 @@ pub fn bake(
             ),
         ),
     ];
-    // A lash asset replaces the built-in lashes.
+    // A lash, teeth or tongue asset replaces the built-in part.
     let looks: Vec<(&str, Slot)> = looks
         .into_iter()
-        .filter(|(name, _)| *name != "eyelashes" || !wears("eyelashes"))
+        .filter(|(name, _)| match *name {
+            "eyelashes" => !wears("eyelashes"),
+            "teeth_upper" | "teeth_lower" => !wears("teeth"),
+            "tongue" => !wears("tongue"),
+            _ => true,
+        })
         .collect();
+    cancel()?;
     // Corrective weights of every clip frame, baked to morph targets.
     let baked = correctives.map(|c| {
         let z: Vec<Vec<Vec<f32>>> = clips
             .iter()
-            .map(|(_, _, frames)| {
+            .map(|ClipFrames { frames, .. }| {
                 frames
                     .iter()
                     .map(|d| {
@@ -1927,6 +3609,7 @@ pub fn bake(
         &layers,
         &clips,
         baked.as_ref(),
+        &added,
         extras,
     ))
 }
@@ -1940,6 +3623,7 @@ pub fn request_from_spec(
     vault_dir: std::path::PathBuf,
     output: std::path::PathBuf,
 ) -> Result<CharacterRequest, String> {
+    let pair = s.pair.map(|p| *p).unwrap_or_default();
     let model = s
         .model
         .unwrap_or_else(|| CharacterModelId::for_part(s.part.unwrap_or(CharacterPart::Body)));
@@ -1971,6 +3655,28 @@ pub fn request_from_spec(
         .as_deref()
         .map(|b| decode("character", b))
         .transpose()?;
+    let voice = s.voice.as_deref().map(|b| decode("voice", b)).transpose()?;
+    let seconds = match (s.seconds, &voice) {
+        (Some(s), _) => s.into_vec(),
+        // Speech sets the clip's length, shared by its sentences.
+        (None, Some(v)) => {
+            let total = speech_seconds(v)?;
+            let n = thinfer_models::kimodo::text::sentences(&s.prompt)
+                .len()
+                .max(1);
+            let each = (total / n as f32).max(0.5);
+            if each > motion::MAX_SECONDS {
+                return Err(format!(
+                    "the voice is {total:.1} s: describe the motion in at least {} sentences \
+                     (each is at most {} s)",
+                    (total / motion::MAX_SECONDS).ceil(),
+                    motion::MAX_SECONDS
+                ));
+            }
+            vec![each]
+        }
+        (None, None) => vec![motion::DEFAULT_SECONDS],
+    };
     let req = CharacterRequest {
         model,
         prompt: s.prompt,
@@ -1995,10 +3701,16 @@ pub fn request_from_spec(
         portrait: s.portrait.unwrap_or(true),
         controls: s.controls.unwrap_or_default().into_iter().collect(),
         replace: s.replace.unwrap_or(false),
-        seconds: s
-            .seconds
-            .map_or_else(|| vec![motion::DEFAULT_SECONDS], |s| s.into_vec()),
+        seconds,
+        voice,
         waypoints: s.waypoints.unwrap_or_default(),
+        partner: pair
+            .partner
+            .as_deref()
+            .map(|b| decode("partner", b))
+            .transpose()?,
+        partner_prompt: pair.partner_prompt.unwrap_or_default(),
+        contacts: pair.contacts.unwrap_or_default(),
         steps: s.steps.unwrap_or(motion::DEFAULT_STEPS),
         guidance: s.guidance.unwrap_or(motion::DEFAULT_GUIDANCE),
         clip_name: s.clip_name.filter(|n| !n.trim().is_empty()),
@@ -2010,12 +3722,23 @@ pub fn request_from_spec(
             .map(|a| AssetRef {
                 id: a.id,
                 item: a.item.filter(|i| !i.trim().is_empty()),
+                ground: a.ground,
+                pair: a.pair,
+                tint: a.tint,
             })
             .collect(),
         remove_assets: s.remove_assets.unwrap_or_default(),
+        items: s.items.unwrap_or_default(),
+        item_name: s.item_name.filter(|n| !n.trim().is_empty()),
+        wind: s.wind.map(|w| Wind {
+            speed: w.speed.max(0.0),
+            from: w.from,
+        }),
+        cloth: s.cloth,
         reading: s.reading.map(|r| *r),
         garments: s.garments,
         describe_only: s.describe_only.unwrap_or(false),
+        views_only: s.views_only.unwrap_or(false),
         describe_model: s.describe_model.unwrap_or(describe::MODEL),
         vault_password: s.password.filter(|p| !p.is_empty()).map(Secret::new),
         vault_dir,

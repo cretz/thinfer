@@ -1,7 +1,8 @@
 //! Native renders of a GLB to PNGs.
 //!
 //! shot <model.glb> <out_prefix> [--views face,l45,r45,body] [--size 800x1000]
-//!      [--samples 64] [--shaders <dir>] [--watch] [--photo <png> (side by side)]
+//!      [--samples N (default: the viewer's)] [--shaders <dir>] [--watch] [--photo <png> (side by side)] [--pitch deg]
+//!      [--gaze camera (the eyes look into the lens, as a portrait's subject does)]
 //!
 //! `--watch` keeps the model loaded and re-renders whenever a WGSL file in
 //! `--shaders` changes (seconds per iteration, no rebuild).
@@ -9,8 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use glam::{Quat, Vec3};
-use thinfer_render::{Camera, Renderer, Shaders, glb};
+use thinfer_render::{Renderer, Shaders, glb, views};
 
 struct Args {
     model: PathBuf,
@@ -21,10 +21,21 @@ struct Args {
     shaders: Option<PathBuf>,
     watch: bool,
     photo: Option<PathBuf>,
+    /// Camera elevation (deg, + above): match a photo's camera.
+    pitch: f32,
     look: Option<PathBuf>,
-    low: bool,
+    /// Quality tier (`Settings::tier`: high, low, lowest).
+    quality: String,
+    /// Pose by this clip (index) at `t` seconds.
+    clip: Option<usize>,
+    t: f32,
     /// Show the file's rigging pose, not standing at ease.
     rest: bool,
+    /// The eyes look at each view's camera.
+    gaze_camera: bool,
+    /// Aim every view at a point instead (world x, y, z), from `dist` m at
+    /// `yaw` deg about +Y off +Z: close-ups of a hand or a foot.
+    aim: Option<([f32; 3], f32, f32)>,
 }
 
 fn args() -> Args {
@@ -36,13 +47,18 @@ fn args() -> Args {
         out,
         views: vec!["face".into()],
         size: (800, 1000),
-        samples: 64,
+        samples: thinfer_render::Settings::default().samples,
         shaders: None,
         watch: false,
         photo: None,
+        pitch: 0.0,
         look: None,
-        low: false,
+        quality: "high".into(),
+        clip: None,
+        t: 0.0,
         rest: false,
+        gaze_camera: false,
+        aim: None,
     };
     while let Some(k) = it.next() {
         match k.as_str() {
@@ -56,9 +72,27 @@ fn args() -> Args {
             "--shaders" => a.shaders = Some(it.next().unwrap().into()),
             "--watch" => a.watch = true,
             "--photo" => a.photo = Some(it.next().unwrap().into()),
+            "--pitch" => a.pitch = it.next().unwrap().parse().expect("pitch"),
             "--look" => a.look = Some(it.next().unwrap().into()),
-            "--low" => a.low = true,
+            "--quality" => a.quality = it.next().unwrap(),
+            "--clip" => a.clip = Some(it.next().unwrap().parse().expect("clip index")),
+            "--t" => a.t = it.next().unwrap().parse().expect("seconds"),
             "--rest" => a.rest = true,
+            "--aim" => {
+                let v: Vec<f32> = it
+                    .next()
+                    .unwrap()
+                    .split(',')
+                    .map(|x| x.parse().expect("--aim x,y,z,dist,yaw"))
+                    .collect();
+                assert_eq!(v.len(), 5, "--aim x,y,z,dist,yaw");
+                a.aim = Some(([v[0], v[1], v[2]], v[3], v[4]));
+            }
+            "--gaze" => {
+                let g = it.next().unwrap();
+                assert_eq!(g, "camera", "--gaze takes camera");
+                a.gaze_camera = true;
+            }
             o => panic!("unknown arg {o}"),
         }
     }
@@ -79,7 +113,7 @@ fn load_shaders(dir: Option<&Path>) -> Shaders {
     }
 }
 
-/// Apply a look file: `{"studio": {..}, "exposure", "sss_scale", "hair_density", "ao_radius"}`.
+/// Apply a look file: `{"studio": {..}, "exposure", "sss_scale", "fiber_share", "ao_radius"}`.
 fn apply_look(r: &mut Renderer, path: &Path, shaders: &Shaders) {
     let Ok(text) = std::fs::read_to_string(path) else {
         return;
@@ -93,11 +127,10 @@ fn apply_look(r: &mut Renderer, path: &Path, shaders: &Shaders) {
     r.settings = thinfer_render::Settings {
         exposure: f("exposure", s.exposure),
         sss_scale: f("sss_scale", s.sss_scale),
-        hair_density: f("hair_density", s.hair_density),
         ao_radius: f("ao_radius", s.ao_radius),
         tessellation: f("tessellation", s.tessellation as f32) as u32,
-        hair_children: f("hair_children", s.hair_children as f32) as u32,
-        fiber_width: f("fiber_width", s.fiber_width),
+        hair_fibers: f("hair_fibers", 1.0) > 0.5,
+        fiber_share: f("fiber_share", s.fiber_share),
         hair_spread: f("hair_spread", s.hair_spread),
         ..s
     };
@@ -123,70 +156,6 @@ fn newest(dir: &Path) -> SystemTime {
         .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
-/// Camera for a named view: face (front portrait), l45/r45 (turned), body.
-fn camera(view: &str, ch: &thinfer_render::Character, aspect: f32) -> Camera {
-    let (lo, hi) = ch.bounds;
-    let fwd = if ch.eyes.is_empty() {
-        Vec3::Z
-    } else {
-        let a: Vec3 = ch.eyes.iter().map(|e| e.axis).sum();
-        Vec3::new(a.x, 0.0, a.z).normalize_or(Vec3::Z)
-    };
-    let eyes_mid = if ch.eyes.is_empty() {
-        Vec3::new(0.5 * (lo.x + hi.x), hi.y - 0.12, 0.5 * (lo.z + hi.z))
-    } else {
-        ch.eyes.iter().map(|e| e.center).sum::<Vec3>() / ch.eyes.len() as f32
-    };
-    let fov = 16f32.to_radians();
-    let (target, dist, yaw) = match view {
-        "body" => {
-            let c = 0.5 * (lo + hi);
-            let hgt = (hi.y - lo.y) * 1.1;
-            (
-                c,
-                hgt * 0.5 / (fov * 0.5).tan() / aspect.clamp(0.4, 1.0),
-                15f32,
-            )
-        }
-        "mouth" => (eyes_mid - Vec3::Y * 0.068, 0.42, 0.0),
-        // Head to upper chest, as portrait photos frame it.
-        "portrait" => (eyes_mid - Vec3::Y * 0.13, 1.75, 0.0),
-        // Neck, collarbones and upper ribs.
-        "chest" => (eyes_mid - Vec3::Y * 0.3, 1.2, 0.0),
-        "eyes" => (eyes_mid, 0.36, 0.0),
-        // The crown from above and in front (parting, groom direction).
-        "top" => {
-            let target = eyes_mid + Vec3::Y * 0.08 - fwd * 0.06;
-            let eye = target + (fwd * 0.35 + Vec3::Y * 0.9).normalize() * 0.9;
-            return Camera {
-                eye,
-                target,
-                up: fwd,
-                fov_y: fov,
-            };
-        }
-        v => {
-            let yaw = match v {
-                "l45" => 45.0,
-                "r45" => -45.0,
-                "l20" => 20.0,
-                "l90" => 90.0,
-                "back" => 180.0,
-                "r20" => -20.0,
-                _ => 0.0,
-            };
-            (eyes_mid - Vec3::Y * 0.035, 1.05, yaw)
-        }
-    };
-    let dir = Quat::from_rotation_y(yaw.to_radians()) * fwd;
-    Camera {
-        eye: target + dir * dist,
-        target,
-        up: Vec3::Y,
-        fov_y: fov,
-    }
-}
-
 fn main() {
     let a = args();
     let t0 = Instant::now();
@@ -196,7 +165,7 @@ fn main() {
     } else {
         glb::Pose::AtEase
     };
-    let model = glb::load(&bytes, pose).expect("load");
+    let mut model = glb::load(&bytes, pose).expect("load");
     println!(
         "loaded {} meshes in {:.1}s",
         model.meshes.len(),
@@ -205,35 +174,43 @@ fn main() {
     for (i, m) in model.materials.iter().enumerate() {
         println!("  material {i} {:?}: {:?}", m.name, model.roles[i]);
     }
-    let instance = wgpu::Instance::default();
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        ..Default::default()
-    }))
-    .expect("adapter");
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("shot"),
-        required_limits: wgpu::Limits {
-            max_texture_dimension_2d: 8192,
-            ..Default::default()
-        },
-        ..Default::default()
-    }))
-    .expect("device");
-    device.on_uncaptured_error(std::sync::Arc::new(|e| panic!("wgpu: {e}")));
     let mut shaders = load_shaders(a.shaders.as_deref());
-    let mut r = Renderer::new(device, queue, &shaders);
-    if a.low {
-        r.settings = thinfer_render::Settings::low();
-    }
+    let mut r = pollster::block_on(Renderer::headless(&shaders)).expect("device");
+    r.device()
+        .on_uncaptured_error(std::sync::Arc::new(|e| panic!("wgpu: {e}")));
+    r.settings = thinfer_render::Settings::tier(&a.quality).expect("--quality high|low|lowest");
     if let Some(l) = &a.look {
         apply_look(&mut r, l, &shaders);
     }
-    let ch = r.upload(&model);
+    let mut ch = r.upload(&model);
+    // A posed clip's travel across the floor: the cameras follow it.
+    let mut follow = glam::Vec3::ZERO;
+    if let (Some(c), Some(rig)) = (a.clip, &model.rig) {
+        let clip = rig.clips.get(c).expect("no such clip");
+        println!(
+            "clip {c} {:?}: {:.2} s, {} channels",
+            clip.name,
+            clip.duration,
+            clip.channels.len()
+        );
+        let world = rig.world(Some((c, a.t)));
+        r.pose(&mut ch, &model, &world, &rig.weights(Some((c, a.t))));
+        follow = rig.travel(&world);
+    }
     for e in &ch.eyes {
         println!(
             "  eye center {:?} r {:.4} axis {:?} k {:.3}",
             e.center, e.radius, e.axis, e.k
+        );
+    }
+    for h in ch.hair() {
+        println!(
+            "  hair guides {} fibers {} ({}) width {:.0} um density {:.0}/m",
+            h.guides,
+            h.guides * h.children,
+            h.children,
+            h.fiber * 1e6,
+            h.density
         );
     }
     println!("uploaded in {:.1}s", t0.elapsed().as_secs_f32());
@@ -246,11 +223,39 @@ fn main() {
     loop {
         for v in &a.views {
             let t = Instant::now();
-            let img = shoot(&mut r, &ch, v, a.size, a.samples);
+            let mut cam = views::camera(v, &ch, a.size.0 as f32 / a.size.1 as f32, a.pitch);
+            cam.eye += follow;
+            cam.target += follow;
+            if let Some((at, dist, yaw)) = a.aim {
+                let at = glam::Vec3::from(at);
+                let dir = glam::Quat::from_rotation_y(yaw.to_radians()) * glam::Vec3::Z;
+                let dir = glam::Quat::from_axis_angle(
+                    dir.cross(glam::Vec3::Y).normalize(),
+                    a.pitch.to_radians(),
+                ) * dir;
+                cam.target = at;
+                cam.eye = at + dir * dist;
+            }
+            // The back as the viewer shows it: its lights turn with the
+            // camera (`Studio::turned`).
+            let lit = r.studio().clone();
+            if v == "bodyback" {
+                r.set_studio(lit.turned(std::f32::consts::PI), &shaders);
+            }
+            let img = if a.gaze_camera {
+                model.aim_eyes(cam.eye);
+                let aimed = r.upload(&model);
+                r.capture(&aimed, &cam, a.size, a.samples)
+            } else {
+                r.capture(&ch, &cam, a.size, a.samples)
+            };
             let img = match &photo {
                 Some(p) => side_by_side(p, &img),
                 None => img,
             };
+            if v == "bodyback" {
+                r.set_studio(lit, &shaders);
+            }
             let path = format!("{}_{v}.png", a.out);
             img.save(&path).expect("save");
             println!("{path} ({:.2}s)", t.elapsed().as_secs_f32());
@@ -312,78 +317,6 @@ fn check(s: &Shaders) -> Result<(), String> {
         .map_err(|e| format!("{e:?}"))?;
     }
     Ok(())
-}
-
-fn shoot(
-    r: &mut Renderer,
-    ch: &thinfer_render::Character,
-    view: &str,
-    size: (u32, u32),
-    samples: u32,
-) -> image::RgbaImage {
-    let cam = camera(view, ch, size.0 as f32 / size.1 as f32);
-    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let tex = r.device().create_texture(&wgpu::TextureDescriptor {
-        label: Some("out"),
-        size: wgpu::Extent3d {
-            width: size.0,
-            height: size.1,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view_t = tex.create_view(&Default::default());
-    r.reset_accumulation();
-    for _ in 0..samples {
-        r.render(ch, &cam, &view_t, format, size);
-        // Bound the queue (no TDR from a long chain of heavy submits).
-        let _ = r.device().poll(wgpu::PollType::wait_indefinitely());
-    }
-    let row = (size.0 * 4).div_ceil(256) * 256;
-    let buf = r.device().create_buffer(&wgpu::BufferDescriptor {
-        label: Some("readback"),
-        size: (row * size.1) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut enc = r.device().create_command_encoder(&Default::default());
-    enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: &tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buf,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row),
-                rows_per_image: Some(size.1),
-            },
-        },
-        wgpu::Extent3d {
-            width: size.0,
-            height: size.1,
-            depth_or_array_layers: 1,
-        },
-    );
-    r.queue().submit([enc.finish()]);
-    buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    let _ = r.device().poll(wgpu::PollType::wait_indefinitely());
-    let data = buf.slice(..).get_mapped_range();
-    let mut img = image::RgbaImage::new(size.0, size.1);
-    for y in 0..size.1 {
-        let s = (y * row) as usize;
-        img.as_mut()[(y * size.0 * 4) as usize..((y + 1) * size.0 * 4) as usize]
-            .copy_from_slice(&data[s..s + (size.0 * 4) as usize]);
-    }
-    img
 }
 
 /// Photo (scaled to the render's height) beside the render.
